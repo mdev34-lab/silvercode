@@ -48,8 +48,10 @@ export async function reloadTestInstance(input: { directory: string }) {
 
 export async function disposeAllInstances() {
   const spans: FixtureSpans = {}
+  const cycle = ++fixtureCycle
+  emitFixtureTiming("begin", "instances", cycle)
   await timed(spans, "disposeAll", () => InstanceRuntime.disposeAllInstances())
-  emitFixtureTiming("instances", spans)
+  emitFixtureTiming("end", "instances", cycle, spans)
 }
 
 // Strip null bytes from paths (defensive fix for CI environment issues)
@@ -73,21 +75,30 @@ function clean(dir: string) {
   })
 }
 
-// Diagnostic for #872: emit one [fixture-timing] line per tmpdir lifecycle.
-// The line goes to the streamed CI step log (the junit artifact's properties
-// are reporter-owned, so measurements cannot be attached there). Each value
-// is the wall duration of one sequential phase within a single lifecycle;
-// lines are not a partition of testcase time and are not deduplicated across
-// tests running concurrently in the same file process. fs.rm exposes no
-// retry count, so the whole delete span is labeled as "rm".
+// Diagnostic for #872: emit paired [fixture-timing] begin/end lines per
+// tmpdir lifecycle. Lines go to the streamed CI step log (the junit
+// artifact's properties are reporter-owned, so measurements cannot be
+// attached there). Each end-line value is the wall duration of one
+// sequential phase within a single lifecycle; lines are not a partition of
+// testcase time and are not deduplicated across tests running concurrently
+// in the same file process. fs.rm exposes no retry count, so the whole
+// delete span is labeled as "rm". File attribution uses Bun.main:
+// process.argv[1] is stale under serial multi-file bun test runs (pinned
+// 1.3.14 reproduction: every file observed argv[1] as the last-run file in
+// the process). A begin line without its end line marks an incomplete cycle
+// (e.g. a hung phase); which phase hung is not identified.
 type FixtureSpans = Record<string, number>
 
-function emitFixtureTiming(kind: string, spans: FixtureSpans) {
-  const ms: FixtureSpans = {}
-  for (const [key, value] of Object.entries(spans)) ms[key] = Math.round(value * 1000) / 1000
-  console.log(
-    "[fixture-timing] " + JSON.stringify({ kind, platform: process.platform, file: process.argv[1] ?? "unknown", ms }),
-  )
+let fixtureCycle = 0
+
+function emitFixtureTiming(event: "begin" | "end", kind: string, cycle: number, spans?: FixtureSpans) {
+  const payload: Record<string, unknown> = { event, kind, platform: process.platform, file: Bun.main, cycle }
+  if (spans) {
+    const ms: FixtureSpans = {}
+    for (const [key, value] of Object.entries(spans)) ms[key] = Math.round(value * 1000) / 1000
+    payload.ms = ms
+  }
+  console.log("[fixture-timing] " + JSON.stringify(payload))
 }
 
 async function timed<T>(spans: FixtureSpans, key: string, fn: () => Promise<T> | T): Promise<T> {
@@ -123,6 +134,8 @@ type TmpDirOptions<T> = {
 }
 export async function tmpdir<T>(options?: TmpDirOptions<T>) {
   const spans: FixtureSpans = {}
+  const cycle = ++fixtureCycle
+  emitFixtureTiming("begin", options?.git ? "git" : "nogit", cycle)
   const dirpath = sanitizePath(path.join(os.tmpdir(), "opencode-test-" + Math.random().toString(36).slice(2)))
   await timed(spans, "mkdir", () => fs.mkdir(dirpath, { recursive: true }))
   if (options?.git) {
@@ -154,7 +167,7 @@ export async function tmpdir<T>(options?: TmpDirOptions<T>) {
       } finally {
         if (options?.git) await timed(spans, "stop", () => stop(realpath).catch(() => undefined))
         await timed(spans, "rm", () => clean(realpath).catch(() => undefined))
-        emitFixtureTiming(options?.git ? "git" : "nogit", spans)
+        emitFixtureTiming("end", options?.git ? "git" : "nogit", cycle, spans)
       }
     },
     path: realpath,
@@ -172,6 +185,8 @@ export function tmpdirScoped<E = never, R = never>(options?: {
   return Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
     const spans: FixtureSpans = {}
+    const cycle = ++fixtureCycle
+    emitFixtureTiming("begin", options?.git ? "git" : "nogit", cycle)
     const dirpath = sanitizePath(path.join(os.tmpdir(), "opencode-test-" + Math.random().toString(36).slice(2)))
     yield* timedFx(
       spans,
@@ -190,7 +205,7 @@ export function tmpdirScoped<E = never, R = never>(options?: {
       Effect.promise(async () => {
         if (options?.git) await timed(spans, "stop", () => stop(dir).catch(() => undefined))
         await timed(spans, "rm", () => clean(dir).catch(() => undefined))
-        emitFixtureTiming(options?.git ? "git" : "nogit", spans)
+        emitFixtureTiming("end", options?.git ? "git" : "nogit", cycle, spans)
       }),
     )
 
