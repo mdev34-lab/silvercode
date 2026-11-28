@@ -976,8 +976,16 @@ describe("XML function-call form observed 2026-11-28 (live agent-loop run)", () 
         toolName: "grep",
         input: '{"pattern":"(?i)full[ _-]?mode","path":"/tmp/e2e-luna"}',
       },
-      { type: "text", text: "</tool_call>" },
     ])
+  })
+
+  test("consumes the redundant closer after a stray-closed envelope only", () => {
+    // A standalone closer with no envelope is real text and stays visible.
+    const stray = "done.</tool_call>"
+    expect(parsePollinationsProtocol(stray, readGrepOptions)).toEqual([{ type: "text", text: stray }])
+    // A demoted envelope keeps its raw text, closers included.
+    const demoted = '<tool_call>shell(command="pwd")</arg_value></tool_call>'
+    expect(parsePollinationsProtocol(demoted, readGrepOptions)).toEqual([{ type: "text", text: demoted }])
   })
 
   test("unescapes JSON string values", () => {

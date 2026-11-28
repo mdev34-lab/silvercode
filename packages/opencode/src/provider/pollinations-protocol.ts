@@ -767,7 +767,15 @@ function decodeXmlCallArguments(
     return { status: "ok", input, end: cursor + TOOL_CALL_CLOSE.length }
   }
   if (content.startsWith(ARG_VALUE_CLOSE, cursor)) {
-    return { status: "ok", input, end: cursor + ARG_VALUE_CLOSE.length }
+    let end = cursor + ARG_VALUE_CLOSE.length
+    // Observed backend (2026-11-28 live run): envelopes closed by the stray
+    // </arg_value> were followed by a redundant </tool_call>. Consuming it
+    // here is transport cleanup only — it never creates or alters a call —
+    // and keeps the dangling tag from rendering as junk text.
+    let lookahead = end
+    while (lookahead < content.length && /\s/.test(content[lookahead])) lookahead++
+    if (content.startsWith(TOOL_CALL_CLOSE, lookahead)) end = lookahead + TOOL_CALL_CLOSE.length
+    return { status: "ok", input, end }
   }
   return { status: "malformed" }
 }
