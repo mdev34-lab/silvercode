@@ -1044,3 +1044,95 @@ describe("XML function-call form observed 2026-11-28 (live agent-loop run)", () 
     expect(events.at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
   })
 })
+
+describe("exhaustive chunk-cut parity (batch vs stream)", () => {
+  const sweepOptions: LanguageModelV3CallOptions = {
+    prompt: [],
+    tools: [
+      { type: "function", name: "grep", inputSchema: ToolJsonSchema.fromSchema(GrepToolParameters as never) },
+      { type: "function", name: "glob", inputSchema: ToolJsonSchema.fromSchema(GlobToolParameters as never) },
+    ],
+  }
+
+  type Reduced =
+    | { type: "text" | "reasoning"; text: string }
+    | { type: "tool-call"; toolCallId: string; toolName: string; input: string }
+
+  function reduceStream(events: LanguageModelV3StreamPart[]): Reduced[] {
+    const parts = new Map<string, { type: "text" | "reasoning"; text: string }>()
+    const order: Reduced[] = []
+    for (const event of events) {
+      if (event.type === "tool-call") {
+        const call = event as unknown as { toolCallId: string; toolName: string; input: string }
+        order.push({ type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: call.input })
+        continue
+      }
+      const match = /^(text|reasoning)-(start|delta|end)$/.exec(event.type)
+      if (!match) continue
+      const id = (event as unknown as { id: string }).id
+      if (match[2] === "start") {
+        const part = { type: match[1] as "text" | "reasoning", text: "" }
+        parts.set(id, part)
+        order.push(part)
+        continue
+      }
+      if (match[2] === "delta") parts.get(id)!.text += (event as unknown as { delta: string }).delta
+    }
+    return order
+  }
+
+  async function streamWithCuts(content: string, cuts: number[]) {
+    const deltas: LanguageModelV3StreamPart[] = [{ type: "text-start", id: "upstream" }]
+    let previous = 0
+    for (const cut of cuts) {
+      deltas.push({ type: "text-delta", id: "upstream", delta: content.slice(previous, cut) })
+      previous = cut
+    }
+    deltas.push({ type: "text-delta", id: "upstream", delta: content.slice(previous) })
+    deltas.push({ type: "text-end", id: "upstream" })
+    deltas.push({ type: "finish", usage, finishReason: { unified: "stop", raw: "stop" } })
+    return streamEvents(deltas, sweepOptions)
+  }
+
+  const fixtures: Array<[string, string]> = [
+    [
+      "pair form",
+      "<tool_call>grep<arg_key>pattern</arg_key><arg_value>full mode</arg_value><arg_key>include</arg_key><arg_value>*.js</arg_value></tool_call>",
+    ],
+    [
+      "pair form with whitespace between elements",
+      "<tool_call>grep<arg_key>pattern</arg_key>\n  <arg_value>full mode</arg_value>\n</tool_call>",
+    ],
+    ["function form", '<tool_call>grep(pattern="full mode", path="/tmp/x")</tool_call>'],
+    [
+      "multiple envelopes, mixed grammars",
+      '<tool_call>grep<arg_key>pattern</arg_key><arg_value>a</arg_value></tool_call><tool_call>glob(pattern="*")</tool_call>',
+    ],
+    [
+      "malformed envelope then a good one",
+      '<tool_call>shell(command="pwd")</tool_call><tool_call>grep(pattern="y")</tool_call>',
+    ],
+    ["stray closer with redundant tool_call close", '<tool_call>grep(pattern="y")</arg_value></tool_call>'],
+  ]
+
+  for (const [name, content] of fixtures) {
+    test(`${name}: every two-chunk cut matches the batch parse`, async () => {
+      const expected = parsePollinationsProtocol(content, sweepOptions)
+      const expectFinish = expected.some((segment) => segment.type === "tool-call") ? "tool-calls" : "stop"
+      for (let cut = 1; cut < content.length; cut++) {
+        const events = await streamWithCuts(content, [cut])
+        expect(reduceStream(events), `cut at ${cut}`).toEqual(expected)
+        expect(events.at(-1), `cut at ${cut}`).toMatchObject({ finishReason: { unified: expectFinish } })
+      }
+    })
+
+    test(`${name}: byte-by-byte matches the batch parse`, async () => {
+      const expected = parsePollinationsProtocol(content, sweepOptions)
+      const events = await streamWithCuts(
+        content,
+        Array.from({ length: content.length - 1 }, (_, i) => i + 1),
+      )
+      expect(reduceStream(events)).toEqual(expected)
+    })
+  }
+})

@@ -105,7 +105,7 @@ export function parsePollinationsProtocol(
     }
 
     if (content.startsWith(TOOL_CALL_OPEN, cursor)) {
-      const decoded = decodeXmlToolCall(content, cursor, tools, counter)
+      const decoded = decodeXmlToolCall(content, cursor, tools, counter, true)
       if (decoded.status === "ok") {
         segments.push(decoded.segment)
         cursor = decoded.end
@@ -274,7 +274,7 @@ function transformStream(stream: ReadableStream<LanguageModelV3StreamPart>, opti
         continue
       }
       if (pending.startsWith(TOOL_CALL_OPEN)) {
-        const decoded = decodeXmlToolCall(pending, 0, tools, counter)
+        const decoded = decodeXmlToolCall(pending, 0, tools, counter, flush)
         if (decoded.status === "ok") {
           emitSegment(controller, decoded.segment)
           pending = pending.slice(decoded.end)
@@ -288,12 +288,24 @@ function transformStream(stream: ReadableStream<LanguageModelV3StreamPart>, opti
           return
         }
         // Malformed or disqualified: demote only this envelope and resync at
-        // the next one, so later well-formed calls still promote.
-        const next = pending.indexOf(TOOL_CALL_OPEN, TOOL_CALL_OPEN.length)
-        const end = next < 0 ? pending.length : next
-        emitTextDelta(controller, pending.slice(0, end))
-        pending = pending.slice(end)
-        if (pending === "") return
+        // the next one, so later well-formed calls still promote. A partial
+        // opening tag at the tail is held back, never emitted as text.
+        let next = -1
+        for (let k = TOOL_CALL_OPEN.length; k < pending.length; k++) {
+          if (pending[k] === "<" && TOOL_CALL_OPEN.startsWith(pending.slice(k, k + TOOL_CALL_OPEN.length))) {
+            next = k
+            break
+          }
+        }
+        if (next < 0) {
+          emitTextDelta(controller, pending)
+          pending = ""
+          return
+        }
+        const partial = next + TOOL_CALL_OPEN.length > pending.length
+        emitTextDelta(controller, pending.slice(0, next))
+        pending = pending.slice(next)
+        if (partial && !flush) return
         continue
       }
       if (pending[0] === "<") {
@@ -636,7 +648,13 @@ function decodeToolCallsEnvelope(
 // schema validation still runs on every promoted call.
 type XmlDecode = { status: "ok"; segment: Segment; end: number } | { status: "incomplete" } | { status: "malformed" }
 
-function decodeXmlToolCall(content: string, start: number, tools: Map<string, unknown>, counter: Counter): XmlDecode {
+function decodeXmlToolCall(
+  content: string,
+  start: number,
+  tools: Map<string, unknown>,
+  counter: Counter,
+  final: boolean,
+): XmlDecode {
   const first = start + TOOL_CALL_OPEN.length
   let nameEnd = first
   while (nameEnd < content.length && content[nameEnd] !== "<" && content[nameEnd] !== "(") nameEnd++
@@ -645,7 +663,7 @@ function decodeXmlToolCall(content: string, start: number, tools: Map<string, un
   if (!name) return { status: "malformed" }
   const parsed =
     content[nameEnd] === "("
-      ? decodeXmlCallArguments(content, nameEnd, name, tools)
+      ? decodeXmlCallArguments(content, nameEnd, name, tools, final)
       : decodeXmlPairArguments(content, nameEnd, name, tools)
   if (parsed.status !== "ok") return parsed
   if (!tools.has(name) || !inputQualifies(Object.keys(parsed.input), tools.get(name))) return { status: "malformed" }
@@ -666,6 +684,14 @@ type XmlArguments =
   | { status: "incomplete" }
   | { status: "malformed" }
 
+// Streaming chunks can cut inside a tag. A remainder that is a strict
+// prefix of an expected tag must wait for more data (incomplete), never
+// demote as malformed.
+function isTagPrefix(content: string, cursor: number, ...tags: string[]): boolean {
+  const rest = content.slice(cursor)
+  return tags.some((tag) => rest.length > 0 && rest.length < tag.length && tag.startsWith(rest))
+}
+
 // Pair form: <arg_key>k</arg_key><arg_value>v</arg_value> until the closer.
 // Whitespace between elements is tolerated; whitespace inside values is
 // preserved.
@@ -684,11 +710,15 @@ function decodeXmlPairArguments(
     if (content.startsWith(TOOL_CALL_CLOSE, cursor)) {
       return { status: "ok", input, end: cursor + TOOL_CALL_CLOSE.length }
     }
+    if (isTagPrefix(content, cursor, TOOL_CALL_CLOSE, ARG_KEY_OPEN)) return { status: "incomplete" }
     if (!content.startsWith(ARG_KEY_OPEN, cursor)) return { status: "malformed" }
     const keyEnd = content.indexOf(ARG_KEY_CLOSE, cursor + ARG_KEY_OPEN.length)
     if (keyEnd < 0) return { status: "incomplete" }
     const key = content.slice(cursor + ARG_KEY_OPEN.length, keyEnd)
     cursor = keyEnd + ARG_KEY_CLOSE.length
+    while (cursor < content.length && /\s/.test(content[cursor])) cursor++
+    if (cursor >= content.length) return { status: "incomplete" }
+    if (isTagPrefix(content, cursor, ARG_VALUE_OPEN)) return { status: "incomplete" }
     if (!content.startsWith(ARG_VALUE_OPEN, cursor)) return { status: "malformed" }
     const valueEnd = content.indexOf(ARG_VALUE_CLOSE, cursor + ARG_VALUE_OPEN.length)
     if (valueEnd < 0) return { status: "incomplete" }
@@ -709,6 +739,7 @@ function decodeXmlCallArguments(
   open: number,
   name: string,
   tools: Map<string, unknown>,
+  final: boolean,
 ): XmlArguments {
   const schema = tools.get(name)
   const input: Record<string, unknown> = {}
@@ -766,6 +797,7 @@ function decodeXmlCallArguments(
   if (content.startsWith(TOOL_CALL_CLOSE, cursor)) {
     return { status: "ok", input, end: cursor + TOOL_CALL_CLOSE.length }
   }
+  if (isTagPrefix(content, cursor, TOOL_CALL_CLOSE, ARG_VALUE_CLOSE)) return { status: "incomplete" }
   if (content.startsWith(ARG_VALUE_CLOSE, cursor)) {
     let end = cursor + ARG_VALUE_CLOSE.length
     // Observed backend (2026-11-28 live run): envelopes closed by the stray
@@ -774,6 +806,13 @@ function decodeXmlCallArguments(
     // and keeps the dangling tag from rendering as junk text.
     let lookahead = end
     while (lookahead < content.length && /\s/.test(content[lookahead])) lookahead++
+    if (lookahead >= content.length) {
+      // Alias-closed envelope at the tail: in flight, wait to see whether the
+      // redundant closer follows; at content end, promote as-is.
+      if (!final) return { status: "incomplete" }
+      return { status: "ok", input, end }
+    }
+    if (isTagPrefix(content, lookahead, TOOL_CALL_CLOSE)) return { status: "incomplete" }
     if (content.startsWith(TOOL_CALL_CLOSE, lookahead)) end = lookahead + TOOL_CALL_CLOSE.length
     return { status: "ok", input, end }
   }
