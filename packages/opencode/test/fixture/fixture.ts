@@ -47,7 +47,9 @@ export async function reloadTestInstance(input: { directory: string }) {
 }
 
 export async function disposeAllInstances() {
-  await InstanceRuntime.disposeAllInstances()
+  const spans: FixtureSpans = {}
+  await timed(spans, "disposeAll", () => InstanceRuntime.disposeAllInstances())
+  emitFixtureTiming("instances", spans)
 }
 
 // Strip null bytes from paths (defensive fix for CI environment issues)
@@ -71,6 +73,43 @@ function clean(dir: string) {
   })
 }
 
+// Diagnostic for #872: emit one [fixture-timing] line per tmpdir lifecycle.
+// The line goes to the streamed CI step log (the junit artifact's properties
+// are reporter-owned, so measurements cannot be attached there). Each value
+// is the wall duration of one sequential phase within a single lifecycle;
+// lines are not a partition of testcase time and are not deduplicated across
+// tests running concurrently in the same file process. fs.rm exposes no
+// retry count, so the whole delete span is labeled as "rm".
+type FixtureSpans = Record<string, number>
+
+function emitFixtureTiming(kind: string, spans: FixtureSpans) {
+  const ms: FixtureSpans = {}
+  for (const [key, value] of Object.entries(spans)) ms[key] = Math.round(value * 1000) / 1000
+  console.log(
+    "[fixture-timing] " + JSON.stringify({ kind, platform: process.platform, file: process.argv[1] ?? "unknown", ms }),
+  )
+}
+
+async function timed<T>(spans: FixtureSpans, key: string, fn: () => Promise<T> | T): Promise<T> {
+  const started = performance.now()
+  try {
+    return await fn()
+  } finally {
+    spans[key] = (spans[key] ?? 0) + (performance.now() - started)
+  }
+}
+
+function timedFx<A, E, R>(spans: FixtureSpans, key: string, fx: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+  const started = performance.now()
+  return fx.pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        spans[key] = (spans[key] ?? 0) + (performance.now() - started)
+      }),
+    ),
+  )
+}
+
 async function stop(dir: string) {
   if (!(await exists(dir))) return
   await $`git fsmonitor--daemon stop`.cwd(dir).quiet().nothrow()
@@ -83,33 +122,39 @@ type TmpDirOptions<T> = {
   dispose?: (dir: string) => Promise<T>
 }
 export async function tmpdir<T>(options?: TmpDirOptions<T>) {
+  const spans: FixtureSpans = {}
   const dirpath = sanitizePath(path.join(os.tmpdir(), "opencode-test-" + Math.random().toString(36).slice(2)))
-  await fs.mkdir(dirpath, { recursive: true })
+  await timed(spans, "mkdir", () => fs.mkdir(dirpath, { recursive: true }))
   if (options?.git) {
-    await $`git -c core.fsmonitor=false init --quiet`.cwd(dirpath).quiet()
-    await fs.appendFile(path.join(dirpath, ".git", "config"), TEST_GIT_CONFIG)
-    await $`git -c core.fsmonitor=false -c commit.gpgsign=false commit --quiet --allow-empty -m "root commit ${dirpath}"`
-      .cwd(dirpath)
-      .quiet()
-  }
-  if (options?.config) {
-    await Bun.write(
-      path.join(dirpath, "opencode.json"),
-      JSON.stringify({
-        $schema: "https://opencode.ai/config.json",
-        ...options.config,
-      }),
+    await timed(spans, "gitInit", () => $`git -c core.fsmonitor=false init --quiet`.cwd(dirpath).quiet())
+    await timed(spans, "gitConfig", () => fs.appendFile(path.join(dirpath, ".git", "config"), TEST_GIT_CONFIG))
+    await timed(spans, "gitCommit", () =>
+      $`git -c core.fsmonitor=false -c commit.gpgsign=false commit --quiet --allow-empty -m "root commit ${dirpath}"`
+        .cwd(dirpath)
+        .quiet(),
     )
   }
-  const realpath = sanitizePath(await fs.realpath(dirpath))
-  const extra = await options?.init?.(realpath)
+  if (options?.config) {
+    await timed(spans, "configWrite", () =>
+      Bun.write(
+        path.join(dirpath, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          ...options.config,
+        }),
+      ),
+    )
+  }
+  const realpath = sanitizePath(await timed(spans, "realpath", () => fs.realpath(dirpath)))
+  const extra = await timed(spans, "init", () => options?.init?.(realpath))
   const result = {
     [Symbol.asyncDispose]: async () => {
       try {
-        await options?.dispose?.(realpath)
+        await timed(spans, "dispose", () => options?.dispose?.(realpath))
       } finally {
-        if (options?.git) await stop(realpath).catch(() => undefined)
-        await clean(realpath).catch(() => undefined)
+        if (options?.git) await timed(spans, "stop", () => stop(realpath).catch(() => undefined))
+        await timed(spans, "rm", () => clean(realpath).catch(() => undefined))
+        emitFixtureTiming(options?.git ? "git" : "nogit", spans)
       }
     },
     path: realpath,
@@ -126,14 +171,26 @@ export function tmpdirScoped<E = never, R = never>(options?: {
 }) {
   return Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+    const spans: FixtureSpans = {}
     const dirpath = sanitizePath(path.join(os.tmpdir(), "opencode-test-" + Math.random().toString(36).slice(2)))
-    yield* Effect.promise(() => fs.mkdir(dirpath, { recursive: true }))
-    const dir = sanitizePath(yield* Effect.promise(() => fs.realpath(dirpath)))
+    yield* timedFx(
+      spans,
+      "mkdir",
+      Effect.promise(() => fs.mkdir(dirpath, { recursive: true })),
+    )
+    const dir = sanitizePath(
+      yield* timedFx(
+        spans,
+        "realpath",
+        Effect.promise(() => fs.realpath(dirpath)),
+      ),
+    )
 
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
-        if (options?.git) await stop(dir).catch(() => undefined)
-        await clean(dir).catch(() => undefined)
+        if (options?.git) await timed(spans, "stop", () => stop(dir).catch(() => undefined))
+        await timed(spans, "rm", () => clean(dir).catch(() => undefined))
+        emitFixtureTiming(options?.git ? "git" : "nogit", spans)
       }),
     )
 
@@ -145,32 +202,44 @@ export function tmpdirScoped<E = never, R = never>(options?: {
       )
 
     if (options?.git) {
-      yield* git("-c", "core.fsmonitor=false", "init", "--quiet")
-      yield* Effect.promise(() => fs.appendFile(path.join(dir, ".git", "config"), TEST_GIT_CONFIG))
-      yield* git(
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "--quiet",
-        "--allow-empty",
-        "-m",
-        `root commit ${dir}`,
+      yield* timedFx(spans, "gitInit", git("-c", "core.fsmonitor=false", "init", "--quiet"))
+      yield* timedFx(
+        spans,
+        "gitConfig",
+        Effect.promise(() => fs.appendFile(path.join(dir, ".git", "config"), TEST_GIT_CONFIG)),
+      )
+      yield* timedFx(
+        spans,
+        "gitCommit",
+        git(
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "commit.gpgsign=false",
+          "commit",
+          "--quiet",
+          "--allow-empty",
+          "-m",
+          `root commit ${dir}`,
+        ),
       )
     }
 
     if (options?.config) {
       const resolved = typeof options.config === "function" ? options.config() : options.config
-      yield* Effect.promise(() =>
-        fs.writeFile(
-          path.join(dir, "opencode.json"),
-          JSON.stringify({ $schema: "https://opencode.ai/config.json", ...resolved }),
+      yield* timedFx(
+        spans,
+        "configWrite",
+        Effect.promise(() =>
+          fs.writeFile(
+            path.join(dir, "opencode.json"),
+            JSON.stringify({ $schema: "https://opencode.ai/config.json", ...resolved }),
+          ),
         ),
       )
     }
 
-    if (options?.init) yield* options.init(dir)
+    if (options?.init) yield* timedFx(spans, "init", options.init(dir))
 
     return dir
   })
