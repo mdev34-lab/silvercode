@@ -105,19 +105,24 @@ export function parsePollinationsProtocol(
     }
 
     if (content.startsWith(TOOL_CALL_OPEN, cursor)) {
-      const end = content.indexOf(TOOL_CALL_CLOSE, cursor + TOOL_CALL_OPEN.length)
-      if (end < 0) {
+      const decoded = decodeXmlToolCall(content, cursor, tools, counter)
+      if (decoded.status === "ok") {
+        segments.push(decoded.segment)
+        cursor = decoded.end
+        continue
+      }
+      if (decoded.status === "incomplete") {
         // Truncated envelope at the end: keep the remainder visible as text.
         segments.push({ type: "text", text: content.slice(cursor) })
         cursor = content.length
         continue
       }
-      const raw = content.slice(cursor, end + TOOL_CALL_CLOSE.length)
-      const call = decodeXmlToolCall(raw, tools, counter)
       // A malformed or disqualified envelope demotes to visible text: it
-      // never executes and never becomes a tool error.
-      segments.push(call ?? { type: "text", text: raw })
-      cursor = end + TOOL_CALL_CLOSE.length
+      // never executes and never becomes a tool error. Resync at the next
+      // envelope so one bad call does not hide later well-formed ones.
+      const next = content.indexOf(TOOL_CALL_OPEN, cursor + TOOL_CALL_OPEN.length)
+      segments.push({ type: "text", text: content.slice(cursor, next < 0 ? content.length : next) })
+      cursor = next < 0 ? content.length : next
       continue
     }
 
@@ -269,19 +274,26 @@ function transformStream(stream: ReadableStream<LanguageModelV3StreamPart>, opti
         continue
       }
       if (pending.startsWith(TOOL_CALL_OPEN)) {
-        const end = pending.indexOf(TOOL_CALL_CLOSE, TOOL_CALL_OPEN.length)
-        if (end < 0) {
+        const decoded = decodeXmlToolCall(pending, 0, tools, counter)
+        if (decoded.status === "ok") {
+          emitSegment(controller, decoded.segment)
+          pending = pending.slice(decoded.end)
+          continue
+        }
+        if (decoded.status === "incomplete") {
           if (!flush) return
           // Truncated envelope at stream end: keep it visible as text.
           emitTextDelta(controller, pending)
           pending = ""
           return
         }
-        const raw = pending.slice(0, end + TOOL_CALL_CLOSE.length)
-        const call = decodeXmlToolCall(raw, tools, counter)
-        if (call) emitSegment(controller, call)
-        else emitTextDelta(controller, raw)
-        pending = pending.slice(end + TOOL_CALL_CLOSE.length)
+        // Malformed or disqualified: demote only this envelope and resync at
+        // the next one, so later well-formed calls still promote.
+        const next = pending.indexOf(TOOL_CALL_OPEN, TOOL_CALL_OPEN.length)
+        const end = next < 0 ? pending.length : next
+        emitTextDelta(controller, pending.slice(0, end))
+        pending = pending.slice(end)
+        if (pending === "") return
         continue
       }
       if (pending[0] === "<") {
@@ -608,56 +620,156 @@ function decodeToolCallsEnvelope(
   return segments
 }
 
-// XML dialect observed 2026-11-28 from GPT-6-Luna in the real TUI:
-// <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>,
-// sometimes several envelopes concatenated. Promotion is strict and matches
-// the JSON dialects: the envelope must be structurally complete, the tool
-// must have been offered, the argument keys must pass the same schema-shape
-// gate, and an argument whose declared type is not a string must itself be
-// valid JSON. String-typed (or untyped) arguments pass through as raw text,
-// which is how the observed model writes them (e.g. a bare regex). Any
-// failure demotes the whole envelope to visible text: it never partially
-// executes, and the tool layer's own schema validation still runs on every
-// promoted call.
-function decodeXmlToolCall(raw: string, tools: Map<string, unknown>, counter: Counter): Segment | undefined {
-  const inner = raw.slice(TOOL_CALL_OPEN.length, raw.length - TOOL_CALL_CLOSE.length)
-  const firstTag = inner.indexOf(ARG_KEY_OPEN)
-  const name = (firstTag < 0 ? inner : inner.slice(0, firstTag)).trim()
-  if (!name || name.includes("<") || !tools.has(name)) return undefined
+// XML dialects observed 2026-11-28 from GPT-6-Luna (Pollinations community
+// model routed to varying Poe backends): the pair form
+// <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>
+// from the user's real TUI paste, and the function-call form
+// <tool_call>name(k="v", k2="v2")</tool_call> from a live agent-loop run,
+// where backends also closed envelopes with a stray </arg_value>. Promotion
+// is strict and matches the JSON dialects: the envelope must be
+// structurally complete, the tool must have been offered, the argument keys
+// must pass the same schema-shape gate, and an argument whose declared type
+// is not a string must itself be valid JSON. String-typed (or untyped)
+// arguments pass through as raw text, which is how the observed model
+// writes them (e.g. a bare regex). Any failure demotes only that envelope
+// to visible text — later envelopes still parse — and the tool layer's own
+// schema validation still runs on every promoted call.
+type XmlDecode = { status: "ok"; segment: Segment; end: number } | { status: "incomplete" } | { status: "malformed" }
+
+function decodeXmlToolCall(content: string, start: number, tools: Map<string, unknown>, counter: Counter): XmlDecode {
+  const first = start + TOOL_CALL_OPEN.length
+  let nameEnd = first
+  while (nameEnd < content.length && content[nameEnd] !== "<" && content[nameEnd] !== "(") nameEnd++
+  if (nameEnd >= content.length) return { status: "incomplete" }
+  const name = content.slice(first, nameEnd).trim()
+  if (!name) return { status: "malformed" }
+  const parsed =
+    content[nameEnd] === "("
+      ? decodeXmlCallArguments(content, nameEnd, name, tools)
+      : decodeXmlPairArguments(content, nameEnd, name, tools)
+  if (parsed.status !== "ok") return parsed
+  if (!tools.has(name) || !inputQualifies(Object.keys(parsed.input), tools.get(name))) return { status: "malformed" }
+  return {
+    status: "ok",
+    segment: {
+      type: "tool-call",
+      toolCallId: `pollinations-call-${counter.next++}`,
+      toolName: name,
+      input: JSON.stringify(parsed.input),
+    },
+    end: parsed.end,
+  }
+}
+
+type XmlArguments =
+  | { status: "ok"; input: Record<string, unknown>; end: number }
+  | { status: "incomplete" }
+  | { status: "malformed" }
+
+// Pair form: <arg_key>k</arg_key><arg_value>v</arg_value> until the closer.
+// Whitespace between elements is tolerated; whitespace inside values is
+// preserved.
+function decodeXmlPairArguments(
+  content: string,
+  start: number,
+  name: string,
+  tools: Map<string, unknown>,
+): XmlArguments {
   const schema = tools.get(name)
   const input: Record<string, unknown> = {}
-  if (firstTag >= 0) {
-    let cursor = firstTag
-    while (cursor < inner.length) {
-      // Whitespace between elements is tolerated; whitespace inside values
-      // is preserved.
-      if (/\s/.test(inner[cursor])) {
+  let cursor = start
+  while (true) {
+    while (cursor < content.length && /\s/.test(content[cursor])) cursor++
+    if (cursor >= content.length) return { status: "incomplete" }
+    if (content.startsWith(TOOL_CALL_CLOSE, cursor)) {
+      return { status: "ok", input, end: cursor + TOOL_CALL_CLOSE.length }
+    }
+    if (!content.startsWith(ARG_KEY_OPEN, cursor)) return { status: "malformed" }
+    const keyEnd = content.indexOf(ARG_KEY_CLOSE, cursor + ARG_KEY_OPEN.length)
+    if (keyEnd < 0) return { status: "incomplete" }
+    const key = content.slice(cursor + ARG_KEY_OPEN.length, keyEnd)
+    cursor = keyEnd + ARG_KEY_CLOSE.length
+    if (!content.startsWith(ARG_VALUE_OPEN, cursor)) return { status: "malformed" }
+    const valueEnd = content.indexOf(ARG_VALUE_CLOSE, cursor + ARG_VALUE_OPEN.length)
+    if (valueEnd < 0) return { status: "incomplete" }
+    const value = content.slice(cursor + ARG_VALUE_OPEN.length, valueEnd)
+    cursor = valueEnd + ARG_VALUE_CLOSE.length
+    if (!key || key in input) return { status: "malformed" }
+    const decoded = xmlArgumentValue(schema, key, value)
+    if (!decoded.ok) return { status: "malformed" }
+    input[key] = decoded.value
+  }
+}
+
+// Function-call form: name(k="v", k2="v2") with JSON string literals as
+// values. The observed backend also closed this form with a stray
+// </arg_value>; both closers are accepted at this position only.
+function decodeXmlCallArguments(
+  content: string,
+  open: number,
+  name: string,
+  tools: Map<string, unknown>,
+): XmlArguments {
+  const schema = tools.get(name)
+  const input: Record<string, unknown> = {}
+  let cursor = open + 1
+  const skipWhitespace = () => {
+    while (cursor < content.length && /\s/.test(content[cursor])) cursor++
+  }
+  skipWhitespace()
+  if (cursor >= content.length) return { status: "incomplete" }
+  if (content[cursor] !== ")") {
+    while (true) {
+      const keyMatch = /^[A-Za-z_][A-Za-z0-9_]*/.exec(content.slice(cursor))
+      if (!keyMatch) return { status: cursor >= content.length ? "incomplete" : "malformed" }
+      const key = keyMatch[0]
+      cursor += key.length
+      skipWhitespace()
+      if (cursor >= content.length) return { status: "incomplete" }
+      if (content[cursor] !== "=") return { status: "malformed" }
+      cursor++
+      skipWhitespace()
+      if (cursor >= content.length) return { status: "incomplete" }
+      if (content[cursor] !== '"') return { status: "malformed" }
+      let valueEnd = cursor + 1
+      while (valueEnd < content.length && (content[valueEnd] !== '"' || content[valueEnd - 1] === "\\")) valueEnd++
+      if (valueEnd >= content.length) return { status: "incomplete" }
+      let raw: string
+      try {
+        raw = JSON.parse(content.slice(cursor, valueEnd + 1)) as string
+      } catch {
+        return { status: "malformed" }
+      }
+      cursor = valueEnd + 1
+      if (key in input) return { status: "malformed" }
+      const decoded = xmlArgumentValue(schema, key, raw)
+      if (!decoded.ok) return { status: "malformed" }
+      input[key] = decoded.value
+      skipWhitespace()
+      if (cursor >= content.length) return { status: "incomplete" }
+      if (content[cursor] === ",") {
         cursor++
+        skipWhitespace()
         continue
       }
-      if (!inner.startsWith(ARG_KEY_OPEN, cursor)) return undefined
-      const keyEnd = inner.indexOf(ARG_KEY_CLOSE, cursor + ARG_KEY_OPEN.length)
-      if (keyEnd < 0) return undefined
-      const key = inner.slice(cursor + ARG_KEY_OPEN.length, keyEnd)
-      cursor = keyEnd + ARG_KEY_CLOSE.length
-      if (!inner.startsWith(ARG_VALUE_OPEN, cursor)) return undefined
-      const valueEnd = inner.indexOf(ARG_VALUE_CLOSE, cursor + ARG_VALUE_OPEN.length)
-      if (valueEnd < 0) return undefined
-      const value = inner.slice(cursor + ARG_VALUE_OPEN.length, valueEnd)
-      cursor = valueEnd + ARG_VALUE_CLOSE.length
-      if (!key || key in input) return undefined
-      const decoded = xmlArgumentValue(schema, key, value)
-      if (!decoded.ok) return undefined
-      input[key] = decoded.value
+      if (content[cursor] === ")") {
+        cursor++
+        break
+      }
+      return { status: "malformed" }
     }
+  } else {
+    cursor++
   }
-  if (!inputQualifies(Object.keys(input), schema)) return undefined
-  return {
-    type: "tool-call",
-    toolCallId: `pollinations-call-${counter.next++}`,
-    toolName: name,
-    input: JSON.stringify(input),
+  skipWhitespace()
+  if (cursor >= content.length) return { status: "incomplete" }
+  if (content.startsWith(TOOL_CALL_CLOSE, cursor)) {
+    return { status: "ok", input, end: cursor + TOOL_CALL_CLOSE.length }
   }
+  if (content.startsWith(ARG_VALUE_CLOSE, cursor)) {
+    return { status: "ok", input, end: cursor + ARG_VALUE_CLOSE.length }
+  }
+  return { status: "malformed" }
 }
 
 function xmlArgumentValue(schema: unknown, key: string, raw: string): { ok: true; value: unknown } | { ok: false } {

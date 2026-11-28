@@ -930,3 +930,109 @@ describe("mixed prose + XML shape observed 2026-11-28 (residual, by design)", ()
     expect(events.at(-1)).toMatchObject({ finishReason: { unified: "stop" } })
   })
 })
+
+describe("XML function-call form observed 2026-11-28 (live agent-loop run)", () => {
+  // Reproduced live: a backend emitted <tool_call>name(k="v")</tool_call>,
+  // also closing envelopes with a stray </arg_value>. The runtime nudged 3
+  // times, the model never recovered a supported shape, and the turn died
+  // on the finish-tool guard. These tests pin the decoded behavior.
+  const readGrepOptions: LanguageModelV3CallOptions = {
+    prompt: [],
+    tools: [
+      { type: "function", name: "read", inputSchema: ToolJsonSchema.fromSchema(ReadToolParameters as never) },
+      { type: "function", name: "grep", inputSchema: ToolJsonSchema.fromSchema(GrepToolParameters as never) },
+      { type: "function", name: "todowrite", inputSchema: ToolJsonSchema.fromSchema(TodoToolParameters as never) },
+    ],
+  }
+
+  test("promotes the function-call form with a proper closer", () => {
+    const xml = '<tool_call>grep(pattern="full mode", path="/tmp/x")</tool_call>'
+    expect(parsePollinationsProtocol(xml, readGrepOptions)).toEqual([
+      {
+        type: "tool-call",
+        toolCallId: "pollinations-call-0",
+        toolName: "grep",
+        input: JSON.stringify({ pattern: "full mode", path: "/tmp/x" }),
+      },
+    ])
+  })
+
+  test("decodes the observed concatenated block with stray arg_value closers", () => {
+    const block =
+      '<tool_call>read(filePath="/tmp/e2e-luna")</arg_value>' +
+      '<tool_call>grep(pattern="Full Mode", path="/tmp/e2e-luna")</arg_value>' +
+      '<tool_call>grep(pattern="(?i)full[ _-]?mode", path="/tmp/e2e-luna")</arg_value></tool_call>'
+    expect(parsePollinationsProtocol(block, readGrepOptions)).toEqual([
+      { type: "tool-call", toolCallId: "pollinations-call-0", toolName: "read", input: '{"filePath":"/tmp/e2e-luna"}' },
+      {
+        type: "tool-call",
+        toolCallId: "pollinations-call-1",
+        toolName: "grep",
+        input: '{"pattern":"Full Mode","path":"/tmp/e2e-luna"}',
+      },
+      {
+        type: "tool-call",
+        toolCallId: "pollinations-call-2",
+        toolName: "grep",
+        input: '{"pattern":"(?i)full[ _-]?mode","path":"/tmp/e2e-luna"}',
+      },
+      { type: "text", text: "</tool_call>" },
+    ])
+  })
+
+  test("unescapes JSON string values", () => {
+    const xml = '<tool_call>grep(pattern="a\\"b\\\\c")</tool_call>'
+    expect(parsePollinationsProtocol(xml, readGrepOptions)).toEqual([
+      {
+        type: "tool-call",
+        toolCallId: "pollinations-call-0",
+        toolName: "grep",
+        input: JSON.stringify({ pattern: 'a"b\\c' }),
+      },
+    ])
+  })
+
+  test("parses a non-string-typed argument as JSON", () => {
+    const xml =
+      '<tool_call>todowrite(todos="[{\\"content\\":\\"a\\",\\"status\\":\\"pending\\",\\"priority\\":\\"high\\"}]")</tool_call>'
+    expect(parsePollinationsProtocol(xml, readGrepOptions)).toEqual([
+      {
+        type: "tool-call",
+        toolCallId: "pollinations-call-0",
+        toolName: "todowrite",
+        input: JSON.stringify({ todos: [{ content: "a", status: "pending", priority: "high" }] }),
+      },
+    ])
+  })
+
+  test("demotes an unterminated call without hiding a later envelope", () => {
+    const mixed = '<tool_call>grep(pattern="x"</tool_call>' + '<tool_call>grep(pattern="y")</tool_call>'
+    expect(parsePollinationsProtocol(mixed, readGrepOptions)).toEqual([
+      { type: "text", text: '<tool_call>grep(pattern="x"</tool_call>' },
+      { type: "tool-call", toolCallId: "pollinations-call-0", toolName: "grep", input: '{"pattern":"y"}' },
+    ])
+  })
+
+  test("demotes unquoted values and unknown tools", () => {
+    const unquoted = "<tool_call>grep(pattern=x)</tool_call>"
+    expect(parsePollinationsProtocol(unquoted, readGrepOptions)).toEqual([{ type: "text", text: unquoted }])
+    const unknown = '<tool_call>shell(command="pwd")</tool_call>'
+    expect(parsePollinationsProtocol(unknown, readGrepOptions)).toEqual([{ type: "text", text: unknown }])
+  })
+
+  test("streams the function-call form split across deltas", async () => {
+    const events = await streamEvents(
+      [
+        { type: "text-start", id: "upstream" },
+        { type: "text-delta", id: "upstream", delta: '<tool_call>grep(pattern="full' },
+        { type: "text-delta", id: "upstream", delta: ' mode")</tool_call>' },
+        { type: "text-end", id: "upstream" },
+        { type: "finish", usage, finishReason: { unified: "stop", raw: "stop" } },
+      ],
+      readGrepOptions,
+    )
+    expect(events.map((event) => event.type)).toEqual(["tool-call", "finish"])
+    expect(events[0]).toMatchObject({ toolName: "grep", input: '{"pattern":"full mode"}' })
+    expect(events.at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+  })
+})
