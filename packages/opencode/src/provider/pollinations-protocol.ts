@@ -13,6 +13,12 @@ type Segment =
 
 const THINK_OPEN = "<think>"
 const THINK_CLOSE = "</think>"
+const TOOL_CALL_OPEN = "<tool_call>"
+const TOOL_CALL_CLOSE = "</tool_call>"
+const ARG_KEY_OPEN = "<arg_key>"
+const ARG_KEY_CLOSE = "</arg_key>"
+const ARG_VALUE_OPEN = "<arg_value>"
+const ARG_VALUE_CLOSE = "</arg_value>"
 
 type Counter = { next: number }
 
@@ -57,6 +63,14 @@ type Counter = { next: number }
 //   whose arguments decode to an object consistent with that tool's input
 //   schema (the flat dialect's shape gate); echoed call ids are discarded
 //   in favor of fresh ones. Anything else stays visible text.
+//   Observed 2026-11-28 (same model, real TUI): the same dialect with
+//   "tool_calls" echoed as one bare object instead of an array, and a
+//   separate XML dialect — <tool_call>name<arg_key>k</arg_key>
+//   <arg_value>v</arg_value></tool_call>. Both promote under the same
+//   anchor and gates; see decodeXmlToolCall for the value-typing rule.
+//   Envelopes that follow prose stay ordinary text under the anchor, so a
+//   reply that leads with an explanation and then shows a tool_call block
+//   is preserved verbatim rather than executed.
 export function parsePollinationsProtocol(
   content: string,
   options: LanguageModelV3CallOptions,
@@ -67,7 +81,7 @@ export function parsePollinationsProtocol(
   )
   const start = content.search(/\S/)
   if (start < 0) return [{ type: "text", text: content }]
-  if (!content.startsWith(THINK_OPEN, start)) {
+  if (!content.startsWith(THINK_OPEN, start) && !content.startsWith(TOOL_CALL_OPEN, start)) {
     if (content[start] !== "{") return [{ type: "text", text: content }]
     const scan = scanJSONObject(content, start)
     if (scan.status !== "complete" || !isEnvelopeShape(scan.value)) return [{ type: "text", text: content }]
@@ -87,6 +101,23 @@ export function parsePollinationsProtocol(
       }
       segments.push({ type: "reasoning", text: content.slice(cursor + THINK_OPEN.length, end) })
       cursor = end + THINK_CLOSE.length
+      continue
+    }
+
+    if (content.startsWith(TOOL_CALL_OPEN, cursor)) {
+      const end = content.indexOf(TOOL_CALL_CLOSE, cursor + TOOL_CALL_OPEN.length)
+      if (end < 0) {
+        // Truncated envelope at the end: keep the remainder visible as text.
+        segments.push({ type: "text", text: content.slice(cursor) })
+        cursor = content.length
+        continue
+      }
+      const raw = content.slice(cursor, end + TOOL_CALL_CLOSE.length)
+      const call = decodeXmlToolCall(raw, tools, counter)
+      // A malformed or disqualified envelope demotes to visible text: it
+      // never executes and never becomes a tool error.
+      segments.push(call ?? { type: "text", text: raw })
+      cursor = end + TOOL_CALL_CLOSE.length
       continue
     }
 
@@ -116,7 +147,13 @@ export function parsePollinationsProtocol(
 
     const startOfText = cursor
     cursor++
-    while (cursor < content.length && !content.startsWith(THINK_OPEN, cursor) && content[cursor] !== "{") cursor++
+    while (
+      cursor < content.length &&
+      !content.startsWith(THINK_OPEN, cursor) &&
+      !content.startsWith(TOOL_CALL_OPEN, cursor) &&
+      content[cursor] !== "{"
+    )
+      cursor++
     segments.push({ type: "text", text: content.slice(startOfText, cursor) })
   }
 
@@ -231,9 +268,25 @@ function transformStream(stream: ReadableStream<LanguageModelV3StreamPart>, opti
         pending = pending.slice(end + THINK_CLOSE.length)
         continue
       }
+      if (pending.startsWith(TOOL_CALL_OPEN)) {
+        const end = pending.indexOf(TOOL_CALL_CLOSE, TOOL_CALL_OPEN.length)
+        if (end < 0) {
+          if (!flush) return
+          // Truncated envelope at stream end: keep it visible as text.
+          emitTextDelta(controller, pending)
+          pending = ""
+          return
+        }
+        const raw = pending.slice(0, end + TOOL_CALL_CLOSE.length)
+        const call = decodeXmlToolCall(raw, tools, counter)
+        if (call) emitSegment(controller, call)
+        else emitTextDelta(controller, raw)
+        pending = pending.slice(end + TOOL_CALL_CLOSE.length)
+        continue
+      }
       if (pending[0] === "<") {
-        // A "<" that cannot start a think block is ordinary text.
-        if (THINK_OPEN.startsWith(pending)) {
+        // A "<" that cannot start a think or tool_call block is ordinary text.
+        if (THINK_OPEN.startsWith(pending) || TOOL_CALL_OPEN.startsWith(pending)) {
           if (!flush) return
           emitTextDelta(controller, pending)
           pending = ""
@@ -315,13 +368,13 @@ function transformStream(stream: ReadableStream<LanguageModelV3StreamPart>, opti
       startPlain(controller)
       return
     }
-    if (trimmed.startsWith(THINK_OPEN)) {
+    if (trimmed.startsWith(THINK_OPEN) || trimmed.startsWith(TOOL_CALL_OPEN)) {
       mode = "protocol"
       pending = trimmed
       processProtocol(controller, flush)
       return
     }
-    if (THINK_OPEN.startsWith(trimmed)) {
+    if (THINK_OPEN.startsWith(trimmed) || TOOL_CALL_OPEN.startsWith(trimmed)) {
       if (!flush) return
       mode = "plain"
       startPlain(controller)
@@ -421,12 +474,21 @@ function toContent(segments: Segment[]): LanguageModelV3Content[] {
   return segments.map((segment) => segment)
 }
 
-// Serialized assistant-message shape: a "tool_calls" array of OpenAI-style
-// function calls. Shape check only; decodeToolCallsEnvelope applies the
-// strict sibling-key, role, offered-tool, and arguments gates.
+// Serialized assistant-message shape: "tool_calls" as an array of
+// OpenAI-style function calls, or — observed 2026-11-28 from GPT-6-Luna in
+// the real TUI — a single call echoed as one bare object, normalized here
+// to a one-element list. Shape check only; decodeToolCallsEnvelope applies
+// the strict sibling-key, role, offered-tool, and arguments gates.
+function toolCallEntries(value: Record<string, unknown>): unknown[] | undefined {
+  const raw = value.tool_calls
+  if (Array.isArray(raw)) return raw.length > 0 ? raw : undefined
+  if (isRecord(raw)) return [raw]
+  return undefined
+}
+
 function isToolCallsShape(value: Record<string, unknown>): boolean {
-  if (!Array.isArray(value.tool_calls) || value.tool_calls.length === 0) return false
-  return value.tool_calls.every(isFunctionCallShape)
+  const calls = toolCallEntries(value)
+  return calls !== undefined && calls.every(isFunctionCallShape)
 }
 
 function isFunctionCallShape(value: unknown): boolean {
@@ -516,7 +578,7 @@ function decodeToolCallsEnvelope(
   if (typeof record.content === "string" && record.content.trim()) {
     segments.push({ type: "text", text: record.content.trim() })
   }
-  for (const call of record.tool_calls as Array<{ function: { name: string; arguments: unknown } }>) {
+  for (const call of toolCallEntries(record) as Array<{ function: { name: string; arguments: unknown } }>) {
     const fn = call.function
     if (!tools.has(fn.name)) return undefined
     let parsed: unknown
@@ -544,6 +606,69 @@ function decodeToolCallsEnvelope(
     })
   }
   return segments
+}
+
+// XML dialect observed 2026-11-28 from GPT-6-Luna in the real TUI:
+// <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>,
+// sometimes several envelopes concatenated. Promotion is strict and matches
+// the JSON dialects: the envelope must be structurally complete, the tool
+// must have been offered, the argument keys must pass the same schema-shape
+// gate, and an argument whose declared type is not a string must itself be
+// valid JSON. String-typed (or untyped) arguments pass through as raw text,
+// which is how the observed model writes them (e.g. a bare regex). Any
+// failure demotes the whole envelope to visible text: it never partially
+// executes, and the tool layer's own schema validation still runs on every
+// promoted call.
+function decodeXmlToolCall(raw: string, tools: Map<string, unknown>, counter: Counter): Segment | undefined {
+  const inner = raw.slice(TOOL_CALL_OPEN.length, raw.length - TOOL_CALL_CLOSE.length)
+  const firstTag = inner.indexOf(ARG_KEY_OPEN)
+  const name = (firstTag < 0 ? inner : inner.slice(0, firstTag)).trim()
+  if (!name || name.includes("<") || !tools.has(name)) return undefined
+  const schema = tools.get(name)
+  const input: Record<string, unknown> = {}
+  if (firstTag >= 0) {
+    let cursor = firstTag
+    while (cursor < inner.length) {
+      // Whitespace between elements is tolerated; whitespace inside values
+      // is preserved.
+      if (/\s/.test(inner[cursor])) {
+        cursor++
+        continue
+      }
+      if (!inner.startsWith(ARG_KEY_OPEN, cursor)) return undefined
+      const keyEnd = inner.indexOf(ARG_KEY_CLOSE, cursor + ARG_KEY_OPEN.length)
+      if (keyEnd < 0) return undefined
+      const key = inner.slice(cursor + ARG_KEY_OPEN.length, keyEnd)
+      cursor = keyEnd + ARG_KEY_CLOSE.length
+      if (!inner.startsWith(ARG_VALUE_OPEN, cursor)) return undefined
+      const valueEnd = inner.indexOf(ARG_VALUE_CLOSE, cursor + ARG_VALUE_OPEN.length)
+      if (valueEnd < 0) return undefined
+      const value = inner.slice(cursor + ARG_VALUE_OPEN.length, valueEnd)
+      cursor = valueEnd + ARG_VALUE_CLOSE.length
+      if (!key || key in input) return undefined
+      const decoded = xmlArgumentValue(schema, key, value)
+      if (!decoded.ok) return undefined
+      input[key] = decoded.value
+    }
+  }
+  if (!inputQualifies(Object.keys(input), schema)) return undefined
+  return {
+    type: "tool-call",
+    toolCallId: `pollinations-call-${counter.next++}`,
+    toolName: name,
+    input: JSON.stringify(input),
+  }
+}
+
+function xmlArgumentValue(schema: unknown, key: string, raw: string): { ok: true; value: unknown } | { ok: false } {
+  const declared = isRecord(schema) && isRecord(schema.properties) ? schema.properties[key] : undefined
+  const type = isRecord(declared) ? declared.type : undefined
+  if (type === "string" || type === undefined) return { ok: true, value: raw }
+  try {
+    return { ok: true, value: JSON.parse(raw) }
+  } catch {
+    return { ok: false }
+  }
 }
 
 function flatInputQualifies(record: Record<string, unknown>, schema: unknown): boolean {

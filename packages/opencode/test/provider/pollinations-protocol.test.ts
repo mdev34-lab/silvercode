@@ -3,6 +3,9 @@ import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { parsePollinationsProtocol, pollinationsProtocolMiddleware } from "../../src/provider/pollinations-protocol"
 import { Parameters as ReadToolParameters } from "../../src/tool/read"
+import { Parameters as GrepToolParameters } from "../../src/tool/grep"
+import { Parameters as GlobToolParameters } from "../../src/tool/glob"
+import { Parameters as TodoToolParameters } from "../../src/tool/todo"
 import { ToolJsonSchema } from "../../src/tool/json-schema"
 
 const options: LanguageModelV3CallOptions = {
@@ -700,3 +703,230 @@ async function streamEvents(chunks: LanguageModelV3StreamPart[], params: Languag
   }
   return events
 }
+
+describe("GPT-6-Luna variants observed 2026-11-28 (real TUI)", () => {
+  // Both shapes come from the same real session driving "GPT 6 Luna (FREE)"
+  // through Pollinations (community/scriptsnsenses-sys/gpt-6-luna:free),
+  // which routes to Poe backends.
+  const agentToolOptions: LanguageModelV3CallOptions = {
+    prompt: [],
+    tools: [
+      { type: "function", name: "grep", inputSchema: ToolJsonSchema.fromSchema(GrepToolParameters as never) },
+      { type: "function", name: "glob", inputSchema: ToolJsonSchema.fromSchema(GlobToolParameters as never) },
+      { type: "function", name: "todowrite", inputSchema: ToolJsonSchema.fromSchema(TodoToolParameters as never) },
+    ],
+  }
+
+  test("decodes a serialized assistant message whose tool_calls is a single object", () => {
+    // Observed screenshot: tool_calls arrived as one bare object, not an
+    // array; the arguments string carries a JSON-escaped Windows path.
+    const envelope = JSON.stringify({
+      tool_calls: {
+        id: "pollinations-call-0",
+        type: "function",
+        function: { name: "read", arguments: JSON.stringify({ filePath: "C:\\Users\\Test\\popup.js" }) },
+      },
+      reasoning_content: "checking the popup script",
+      role: "assistant",
+      content: "",
+    })
+    expect(parsePollinationsProtocol(envelope, readToolOptions)).toEqual([
+      { type: "reasoning", text: "checking the popup script" },
+      {
+        type: "tool-call",
+        toolCallId: "pollinations-call-0",
+        toolName: "read",
+        input: JSON.stringify({ filePath: "C:\\Users\\Test\\popup.js" }),
+      },
+    ])
+  })
+
+  test("demotes an object-form tool_calls envelope for a tool that was not offered", () => {
+    const envelope = JSON.stringify({
+      tool_calls: { type: "function", function: { name: "shell", arguments: "{}" } },
+      role: "assistant",
+    })
+    expect(parsePollinationsProtocol(envelope, readToolOptions)).toEqual([{ type: "text", text: envelope }])
+  })
+
+  test("demotes an object-form envelope whose arguments string is not JSON", () => {
+    const envelope = JSON.stringify({
+      tool_calls: { type: "function", function: { name: "read", arguments: "{not json" } },
+      role: "assistant",
+    })
+    expect(parsePollinationsProtocol(envelope, readToolOptions)).toEqual([{ type: "text", text: envelope }])
+  })
+
+  test("demotes an object-form envelope whose arguments fail the tool's schema gate", () => {
+    const envelope = JSON.stringify({
+      tool_calls: { type: "function", function: { name: "read", arguments: JSON.stringify({ wrongKey: 1 }) } },
+      role: "assistant",
+    })
+    expect(parsePollinationsProtocol(envelope, readToolOptions)).toEqual([{ type: "text", text: envelope }])
+  })
+
+  test("promotes a leading XML tool_call with string arguments kept raw", () => {
+    // Observed paste: <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>
+    const xml =
+      "<tool_call>grep<arg_key>pattern</arg_key><arg_value>full\\s-?mode</arg_value><arg_key>include</arg_key><arg_value>*.js</arg_value></tool_call>"
+    expect(parsePollinationsProtocol(xml, agentToolOptions)).toEqual([
+      {
+        type: "tool-call",
+        toolCallId: "pollinations-call-0",
+        toolName: "grep",
+        input: JSON.stringify({ pattern: "full\\s-?mode", include: "*.js" }),
+      },
+    ])
+  })
+
+  test("promotes concatenated XML tool_call envelopes in order", () => {
+    const xml =
+      "<tool_call>grep<arg_key>pattern</arg_key><arg_value>full mode</arg_value></tool_call>" +
+      "<tool_call>glob<arg_key>pattern</arg_key><arg_value>*/</arg_value></tool_call>"
+    expect(parsePollinationsProtocol(xml, agentToolOptions)).toEqual([
+      { type: "tool-call", toolCallId: "pollinations-call-0", toolName: "grep", input: '{"pattern":"full mode"}' },
+      { type: "tool-call", toolCallId: "pollinations-call-1", toolName: "glob", input: '{"pattern":"*/"}' },
+    ])
+  })
+
+  test("demotes an XML tool_call whose typed argument is malformed JSON", () => {
+    // Observed paste: the todowrite payload was not valid JSON (missing
+    // separators). It must never execute; it stays visible as text.
+    const xml =
+      '<tool_call>todowrite<arg_key>todos</arg_key><arg_value>{"content": "Locate references", "status": "in_progress", "priority": "high"}{"content": "Remove code", "status": "pending" "priority": "high"}</arg_value></tool_call>'
+    expect(parsePollinationsProtocol(xml, agentToolOptions)).toEqual([{ type: "text", text: xml }])
+  })
+
+  test("demotes an XML tool_call naming a tool that was not offered", () => {
+    const xml = "<tool_call>shell<arg_key>command</arg_key><arg_value>pwd</arg_value></tool_call>"
+    expect(parsePollinationsProtocol(xml, agentToolOptions)).toEqual([{ type: "text", text: xml }])
+  })
+
+  test("demotes a structurally truncated XML tool_call envelope", () => {
+    const xml = "<tool_call>grep<arg_key>pattern</arg_key><arg_value>abc"
+    expect(parsePollinationsProtocol(xml, agentToolOptions)).toEqual([{ type: "text", text: xml }])
+  })
+
+  test("keeps prose that leads an XML tool_call as ordinary text", () => {
+    // The anchor is deliberate: envelopes that do not lead the content (or
+    // follow a think block) are quoted text, never executed.
+    const prose =
+      "Scope: remove the feature.\n<tool_call>grep<arg_key>pattern</arg_key><arg_value>x</arg_value></tool_call>"
+    expect(parsePollinationsProtocol(prose, agentToolOptions)).toEqual([{ type: "text", text: prose }])
+  })
+
+  test("promotes an XML tool_call that follows a think block", () => {
+    const mixed =
+      "<think>searching first</think>\n<tool_call>grep<arg_key>pattern</arg_key><arg_value>full mode</arg_value></tool_call>"
+    expect(parsePollinationsProtocol(mixed, agentToolOptions)).toEqual([
+      { type: "reasoning", text: "searching first" },
+      { type: "tool-call", toolCallId: "pollinations-call-0", toolName: "grep", input: '{"pattern":"full mode"}' },
+    ])
+  })
+
+  test("promotes a zero-argument XML tool_call when the tool requires nothing", () => {
+    const zeroToolOptions: LanguageModelV3CallOptions = {
+      prompt: [],
+      tools: [{ type: "function", name: "pwd", inputSchema: { type: "object", properties: {} } }],
+    }
+    expect(parsePollinationsProtocol("<tool_call>pwd</tool_call>", zeroToolOptions)).toEqual([
+      { type: "tool-call", toolCallId: "pollinations-call-0", toolName: "pwd", input: "{}" },
+    ])
+  })
+
+  test("streams an XML tool_call split across deltas like the batch parse", async () => {
+    const events = await streamEvents(
+      [
+        { type: "text-start", id: "upstream" },
+        { type: "text-delta", id: "upstream", delta: "<tool_call>grep<arg_key>pat" },
+        { type: "text-delta", id: "upstream", delta: "tern</arg_key><arg_value>full mode</arg" },
+        { type: "text-delta", id: "upstream", delta: "_value></tool_call>" },
+        { type: "text-end", id: "upstream" },
+        {
+          type: "finish",
+          usage,
+          finishReason: { unified: "stop", raw: "stop" },
+        },
+      ],
+      agentToolOptions,
+    )
+    expect(events.map((event) => event.type)).toEqual(["tool-call", "finish"])
+    expect(events[0]).toMatchObject({
+      toolCallId: "pollinations-call-0",
+      toolName: "grep",
+      input: '{"pattern":"full mode"}',
+    })
+    expect(events.at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+  })
+
+  test("streams an object-form tool_calls envelope like the batch parse", async () => {
+    const envelope = JSON.stringify({
+      tool_calls: {
+        type: "function",
+        function: { name: "read", arguments: JSON.stringify({ filePath: "/tmp/example" }) },
+      },
+      role: "assistant",
+      content: "",
+    })
+    const events = await streamEvents(
+      [
+        { type: "text-start", id: "upstream" },
+        { type: "text-delta", id: "upstream", delta: envelope },
+        { type: "text-end", id: "upstream" },
+        {
+          type: "finish",
+          usage,
+          finishReason: { unified: "stop", raw: "stop" },
+        },
+      ],
+      readToolOptions,
+    )
+    expect(events.map((event) => event.type)).toEqual(["tool-call", "finish"])
+    expect(events[0]).toMatchObject({
+      toolCallId: "pollinations-call-0",
+      toolName: "read",
+      input: '{"filePath":"/tmp/example"}',
+    })
+    expect(events.at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+  })
+})
+
+describe("mixed prose + XML shape observed 2026-11-28 (residual, by design)", () => {
+  // Marco's paste shows model text ("Scope: …") in the same visible block as
+  // the XML envelopes. When that mix arrives as ONE text part, the anchor
+  // keeps everything ordinary text: nothing executes and the turn ends
+  // without tool calls. This is deliberate — mid-prose promotion could
+  // execute quoted examples — and it is the known residual gap.
+  const agentToolOptions: LanguageModelV3CallOptions = {
+    prompt: [],
+    tools: [
+      { type: "function", name: "grep", inputSchema: ToolJsonSchema.fromSchema(GrepToolParameters as never) },
+      { type: "function", name: "todowrite", inputSchema: ToolJsonSchema.fromSchema(TodoToolParameters as never) },
+    ],
+  }
+
+  test("prose plus a malformed XML envelope in one part: nothing executes", () => {
+    const mixed =
+      "Scope: remove the feature and verify nothing is left behind.\n" +
+      '<tool_call>todowrite<arg_key>todos</arg_key><arg_value>{"content": "Locate references", "status": "pending" "priority": "high"}</arg_value></tool_call>' +
+      "<tool_call>grep<arg_key>pattern</arg_key><arg_value>full mode</arg_value></tool_call>"
+    expect(parsePollinationsProtocol(mixed, agentToolOptions)).toEqual([{ type: "text", text: mixed }])
+  })
+
+  test("streams the mixed shape as plain text with an unchanged finish reason", async () => {
+    const mixed =
+      "Scope: remove the feature.\n<tool_call>grep<arg_key>pattern</arg_key><arg_value>full mode</arg_value></tool_call>"
+    const events = await streamEvents(
+      [
+        { type: "text-start", id: "upstream" },
+        { type: "text-delta", id: "upstream", delta: mixed.slice(0, 20) },
+        { type: "text-delta", id: "upstream", delta: mixed.slice(20) },
+        { type: "text-end", id: "upstream" },
+        { type: "finish", usage, finishReason: { unified: "stop", raw: "stop" } },
+      ],
+      agentToolOptions,
+    )
+    expect(events.map((event) => event.type)).toEqual(["text-start", "text-delta", "text-delta", "text-end", "finish"])
+    expect(events.at(-1)).toMatchObject({ finishReason: { unified: "stop" } })
+  })
+})
