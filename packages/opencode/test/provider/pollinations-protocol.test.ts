@@ -1043,6 +1043,23 @@ describe("XML function-call form observed 2026-11-28 (live agent-loop run)", () 
     expect(events[0]).toMatchObject({ toolName: "grep", input: '{"pattern":"full mode"}' })
     expect(events.at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
   })
+
+  test("quote scanner handles escaped backslashes and escaped quotes", () => {
+    // A quote preceded by an even run of backslashes closes the value; an odd
+    // run escapes the quote itself.
+    expect(parsePollinationsProtocol('<tool_call>read(filePath="C:\\\\")</tool_call>', readGrepOptions)).toEqual([
+      { type: "tool-call", toolCallId: "pollinations-call-0", toolName: "read", input: '{"filePath":"C:\\\\\"}' },
+    ])
+    expect(parsePollinationsProtocol('<tool_call>read(filePath="a\\"b")</tool_call>', readGrepOptions)).toEqual([
+      { type: "tool-call", toolCallId: "pollinations-call-0", toolName: "read", input: '{"filePath":"a\\"b"}' },
+    ])
+  })
+
+  test("invalid JSON escapes still demote instead of being repaired", () => {
+    expect(parsePollinationsProtocol('<tool_call>read(filePath="C:\\Users")</tool_call>', readGrepOptions)).toEqual([
+      { type: "text", text: '<tool_call>read(filePath="C:\\Users")</tool_call>' },
+    ])
+  })
 })
 
 describe("exhaustive chunk-cut parity (batch vs stream)", () => {
@@ -1113,6 +1130,10 @@ describe("exhaustive chunk-cut parity (batch vs stream)", () => {
       '<tool_call>shell(command="pwd")</tool_call><tool_call>grep(pattern="y")</tool_call>',
     ],
     ["stray closer with redundant tool_call close", '<tool_call>grep(pattern="y")</arg_value></tool_call>'],
+    [
+      "function form with escaped backslash and escaped quote",
+      '<tool_call>grep(pattern="C:\\\\\\"x", path="/tmp/x")</tool_call>',
+    ],
   ]
 
   for (const [name, content] of fixtures) {

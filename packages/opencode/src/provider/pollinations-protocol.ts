@@ -762,8 +762,19 @@ function decodeXmlCallArguments(
       skipWhitespace()
       if (cursor >= content.length) return { status: "incomplete" }
       if (content[cursor] !== '"') return { status: "malformed" }
+      // A quote closes the value only when preceded by an even number of
+      // backslashes: an odd run escapes the quote itself, an even run ends
+      // in an escaped backslash and the quote is real. JSON.parse below
+      // still validates every escape strictly.
       let valueEnd = cursor + 1
-      while (valueEnd < content.length && (content[valueEnd] !== '"' || content[valueEnd - 1] === "\\")) valueEnd++
+      while (valueEnd < content.length) {
+        if (content[valueEnd] === '"') {
+          let backslashes = 0
+          for (let k = valueEnd - 1; k > cursor && content[k] === "\\"; k--) backslashes++
+          if (backslashes % 2 === 0) break
+        }
+        valueEnd++
+      }
       if (valueEnd >= content.length) return { status: "incomplete" }
       let raw: string
       try {
