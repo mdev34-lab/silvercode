@@ -84,9 +84,10 @@ function clean(dir: string) {
 // in the same file process. fs.rm exposes no retry count, so the whole
 // delete span is labeled as "rm". File attribution uses Bun.main:
 // process.argv[1] is stale under serial multi-file bun test runs (pinned
-// 1.3.14 reproduction: every file observed argv[1] as the last-run file in
-// the process). A begin line without its end line marks an incomplete cycle
-// (e.g. a hung phase); which phase hung is not identified.
+// 1.3.14 reproduction: argv[1] names the first file the process ran and
+// stays stale for every subsequent file). A begin line without its end
+// line marks an incomplete cycle (e.g. a hung phase); which phase hung is
+// not identified.
 type FixtureSpans = Record<string, number>
 
 let fixtureCycle = 0
