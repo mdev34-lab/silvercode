@@ -151,10 +151,14 @@ models.opencode.ai):
    object form is pre-existing and used in 10+ other call sites, `slashName` mapping and
    `enabled` booleans match existing patterns, and no component uses `SessionContext`
    outside the provider.
-3. Therefore the failure classes that match "**crash with no terminal output**" exactly
-   are precisely the ones in the table above that show *nothing*:
-   - **Native @opentui session/sink-layer failure** (B2) — best fit: silent `exit(0)`,
-     error text exists only in the console cache, terminal restored cleanly.
+3. The failure classes that match "**crash with no terminal output**" are therefore
+   the ones in the table above that show *nothing*. Ranked as candidates — **none was
+   observed firing here, and the original failure was not reproduced, so this is a
+   ranked hypothesis, not a confirmed root cause**:
+   - **Native @opentui session/sink-layer failure** (B2) — strongest candidate: it is
+     the only code-verified path that yields silent `exit(0)` with the error text left
+     only in the console cache and the terminal restored cleanly. It is a candidate
+     because it *would* produce the reported symptom, not because it was seen doing so.
    - **An error whose `cliErrorMessage` is `""`** (B3) — silent except a newline.
    - A no-arg `ExitProvider exit()` (typed `exit`/`quit`/`:q` at
      `component/prompt/index.tsx:1023`, `app.exit`, update-complete at `app.tsx:1202`,
@@ -166,7 +170,8 @@ models.opencode.ai):
    provider, no prior runs** (log dir empty, no `tui.json`, no cores, dmesg clean), and
    none of the repro matrix above crashes. The specific input that trips it (user's
    terminal emulator, real provider streaming, message content, or config) is not
-   present here.
+   present here. Which candidate actually fired can only be settled by capturing it —
+   see the recipe below.
 
 ### Capture recipe for the next occurrence
 
@@ -179,13 +184,26 @@ Run the TUI with:
 ### Recommended fixes (will make the actual crash visible next time)
 
 1. **`app.tsx`**: on *any* renderer `destroy` — not only inside `stopOnError` — capture
-   `renderer.console.getCachedLogs()` into `exit.consoleLogs`; when `exit.reason` is
-   still `undefined` at shutdown, synthesize a reason (e.g.
-   `new Error("renderer destroyed unexpectedly")`). This closes B1+B2 in one place.
+   `renderer.console.getCachedLogs()` into `exit.consoleLogs`. Do **not** treat every
+   reason-less destroy as a crash: intentional shutdowns also destroy the renderer
+   without a reason (the SIGHUP handler's `destroyRenderer(renderer)`, reason-less
+   `ExitProvider exit()` — which accepts an optional reason — update-complete, and
+   typed `exit`/`quit`/`:q`). Mark those paths explicitly (e.g. an `exit.intentional`
+   flag, set inside `ExitProvider`'s `exit()` whenever it is called without a reason
+   and in the SIGHUP handler), and at shutdown synthesize a reason (e.g.
+   `new Error("renderer destroyed unexpectedly")`) only when
+   `exit.reason === undefined && !exit.intentional`. That surfaces the cached logs —
+   and the underlying error — for genuine crashes (B1+B2) without printing a false
+   crash on normal exits.
 2. **`app.tsx:403`**: use `cliErrorMessage(...) || errorFormat(...)` so an empty string
    falls through to the formatted error (B3).
-3. **`cli/cmd/tui.ts`**: pass a `log` callback to `createTuiWorker` that writes via
-   `process.stderr.write` directly (bypasses the console override and survives as plain
-   output after restore), and stop the TUI (not just `process.exitCode = 1`) when
-   `onExit` fires so the worker-death notice cannot be masked by the trailing
-   `process.exit(0)` (B4).
+3. **`cli/cmd/tui.ts` + `worker-process.ts`**: **buffer** worker log messages instead
+   of writing them immediately, and flush the buffer to stderr in `tui.ts` *after*
+   `run()` completes — renderer destroyed, terminal restored — next to where the exit
+   reason is printed. Writing immediately does not help regardless of the target: the
+   current default logger already captured the pre-override `console.error` (which
+   writes directly to stderr), but the write still happens while the alternate screen
+   is active, so the bytes are hidden and discarded on restore — a
+   `process.stderr.write` callback alone would be equally redundant. Also stop the TUI
+   (not just `process.exitCode = 1`) when `onExit` fires so the worker-death notice
+   cannot be masked by the trailing `process.exit(0)` (B4).
