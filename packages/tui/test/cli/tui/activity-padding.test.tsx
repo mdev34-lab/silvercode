@@ -513,9 +513,8 @@ function mountQuestions(size: keyof typeof SIZES, insideBlock: boolean) {
   })
 }
 
-// Tools the transcript renders outside any activity block: a single call is not
-// a run, and a non-work call ends the run it lands in. Their rows must keep the
-// spacing the transcript draws for itself.
+// Transcript-level tools include non-work calls and single non-shell calls.
+// Shell calls use activity blocks even when they are the only work call.
 function mountOutsideBlock() {
   const session = sessionInfo(SESSION, { title: "Sequencing the parser" })
   const user = userMessage("msg_00_user", SESSION)
@@ -1219,21 +1218,23 @@ describe("activity block spacing", () => {
     })
   }
 
-  test("transcript-level tools keep their own spacing", async () => {
+  test("transcript-level tools keep their spacing and singleton shell calls use a block", async () => {
     const { app } = await mountOutsideBlock()
     await settle(app)
     const frame = await settledFrame(app, "After the command.")
     // Every measurement is taken from an assistant text row, which sits on the
     // transcript column, so no needle is read from a cropped sidebar column.
     const anchor = "After the todos."
+    const shellHeader = "− Ran 1 command"
 
-    // A lone bash call is not a run: its panel keeps the transcript margin row
-    // above its own top padding row, its own gap row between the command and the
-    // output, and its bottom padding row plus the text margin below it. This is
-    // the anatomy a panel inside a block does not get.
-    expect(between(rowsOf(frame, anchor), anchor, "$ ls -la src")).toEqual(["", ""])
-    expect(between(rowsOf(frame, anchor), "$ ls -la src", "widget.py")).toEqual([""])
-    expect(between(rowsOf(frame, anchor), "widget.py", "After the command.")).toEqual(["", ""])
+    // The singleton shell call now gets a collapsed-block header and its native
+    // expanded panel as detail. Detail content remains compact and aligned.
+    expectOneBlankRowBetween(frame, anchor, "After the todos.", shellHeader)
+    expectNoBlankRowBetween(frame, anchor, shellHeader, "$ ls -la src")
+    expectNoBlankRowBetween(frame, anchor, "$ ls -la src", "widget.py")
+    expectOneBlankRowBetween(frame, anchor, "widget.py", "After the command.")
+    expect(columnOf(frame, shellHeader)).toBe(columnOf(frame, "After the command."))
+    expect(columnOf(frame, "$ ls -la src")).toBe(columnOf(frame, shellHeader) + 2)
 
     // A non-work call ends the run: one blank row below the block's last detail
     // row, and it stays on the transcript column.

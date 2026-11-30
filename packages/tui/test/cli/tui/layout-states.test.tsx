@@ -11,7 +11,6 @@ import {
   sessionInfo,
   settle,
   snapshot,
-  spansOf,
   textPart,
   userMessage,
   type MountOptions,
@@ -221,8 +220,9 @@ describe("session layout states (#241)", () => {
         if (state === "idle" || state === "working") expect(frame).toContain("ctrl+p commands")
 
         if (state === "working") {
-          // Work state: live reasoning label plus the interrupt affordance.
-          expectWholeWords(await spansOf(app), ["Thinking", "esc interrupt"])
+          // A singleton shell run collapses its reasoning into the live command
+          // block while keeping the interrupt affordance visible.
+          expectWholeWords(frame, ["Running command...", "esc interrupt"])
         }
         if (state === "error") {
           // Failure cannot hide behind an idle-looking screen: the status line

@@ -170,7 +170,7 @@ async function mountSession(options: { height?: number; width?: number } = {}) {
       tui,
       activity: () => activity(),
       activityAllExpanded: () => false,
-      activityExpanded: () => false,
+      activityExpanded: () => true,
       toggleActivity: () => {},
     }
     return (
