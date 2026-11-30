@@ -85,7 +85,7 @@ import { elapsed, useClock } from "../../util/clock"
 import { formatTranscriptPaged } from "../../util/transcript"
 import { formatGenerationMetrics } from "../../util/generation-metrics"
 import { sessionEpilogue } from "../../util/presentation"
-import { setPreLayoutSiblingMargin } from "../../util/layout"
+import { resolveSessionLayout, SESSION_WIDE_THRESHOLD, setPreLayoutSiblingMargin } from "../../util/layout"
 import { useTuiConfig } from "../../config"
 import { useClipboard } from "../../context/clipboard"
 import { nextThinkingMode, reasoningOpen, reasoningSummary, useThinkingMode, type ThinkingMode } from "../../context/thinking"
@@ -207,6 +207,9 @@ const sessionGlobalUnfocusedBindingCommands = ["session.first", "session.last"] 
 
 const context = createContext<{
   width: number
+  codexLayout?: boolean
+  userWidth?: number
+  assistantWidth?: number
   sessionID: string
   conceal: () => boolean
   thinkingMode: () => ThinkingMode
@@ -352,7 +355,7 @@ export function Session() {
   // stored, `undefined` follows the global default (solid store merges).
   const [activityOverrides, setActivityOverrides] = createStore<Record<string, boolean | undefined>>({})
 
-  const wide = createMemo(() => dimensions().width > 120)
+  const wide = createMemo(() => dimensions().width > SESSION_WIDE_THRESHOLD)
   const sidebarVisible = createMemo(() => {
     if (session()?.parentID) return false
     if (sidebarOpen()) return true
@@ -360,7 +363,15 @@ export function Session() {
     return false
   })
   const showTimestamps = createMemo(() => timestamps() === "show")
-  const contentWidth = createMemo(() => dimensions().width - (sidebarVisible() ? 42 : 0) - 4)
+  const layout = createMemo(() =>
+    resolveSessionLayout({
+      terminalWidth: dimensions().width,
+      sidebarVisible: sidebarVisible(),
+      promptMaxWidth: tuiConfig.session?.max_width,
+      messageMaxWidth: tuiConfig.session?.message_max_width,
+    }),
+  )
+  const contentWidth = createMemo(() => layout().contentWidth)
   const providers = createMemo(() => Model.index(sync.data.provider))
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
@@ -858,6 +869,10 @@ export function Session() {
       title: sidebarVisible() ? "Hide sidebar" : "Show sidebar",
       value: "session.sidebar.toggle",
       category: "Session",
+      enabled: !session()?.parentID,
+      slash: {
+        name: "sidebar",
+      },
       run: () => {
         batch(() => {
           const isVisible = sidebarVisible()
@@ -1399,6 +1414,15 @@ export function Session() {
           get width() {
             return contentWidth()
           },
+          get codexLayout() {
+            return layout().codexLayout
+          },
+          get userWidth() {
+            return layout().userWidth
+          },
+          get assistantWidth() {
+            return layout().assistantWidth
+          },
           sessionID: route.sessionID,
           conceal,
           thinkingMode,
@@ -1557,7 +1581,7 @@ export function Session() {
                   )}
                 </For>
               </scrollbox>
-              <box flexShrink={0}>
+              <box flexShrink={0} width="100%" alignItems="center">
                 {/* Sits in the gap row between transcript and prompt, so it
                     covers no output and shifts nothing when it appears. */}
                 <Show when={scrolledAway()}>
@@ -1578,56 +1602,58 @@ export function Session() {
                     </text>
                   </box>
                 </Show>
-                <Show when={permissions().length > 0}>
-                  <PermissionPrompt
-                    request={permissions()[0]}
-                    directory={sync.session.get(permissions()[0].sessionID)?.directory}
-                  />
-                </Show>
-                <Show when={permissions().length === 0 && questions().length > 0}>
-                  <QuestionPrompt
-                    request={questions()[0]}
-                    directory={sync.session.get(questions()[0].sessionID)?.directory}
-                  />
-                </Show>
-                <Show when={session()?.parentID}>
-                  <SubagentFooter />
-                </Show>
-                <Show when={visible()}>
-                  <pluginRuntime.Slot
-                    name="session_prompt"
-                    mode="replace"
-                    session_id={route.sessionID}
-                    visible={visible()}
-                    disabled={disabled()}
-                    on_submit={toBottom}
-                    ref={bind}
-                  >
-                    <Prompt
-                      visible={visible()}
-                      ref={bind}
-                      disabled={disabled()}
-                      onSubmit={() => {
-                        toBottom()
-                      }}
-                      sessionID={route.sessionID}
-                      right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
-                      hint={
-                        // Session identity lives in the sidebar; when that is
-                        // hidden (narrow terminal or toggled off) the status
-                        // line names the session instead of the directory the
-                        // sidebar footer would otherwise repeat (#241).
-                        sidebarVisible() ? undefined : (
-                          <box marginLeft={1} flexShrink={1} minWidth={0}>
-                            <text fg={theme.text} wrapMode="none">
-                              {session()?.title}
-                            </text>
-                          </box>
-                        )
-                      }
+                <box width="100%" maxWidth={layout().promptMaxWidth}>
+                  <Show when={permissions().length > 0}>
+                    <PermissionPrompt
+                      request={permissions()[0]}
+                      directory={sync.session.get(permissions()[0].sessionID)?.directory}
                     />
-                  </pluginRuntime.Slot>
-                </Show>
+                  </Show>
+                  <Show when={permissions().length === 0 && questions().length > 0}>
+                    <QuestionPrompt
+                      request={questions()[0]}
+                      directory={sync.session.get(questions()[0].sessionID)?.directory}
+                    />
+                  </Show>
+                  <Show when={session()?.parentID}>
+                    <SubagentFooter />
+                  </Show>
+                  <Show when={visible()}>
+                    <pluginRuntime.Slot
+                      name="session_prompt"
+                      mode="replace"
+                      session_id={route.sessionID}
+                      visible={visible()}
+                      disabled={disabled()}
+                      on_submit={toBottom}
+                      ref={bind}
+                    >
+                      <Prompt
+                        visible={visible()}
+                        ref={bind}
+                        disabled={disabled()}
+                        onSubmit={() => {
+                          toBottom()
+                        }}
+                        sessionID={route.sessionID}
+                        right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
+                        hint={
+                          // Session identity lives in the sidebar; when that is
+                          // hidden (narrow terminal or toggled off) the status
+                          // line names the session instead of the directory the
+                          // sidebar footer would otherwise repeat (#241).
+                          sidebarVisible() ? undefined : (
+                            <box marginLeft={1} flexShrink={1} minWidth={0}>
+                              <text fg={theme.text} wrapMode="none">
+                                {session()?.title}
+                              </text>
+                            </box>
+                          )
+                        }
+                      />
+                    </pluginRuntime.Slot>
+                  </Show>
+                </box>
               </box>
             </Show>
             <Toast />
@@ -1736,9 +1762,11 @@ function UserMessageRow(props: {
         <box
           id={props.message.id}
           ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
-          border={["left"]}
-          borderColor={color()}
-          customBorderChars={SplitBorder.customBorderChars}
+          width={ctx.codexLayout ? "100%" : undefined}
+          alignItems={ctx.codexLayout ? "flex-end" : undefined}
+          border={ctx.codexLayout ? undefined : ["left"]}
+          borderColor={ctx.codexLayout ? undefined : color()}
+          customBorderChars={ctx.codexLayout ? undefined : SplitBorder.customBorderChars}
           marginTop={props.index === 0 ? 0 : 1}
         >
           <box
@@ -1749,9 +1777,14 @@ function UserMessageRow(props: {
               setHover(false)
             }}
             onMouseUp={props.onMouseUp}
+            maxWidth={ctx.codexLayout ? ctx.userWidth : undefined}
+            border={ctx.codexLayout ? ["right"] : undefined}
+            borderColor={ctx.codexLayout ? color() : undefined}
+            customBorderChars={ctx.codexLayout ? SplitBorder.customBorderChars : undefined}
             paddingTop={1}
             paddingBottom={1}
             paddingLeft={2}
+            paddingRight={ctx.codexLayout ? 2 : undefined}
             backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
             flexShrink={0}
           >
@@ -2082,7 +2115,7 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
         {(report) => <ReviewFinish review={{ report: report(), analysis: "", raw: execution()?.raw }} />}
       </Show>
       <Show when={props.parts.some((x) => x.type === "tool" && x.tool === "task")}>
-        <box paddingTop={1} paddingLeft={3}>
+        <box paddingTop={1} paddingLeft={3} maxWidth={ctx.assistantWidth}>
           <text fg={theme.text}>
             {childShortcut()}
             <span style={{ fg: theme.textMuted }}> view subagents</span>
@@ -2112,7 +2145,7 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
         <Match
           when={((props.last || final()) && !isFinishOnly()) || props.message.error?.name === "MessageAbortedError"}
         >
-          <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
+          <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3} maxWidth={ctx.assistantWidth}>
             <text marginTop={1}>
               <span
                 style={{
@@ -2154,7 +2187,7 @@ export function AssistantMessageError(props: { error: unknown }) {
   const [expanded, setExpanded] = createSignal(false)
   const message = createMemo(() => errorMessage(props.error))
   const maxLines = COLLAPSED_TOOL_PREVIEW_LINES
-  const maxChars = createMemo(() => maxLines * Math.max(20, ctx.width - 6))
+  const maxChars = createMemo(() => maxLines * Math.max(20, (ctx.assistantWidth ?? ctx.width) - 6))
   const collapsed = createMemo(() => collapseToolOutput(message(), maxLines, maxChars()))
   const visible = createMemo(() => (expanded() || !collapsed().overflow ? message() : collapsed().output))
 
@@ -2165,6 +2198,8 @@ export function AssistantMessageError(props: { error: unknown }) {
       paddingTop={1}
       paddingBottom={1}
       paddingLeft={2}
+      paddingRight={2}
+      maxWidth={ctx.assistantWidth}
       marginTop={1}
       backgroundColor={hover() && collapsed().overflow ? theme.backgroundMenu : theme.backgroundPanel}
       customBorderChars={SplitBorder.customBorderChars}
@@ -2241,6 +2276,7 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
       <box
         ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
         paddingLeft={detail ? ACTIVITY_DETAIL_INDENT : 3}
+        maxWidth={ctx.assistantWidth}
         // Inside a block a nested reasoning row is one more compact detail row
         // under the header, so it drops the transcript-level blank row; the
         // panel above it already pads its own bottom.
@@ -2328,7 +2364,13 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
   const { theme, syntax } = useTheme()
   return (
     <Show when={props.part.text.trim()}>
-      <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3} marginTop={1} flexShrink={0}>
+      <box
+        ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+        paddingLeft={3}
+        maxWidth={ctx.assistantWidth}
+        marginTop={1}
+        flexShrink={0}
+      >
         <markdown
           syntaxStyle={syntax()}
           streaming={true}
