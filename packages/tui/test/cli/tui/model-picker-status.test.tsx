@@ -333,7 +333,7 @@ describe("model picker status cell", () => {
       realSetInterval(fn, ms === 15_000 ? 25 : ms, ...args)) as typeof setInterval
     let harness: Harness | undefined
     try {
-      harness = await mountModelDialog(56, 40, {
+      const mounted = await mountModelDialog(56, 40, {
         favorite: [
           { providerID: "pollinations", modelID: LONG_ID },
           { providerID: "pollinations", modelID: NEBULAR_ID },
@@ -345,11 +345,12 @@ describe("model picker status cell", () => {
           [QUANTUM_ID]: "error",
         },
       })
-      harness.dialog.replace(() => <DialogModel />)
+      harness = mounted
+      mounted.dialog.replace(() => <DialogModel />)
       const frame = await waitFor(
-        harness.app,
+        mounted.app,
         () => {
-          const text: string = harness.app.captureCharFrame()
+          const text: string = mounted.app.captureCharFrame()
           return text.includes("● working") && text.includes("● degraded") && text.includes("● failing")
             ? text
             : undefined
