@@ -71,6 +71,15 @@ const SHORT_ID = "openai/gpt-5.6-luna"
 const SHORT_NAME = "GPT-5.6 Luna"
 const LONG_ID = "community/acme/starlight-cascade-70b"
 const LONG_NAME = "Starlight Cascade 70B Chat (community)"
+const NEBULAR_ID = "community/acme/nebular-frontier-13b"
+const NEBULAR_NAME = "Nebular Frontier 13B Chat (community)"
+const QUANTUM_ID = "community/acme/quantum-harbor-8b"
+const QUANTUM_NAME = "Quantum Harbor 8B Instruct (community)"
+// Wide-character name: 18 CJK glyphs are 18 UTF-16 code units (inside the
+// 34-unit truncation budget) but 36 display columns (outside it), so the
+// character-counted truncation lets this row overflow its title budget.
+const WIDE_ID = "community/acme/qianfan-cosmos-32b"
+const WIDE_NAME = "星辰大海量子计算模型星辰大海量子计算 (community)"
 
 const providersPayload = {
   providers: [
@@ -84,6 +93,9 @@ const providersPayload = {
         [
           testModel({ id: SHORT_ID, name: SHORT_NAME, input: 0.15, output: 0.9, context: 1_050_000 }),
           testModel({ id: LONG_ID, name: LONG_NAME, input: 0.1, output: 0.1, context: 128_000 }),
+          testModel({ id: NEBULAR_ID, name: NEBULAR_NAME, input: 0.1, output: 0.1, context: 128_000 }),
+          testModel({ id: QUANTUM_ID, name: QUANTUM_NAME, input: 0.1, output: 0.1, context: 128_000 }),
+          testModel({ id: WIDE_ID, name: WIDE_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({
             id: "moonshotai/kimi-k2.7-code",
             name: "Kimi K2.7 Code",
@@ -98,9 +110,13 @@ const providersPayload = {
   default: {},
 }
 
-function createHarnessFetch() {
+function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error"> = {}) {
   const events = createEventSource()
-  const calls = createFetch((url) => {
+  const calls = createFetch((url, request) => {
+    if (url.pathname === "/provider/probe" && request.body) {
+      const body = JSON.parse(request.body) as { modelID: string }
+      return json({ outcome: probes[body.modelID] ?? "ok" })
+    }
     if (url.pathname === "/config") return json({})
     if (url.pathname === "/config/providers") return json(providersPayload)
     if (url.pathname === "/agent") return json([])
@@ -118,15 +134,23 @@ type Harness = {
   dispose: () => Promise<void>
 }
 
-async function mountModelDialog(width: number, height: number): Promise<Harness> {
+async function mountModelDialog(
+  width: number,
+  height: number,
+  seed: {
+    favorite?: { providerID: string; modelID: string }[]
+    recent?: { providerID: string; modelID: string }[]
+    probes?: Record<string, "ok" | "transient" | "error">
+  } = {},
+): Promise<Harness> {
   const tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, "{}")
   // Seed the pinned models the way `local.model.toggleFavorite` persists them.
   await Bun.write(
     `${tmp.path}/model.json`,
     JSON.stringify({
-      recent: [],
-      favorite: [
+      recent: seed.recent ?? [],
+      favorite: seed.favorite ?? [
         { providerID: "pollinations", modelID: SHORT_ID },
         { providerID: "pollinations", modelID: LONG_ID },
       ],
@@ -134,7 +158,7 @@ async function mountModelDialog(width: number, height: number): Promise<Harness>
       coupled: {},
     }),
   )
-  const { events, fetch } = createHarnessFetch()
+  const { events, fetch } = createHarnessFetch(seed.probes)
   const config = createTuiResolvedConfig({})
   let captured: Pick<Harness, "dialog"> | undefined
   let done!: () => void
@@ -270,6 +294,96 @@ describe("model picker status cell", () => {
       const long = rowOf(frame, LONG_NAME)
       expect(long).not.toContain("…")
       expect(long.trimEnd()).toMatch(/● \w+$/)
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("keeps the status fixed on the right when the current model is a long pinned name at 56 columns", async () => {
+    // The current-model marker (leading ●) takes a column the budget must
+    // already account for, so pin the long name as the current selection.
+    const harness = await mountModelDialog(56, 40, {
+      recent: [{ providerID: "pollinations", modelID: LONG_ID }],
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("Pinned") && text.includes("● unknown") ? text : undefined
+      })
+      const current = rowOf(frame, "Starlight")
+      expect(current).toContain("…")
+      expect(current).not.toContain("(community)")
+      expect(current.trimEnd()).toMatch(/● \w+$/)
+      const short = rowOf(frame, SHORT_NAME)
+      // The marker column is accounted for: both right edges still align.
+      expect(short.trimEnd().length).toBe(current.trimEnd().length)
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("keeps every health status fixed on the right at 56 columns", async () => {
+    // One favorite per probe outcome; the probe loop settles one favorite
+    // per 15s tick, so this test waits out three ticks.
+    const harness = await mountModelDialog(56, 40, {
+      favorite: [
+        { providerID: "pollinations", modelID: LONG_ID },
+        { providerID: "pollinations", modelID: NEBULAR_ID },
+        { providerID: "pollinations", modelID: QUANTUM_ID },
+      ],
+      probes: {
+        [LONG_ID]: "ok",
+        [NEBULAR_ID]: "transient",
+        [QUANTUM_ID]: "error",
+      },
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const deadline = Date.now() + 120_000
+      let frame = ""
+      while (Date.now() < deadline) {
+        await harness.app.renderOnce()
+        try {
+          frame = harness.app.captureCharFrame()
+        } catch {
+          continue
+        }
+        if (frame.includes("● working") && frame.includes("● degraded") && frame.includes("● failing")) break
+        await Bun.sleep(250)
+      }
+      if (!frame.includes("● working") || !frame.includes("● degraded") || !frame.includes("● failing"))
+        throw new Error(`health statuses never settled:\n${frame}`)
+      const working = rowOf(frame, "Starlight")
+      const degraded = rowOf(frame, "Nebular")
+      const failing = rowOf(frame, "Quantum")
+      expect(working.trimEnd()).toMatch(/● working$/)
+      expect(degraded.trimEnd()).toMatch(/● degraded$/)
+      expect(failing.trimEnd()).toMatch(/● failing$/)
+      // "degraded" is one column wider than the others; the right edges
+      // still align and each title still makes room with an ellipsis.
+      expect(working.trimEnd().length).toBe(degraded.trimEnd().length)
+      expect(degraded.trimEnd().length).toBe(failing.trimEnd().length)
+      for (const line of [working, degraded, failing]) expect(line).toContain("…")
+    } finally {
+      await harness.dispose()
+    }
+  }, 150_000)
+
+  test("keeps the status cell intact when a wide-character name overflows its truncation budget", async () => {
+    // Locale.truncate counts UTF-16 code units, so a CJK-heavy name can
+    // exceed its display budget. The status cell must survive regardless.
+    const harness = await mountModelDialog(56, 40, {
+      favorite: [{ providerID: "pollinations", modelID: WIDE_ID }],
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("Pinned") && text.includes("● unknown") ? text : undefined
+      })
+      const wide = rowOf(frame, "星辰")
+      expect(wide.trimEnd()).toMatch(/● unknown$/)
     } finally {
       await harness.dispose()
     }
