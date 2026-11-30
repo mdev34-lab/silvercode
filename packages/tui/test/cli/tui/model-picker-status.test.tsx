@@ -324,36 +324,39 @@ describe("model picker status cell", () => {
   })
 
   test("keeps every health status fixed on the right at 56 columns", async () => {
-    // One favorite per probe outcome; the probe loop settles one favorite
-    // per 15s tick, so this test waits out three ticks.
-    const harness = await mountModelDialog(56, 40, {
-      favorite: [
-        { providerID: "pollinations", modelID: LONG_ID },
-        { providerID: "pollinations", modelID: NEBULAR_ID },
-        { providerID: "pollinations", modelID: QUANTUM_ID },
-      ],
-      probes: {
-        [LONG_ID]: "ok",
-        [NEBULAR_ID]: "transient",
-        [QUANTUM_ID]: "error",
-      },
-    })
+    // One favorite per probe outcome. The probe loop settles one favorite
+    // per interval tick; the interval is scoped down to 25ms for this test
+    // only, so the real probe pipeline (SDK call, outcome mapping, store,
+    // re-sort) runs end to end in milliseconds instead of 45s.
+    const realSetInterval = globalThis.setInterval
+    globalThis.setInterval = ((fn: (...args: unknown[]) => unknown, ms?: number, ...args: unknown[]) =>
+      realSetInterval(fn, ms === 15_000 ? 25 : ms, ...args)) as typeof setInterval
+    let harness: Harness | undefined
     try {
+      harness = await mountModelDialog(56, 40, {
+        favorite: [
+          { providerID: "pollinations", modelID: LONG_ID },
+          { providerID: "pollinations", modelID: NEBULAR_ID },
+          { providerID: "pollinations", modelID: QUANTUM_ID },
+        ],
+        probes: {
+          [LONG_ID]: "ok",
+          [NEBULAR_ID]: "transient",
+          [QUANTUM_ID]: "error",
+        },
+      })
       harness.dialog.replace(() => <DialogModel />)
-      const deadline = Date.now() + 120_000
-      let frame = ""
-      while (Date.now() < deadline) {
-        await harness.app.renderOnce()
-        try {
-          frame = harness.app.captureCharFrame()
-        } catch {
-          continue
-        }
-        if (frame.includes("● working") && frame.includes("● degraded") && frame.includes("● failing")) break
-        await Bun.sleep(250)
-      }
-      if (!frame.includes("● working") || !frame.includes("● degraded") || !frame.includes("● failing"))
-        throw new Error(`health statuses never settled:\n${frame}`)
+      const frame = await waitFor(
+        harness.app,
+        () => {
+          const text: string = harness.app.captureCharFrame()
+          return text.includes("● working") && text.includes("● degraded") && text.includes("● failing")
+            ? text
+            : undefined
+        },
+        2_000,
+        "health statuses never settled",
+      )
       const working = rowOf(frame, "Starlight")
       const degraded = rowOf(frame, "Nebular")
       const failing = rowOf(frame, "Quantum")
@@ -366,9 +369,10 @@ describe("model picker status cell", () => {
       expect(degraded.trimEnd().length).toBe(failing.trimEnd().length)
       for (const line of [working, degraded, failing]) expect(line).toContain("…")
     } finally {
-      await harness.dispose()
+      globalThis.setInterval = realSetInterval
+      await harness?.dispose()
     }
-  }, 150_000)
+  }, 30_000)
 
   test("keeps the status cell intact when a wide-character name overflows its truncation budget", async () => {
     // Locale.truncate counts UTF-16 code units, so a CJK-heavy name can
