@@ -10,6 +10,7 @@ import { useConnected } from "./use-connected"
 import { useSync } from "../context/sync"
 import { useTheme } from "../context/theme"
 import * as ModelHealth from "../util/model-health"
+import { useTerminalDimensions } from "../util/terminal-dimensions"
 
 export function DialogModel(props: { providerID?: string }) {
   const local = useLocal()
@@ -20,6 +21,26 @@ export function DialogModel(props: { providerID?: string }) {
 
   const connected = useConnected()
   const providers = createDialogProviderOptions()
+  const dimensions = useTerminalDimensions()
+
+  // Title budget per row: the dialog box is 60 columns wide (capped at the
+  // terminal minus 2), and each option row spends 10 columns on its own
+  // chrome (row padding 3 + 3, title indent 3, gap 1 before the footer
+  // cell). Whatever remains is split between the title, its description and
+  // the right-aligned footer cell so long names end with an ellipsis
+  // instead of clipping mid-word.
+  const rowBudget = createMemo(() => Math.max(24, Math.min(60, dimensions().width - 2) - 10))
+  // Never hand Locale.truncate a non-positive width: with a negative length
+  // its slice(0, len - 1) counts from the end of the string, which yields a
+  // title longer than the budget and reintroduces the overflow. Long
+  // provider names can otherwise eat the whole budget.
+  const MIN_TITLE_WIDTH = 12
+  function titleWidthFor(description: string | undefined, right: string | undefined) {
+    return Math.max(
+      MIN_TITLE_WIDTH,
+      rowBudget() - (description ? description.length + 1 : 0) - (right ? right.length + 1 : 0),
+    )
+  }
 
   const showExtra = createMemo(() => connected() && !props.providerID)
 
@@ -30,14 +51,14 @@ export function DialogModel(props: { providerID?: string }) {
     const recents = local.model.recent()
 
     function health(model: { providerID: string; modelID: string }) {
-      const { status, checked } = local.model.health(model)
+      const { status } = local.model.health(model)
       const color = {
         working: theme.success,
         degraded: theme.warning,
         failing: theme.error,
         unknown: theme.textMuted,
       }[status]
-      return { status, checked, color }
+      return { status, color }
     }
 
     function toOptions(items: typeof favorites, category: string) {
@@ -48,24 +69,19 @@ export function DialogModel(props: { providerID?: string }) {
         const model = provider.models[item.modelID]
         if (!model) return []
         const state = category === "Pinned" ? health({ providerID: provider.id, modelID: model.id }) : undefined
+        const status = state ? `● ${state.status}` : undefined
+        const description = category === "Pinned" ? undefined : provider.name
+        const free = !state && model.cost?.input === 0 && provider.id === "opencode" ? "Free" : undefined
         return [
           {
             key: item,
             value: { providerID: provider.id, modelID: model.id },
             title: model.name ?? item.modelID,
-            description: category === "Pinned" ? undefined : provider.name,
+            description,
             category,
             disabled: provider.id === "opencode" && model.id.includes("-nano"),
-            titleView: state ? (
-              <>
-                {model.name ?? item.modelID} <span style={{ fg: state.color }}>● {state.status}</span>
-              </>
-            ) : undefined,
-            footer: state
-              ? state.checked
-              : model.cost?.input === 0 && provider.id === "opencode"
-                ? "Free"
-                : undefined,
+            titleWidth: titleWidthFor(description, (status ?? free) || undefined),
+            footer: state ? <span style={{ fg: state.color }}>{status}</span> : free,
             healthStatus: state?.status ?? "unknown",
             onSelect: () => {
               onSelect(provider.id, model.id)
@@ -95,18 +111,23 @@ export function DialogModel(props: { providerID?: string }) {
           entries(),
           filter(([_, info]) => info.status !== "deprecated"),
           filter(([_, info]) => (props.providerID ? info.providerID === props.providerID : true)),
-          map(([model, info]) => ({
-            value: { providerID: provider.id, modelID: model },
-            title: info.name ?? model,
-            releaseDate: info.release_date,
-            description: showSections ? provider.name : undefined,
-            category: showSections && !props.providerID ? "All models" : connected() ? provider.name : undefined,
-            disabled: provider.id === "opencode" && model.includes("-nano"),
-            footer: info.cost?.input === 0 && provider.id === "opencode" ? "Free" : undefined,
-            onSelect() {
-              onSelect(provider.id, model)
-            },
-          })),
+          map(([model, info]) => {
+            const description = showSections ? provider.name : undefined
+            const free = info.cost?.input === 0 && provider.id === "opencode" ? "Free" : undefined
+            return {
+              value: { providerID: provider.id, modelID: model },
+              title: info.name ?? model,
+              releaseDate: info.release_date,
+              description,
+              category: showSections && !props.providerID ? "All models" : connected() ? provider.name : undefined,
+              disabled: provider.id === "opencode" && model.includes("-nano"),
+              titleWidth: titleWidthFor(description, free),
+              footer: free,
+              onSelect() {
+                onSelect(provider.id, model)
+              },
+            }
+          }),
           filter((option) => {
             if (!showSections) return true
             if (

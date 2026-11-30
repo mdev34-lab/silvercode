@@ -1,0 +1,449 @@
+/** @jsxImportSource @opentui/solid */
+import { describe, expect, test } from "bun:test"
+import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
+import { testRender, useRenderer } from "@opentui/solid"
+import { onCleanup, onMount, type JSX } from "solid-js"
+import { tmpdir } from "../../fixture/fixture"
+import { waitFor, waitUntil } from "../../fixture/frame"
+import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
+import { createEventSource, createFetch, directory, json } from "../../fixture/tui-sdk"
+import { TestTuiContexts } from "../../fixture/tui-environment"
+import { TuiConfigProvider } from "../../../src/config"
+import { ArgsProvider } from "../../../src/context/args"
+import { ClipboardProvider } from "../../../src/context/clipboard"
+import { DataProvider } from "../../../src/context/data"
+import { DialogModel } from "../../../src/component/dialog-model"
+import { EditorContextProvider } from "../../../src/context/editor"
+import { EpilogueProvider } from "../../../src/context/epilogue"
+import { ExitProvider } from "../../../src/context/exit"
+import { KVProvider } from "../../../src/context/kv"
+import { LocalProvider } from "../../../src/context/local"
+import { LocationProvider } from "../../../src/context/location"
+import { PermissionProvider } from "../../../src/context/permission"
+import { ProjectProvider } from "../../../src/context/project"
+import { PromptRefProvider } from "../../../src/context/prompt"
+import { RouteProvider } from "../../../src/context/route"
+import { SDKProvider } from "../../../src/context/sdk"
+import { SyncProvider } from "../../../src/context/sync"
+import { ThemeProvider } from "../../../src/context/theme"
+import { OpencodeKeymapProvider, registerOpencodeKeymap } from "../../../src/keymap"
+import { createPluginRuntime, PluginRuntimeProvider } from "../../../src/plugin/runtime"
+import { FrecencyProvider } from "../../../src/prompt/frecency"
+import { PromptHistoryProvider } from "../../../src/prompt/history"
+import { PromptStashProvider } from "../../../src/prompt/stash"
+import { DialogProvider, useDialog } from "../../../src/ui/dialog"
+import { Toast, ToastProvider } from "../../../src/ui/toast"
+
+type Setup = Awaited<ReturnType<typeof testRender>>
+
+// Rows for the status-cell layout regression: one short pinned name that
+// always fits, one 38-column pinned name that must ellipsize in a narrow
+// terminal but render in full once the dialog has room, and one unpinned
+// model for the provider list. The provider is not `opencode`, so no row
+// carries a "Free" footer and the only right-aligned cell is the status.
+function testModel(input: { id: string; name: string; input: number; output: number; context: number }) {
+  return {
+    id: input.id,
+    providerID: "pollinations",
+    name: input.name,
+    family: "",
+    api: { id: input.id, url: "https://gen.pollinations.ai/v1", npm: "@ai-sdk/openai-compatible" },
+    status: "active",
+    headers: {},
+    options: {},
+    cost: { input: input.input, output: input.output, cache: { read: 0, write: 0 } },
+    limit: { context: input.context, output: 16_384 },
+    capabilities: {
+      temperature: true,
+      reasoning: false,
+      attachment: false,
+      toolcall: false,
+      input: { text: true, audio: false, image: false, video: false, pdf: false },
+      output: { text: true, audio: false, image: false, video: false, pdf: false },
+      interleaved: false,
+    },
+    release_date: "",
+    variants: {},
+  }
+}
+
+const SHORT_ID = "openai/gpt-5.6-luna"
+const SHORT_NAME = "GPT-5.6 Luna"
+const LONG_ID = "community/acme/starlight-cascade-70b"
+const LONG_NAME = "Starlight Cascade 70B Chat (community)"
+const NEBULAR_ID = "community/acme/nebular-frontier-13b"
+const NEBULAR_NAME = "Nebular Frontier 13B Chat (community)"
+const QUANTUM_ID = "community/acme/quantum-harbor-8b"
+const QUANTUM_NAME = "Quantum Harbor 8B Instruct (community)"
+// Wide-character name: 18 CJK glyphs are 18 UTF-16 code units (inside the
+// 34-unit truncation budget) but 36 display columns (outside it), so the
+// character-counted truncation lets this row overflow its title budget.
+const WIDE_ID = "community/acme/qianfan-cosmos-32b"
+const WIDE_NAME = "星辰大海量子计算模型星辰大海量子计算 (community)"
+
+const VERBOSE_PROVIDER = "Pollinations Community Relay Extended Catalog"
+const VERBOSE_MODEL_ID = "relay/aurora-borealis-70b"
+
+const providersPayload = {
+  providers: [
+    {
+      id: "pollinations",
+      name: "Pollinations",
+      source: "env",
+      env: ["POLLINATIONS_API_KEY"],
+      options: {},
+      models: Object.fromEntries(
+        [
+          testModel({ id: SHORT_ID, name: SHORT_NAME, input: 0.15, output: 0.9, context: 1_050_000 }),
+          testModel({ id: LONG_ID, name: LONG_NAME, input: 0.1, output: 0.1, context: 128_000 }),
+          testModel({ id: NEBULAR_ID, name: NEBULAR_NAME, input: 0.1, output: 0.1, context: 128_000 }),
+          testModel({ id: QUANTUM_ID, name: QUANTUM_NAME, input: 0.1, output: 0.1, context: 128_000 }),
+          testModel({ id: WIDE_ID, name: WIDE_NAME, input: 0.1, output: 0.1, context: 128_000 }),
+          testModel({
+            id: "moonshotai/kimi-k2.7-code",
+            name: "Kimi K2.7 Code",
+            input: 0.6,
+            output: 3,
+            context: 262_144,
+          }),
+        ].map((model) => [model.id, model]),
+      ),
+    },
+    {
+      id: "relay",
+      name: VERBOSE_PROVIDER,
+      source: "env",
+      env: ["RELAY_API_KEY"],
+      options: {},
+      models: Object.fromEntries(
+        [
+          {
+            ...testModel({
+              id: VERBOSE_MODEL_ID,
+              name: "Aurora Borealis 70B Chat (community)",
+              input: 0.1,
+              output: 0.1,
+              context: 128_000,
+            }),
+            providerID: "relay",
+          },
+        ].map((model) => [model.id, model]),
+      ),
+    },
+  ],
+  default: {},
+}
+
+function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error"> = {}) {
+  const events = createEventSource()
+  const calls = createFetch((url, request) => {
+    if (url.pathname === "/provider/probe" && request.body) {
+      const body = JSON.parse(request.body) as { modelID: string }
+      return json({ outcome: probes[body.modelID] ?? "ok" })
+    }
+    if (url.pathname === "/config") return json({})
+    if (url.pathname === "/config/providers") return json(providersPayload)
+    if (url.pathname === "/agent") return json([])
+    if (url.pathname === "/api/agent")
+      return json({ location: { directory, project: { id: "proj_test", directory } }, data: [] })
+    if (url.pathname === "/session") return json([])
+    return undefined
+  }, events)
+  return { events, fetch: calls.fetch }
+}
+
+type Harness = {
+  app: Setup
+  dialog: ReturnType<typeof useDialog>
+  dispose: () => Promise<void>
+}
+
+async function mountModelDialog(
+  width: number,
+  height: number,
+  seed: {
+    favorite?: { providerID: string; modelID: string }[]
+    recent?: { providerID: string; modelID: string }[]
+    probes?: Record<string, "ok" | "transient" | "error">
+  } = {},
+): Promise<Harness> {
+  const tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  // Seed the pinned models the way `local.model.toggleFavorite` persists them.
+  await Bun.write(
+    `${tmp.path}/model.json`,
+    JSON.stringify({
+      recent: seed.recent ?? [],
+      favorite: seed.favorite ?? [
+        { providerID: "pollinations", modelID: SHORT_ID },
+        { providerID: "pollinations", modelID: LONG_ID },
+      ],
+      variant: {},
+      coupled: {},
+    }),
+  )
+  const { events, fetch } = createHarnessFetch(seed.probes)
+  const config = createTuiResolvedConfig({})
+  let captured: Pick<Harness, "dialog"> | undefined
+  let done!: () => void
+  const ready = new Promise<void>((resolve) => {
+    done = resolve
+  })
+
+  function Capture() {
+    const dialog = useDialog()
+    onMount(() => {
+      captured = { dialog }
+      done()
+    })
+    return null
+  }
+
+  function Harness(props: { children: () => JSX.Element }) {
+    const renderer = useRenderer()
+    const keymap = createDefaultOpenTuiKeymap(renderer)
+    const off = registerOpencodeKeymap(keymap, renderer, config)
+    onCleanup(off)
+    return (
+      <ClipboardProvider>
+        <OpencodeKeymapProvider keymap={keymap}>
+          <ToastProvider>
+            <RouteProvider initialRoute={{ type: "home" }}>
+              <TuiConfigProvider config={config}>
+                <PluginRuntimeProvider value={createPluginRuntime()}>
+                  <SDKProvider url="http://test" directory={directory} fetch={fetch} events={events.source}>
+                    <PermissionProvider>
+                      <ProjectProvider>
+                        <LocationProvider>
+                          <EditorContextProvider>
+                            <ExitProvider exit={() => {}}>
+                              <EpilogueProvider set={() => {}}>
+                                <SyncProvider>
+                                  <DataProvider>
+                                    <ThemeProvider mode="dark">
+                                      <LocalProvider>
+                                        <PromptStashProvider>
+                                          <DialogProvider>
+                                            <Capture />
+                                            <FrecencyProvider>
+                                              <PromptHistoryProvider>
+                                                <PromptRefProvider>{props.children()}</PromptRefProvider>
+                                              </PromptHistoryProvider>
+                                            </FrecencyProvider>
+                                          </DialogProvider>
+                                        </PromptStashProvider>
+                                      </LocalProvider>
+                                    </ThemeProvider>
+                                  </DataProvider>
+                                </SyncProvider>
+                              </EpilogueProvider>
+                            </ExitProvider>
+                          </EditorContextProvider>
+                        </LocationProvider>
+                      </ProjectProvider>
+                    </PermissionProvider>
+                  </SDKProvider>
+                </PluginRuntimeProvider>
+              </TuiConfigProvider>
+            </RouteProvider>
+          </ToastProvider>
+        </OpencodeKeymapProvider>
+      </ClipboardProvider>
+    )
+  }
+
+  const app = await testRender(
+    () => (
+      <TestTuiContexts directory={directory} paths={{ home: "/tmp", state: tmp.path, worktree: directory }}>
+        <ArgsProvider>
+          <KVProvider>
+            <Harness>{() => <></>}</Harness>
+          </KVProvider>
+        </ArgsProvider>
+      </TestTuiContexts>
+    ),
+    { width, height, kittyKeyboard: true },
+  )
+  await ready
+  await waitUntil(() => captured !== undefined)
+  if (!captured) throw new Error("model dialog was not captured")
+  return {
+    app,
+    dialog: captured.dialog,
+    async dispose() {
+      app.renderer.destroy()
+      await tmp[Symbol.asyncDispose]()
+    },
+  }
+}
+
+async function mountPinnedDialog(width: number) {
+  const harness = await mountModelDialog(width, 40)
+  harness.dialog.replace(() => <DialogModel />)
+  const frame = await waitFor(harness.app, () => {
+    const text: string = harness.app.captureCharFrame()
+    return text.includes("Pinned") && text.includes(SHORT_NAME) && text.includes("●") ? text : undefined
+  })
+  return { harness, frame }
+}
+
+function rowOf(frame: string, marker: string) {
+  const line = frame.split("\n").find((line) => line.includes(marker))
+  if (!line) throw new Error(`row not found for ${marker}:\n${frame}`)
+  return line
+}
+
+describe("model picker status cell", () => {
+  test("keeps the status fixed on the right and ellipsizes long pinned names at 56 columns", async () => {
+    const { harness, frame } = await mountPinnedDialog(56)
+    try {
+      const short = rowOf(frame, SHORT_NAME)
+      expect(short.trimEnd()).toMatch(/● \w+$/)
+      const long = rowOf(frame, "Starlight")
+      expect(long).toContain("…")
+      expect(long).not.toContain("(community)")
+      expect(long.trimEnd()).toMatch(/● \w+$/)
+      // Both pinned rows anchor the status at the same right edge.
+      expect(short.lastIndexOf("●")).toBe(long.lastIndexOf("●"))
+      // The last-check age no longer takes a cell anywhere in the dialog.
+      expect(frame).not.toContain("ago")
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("renders the full pinned name once the dialog has room at 100 columns", async () => {
+    const { harness, frame } = await mountPinnedDialog(100)
+    try {
+      const long = rowOf(frame, LONG_NAME)
+      expect(long).not.toContain("…")
+      expect(long.trimEnd()).toMatch(/● \w+$/)
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("keeps the status fixed on the right when the current model is a long pinned name at 56 columns", async () => {
+    // The current-model marker (leading ●) takes a column the budget must
+    // already account for, so pin the long name as the current selection.
+    const harness = await mountModelDialog(56, 40, {
+      recent: [{ providerID: "pollinations", modelID: LONG_ID }],
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("Pinned") && text.includes("● unknown") ? text : undefined
+      })
+      const current = rowOf(frame, "Starlight")
+      expect(current).toContain("…")
+      expect(current).not.toContain("(community)")
+      expect(current.trimEnd()).toMatch(/● \w+$/)
+      const short = rowOf(frame, SHORT_NAME)
+      // The marker column is accounted for: both right edges still align.
+      expect(short.trimEnd().length).toBe(current.trimEnd().length)
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("keeps every health status fixed on the right at 56 columns", async () => {
+    // One favorite per probe outcome. The probe loop settles one favorite
+    // per interval tick; the interval is scoped down to 25ms for this test
+    // only, so the real probe pipeline (SDK call, outcome mapping, store,
+    // re-sort) runs end to end in milliseconds instead of 45s.
+    const realSetInterval = globalThis.setInterval
+    globalThis.setInterval = ((fn: (...args: unknown[]) => unknown, ms?: number, ...args: unknown[]) =>
+      realSetInterval(fn, ms === 15_000 ? 25 : ms, ...args)) as typeof setInterval
+    let harness: Harness | undefined
+    try {
+      const mounted = await mountModelDialog(56, 40, {
+        favorite: [
+          { providerID: "pollinations", modelID: LONG_ID },
+          { providerID: "pollinations", modelID: NEBULAR_ID },
+          { providerID: "pollinations", modelID: QUANTUM_ID },
+        ],
+        probes: {
+          [LONG_ID]: "ok",
+          [NEBULAR_ID]: "transient",
+          [QUANTUM_ID]: "error",
+        },
+      })
+      harness = mounted
+      mounted.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(
+        mounted.app,
+        () => {
+          const text: string = mounted.app.captureCharFrame()
+          return text.includes("● working") && text.includes("● degraded") && text.includes("● failing")
+            ? text
+            : undefined
+        },
+        2_000,
+        "health statuses never settled",
+      )
+      const working = rowOf(frame, "Starlight")
+      const degraded = rowOf(frame, "Nebular")
+      const failing = rowOf(frame, "Quantum")
+      expect(working.trimEnd()).toMatch(/● working$/)
+      expect(degraded.trimEnd()).toMatch(/● degraded$/)
+      expect(failing.trimEnd()).toMatch(/● failing$/)
+      // "degraded" is one column wider than the others; the right edges
+      // still align and each title still makes room with an ellipsis.
+      expect(working.trimEnd().length).toBe(degraded.trimEnd().length)
+      expect(degraded.trimEnd().length).toBe(failing.trimEnd().length)
+      for (const line of [working, degraded, failing]) expect(line).toContain("…")
+    } finally {
+      globalThis.setInterval = realSetInterval
+      await harness?.dispose()
+    }
+  }, 30_000)
+
+  test("keeps the status cell intact when a wide-character name overflows its truncation budget", async () => {
+    // Locale.truncate counts UTF-16 code units, so a CJK-heavy name can
+    // exceed its display budget. The status cell must survive regardless.
+    const harness = await mountModelDialog(56, 40, {
+      favorite: [{ providerID: "pollinations", modelID: WIDE_ID }],
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("Pinned") && text.includes("● unknown") ? text : undefined
+      })
+      const wide = rowOf(frame, "星辰")
+      expect(wide.trimEnd()).toMatch(/● unknown$/)
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("clamps the title budget when a long provider name would drive it negative", async () => {
+    // A 46-column provider description at 56 columns leaves a negative
+    // title budget; the clamp must keep the title ellipsized at the
+    // minimum width instead of slice-from-end overflow.
+    const harness = await mountModelDialog(56, 40, { favorite: [] })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("All models") && text.includes("Aurora") ? text : undefined
+      })
+      const row = rowOf(frame, "Aurora")
+      const content = row.trim().replace(/^● /, "")
+      // The clamp keeps the title ellipsized at the minimum width.
+      expect(content.startsWith("Aurora Bore… ")).toBe(true)
+      expect(content).not.toContain("Aurora Borealis 70B Chat (community)")
+      // The over-long provider description is clipped by the row box without
+      // an ellipsis — pre-existing Option behavior for descriptions, not
+      // changed here. What the clamp guarantees is that the visible tail is
+      // a clean prefix of the description, never a slice-from-end artifact.
+      const tail = content.slice("Aurora Bore… ".length)
+      expect(tail.length).toBeGreaterThan(0)
+      expect(VERBOSE_PROVIDER.startsWith(tail)).toBe(true)
+      expect(tail.length).toBeLessThan(VERBOSE_PROVIDER.length)
+    } finally {
+      await harness.dispose()
+    }
+  })
+})
