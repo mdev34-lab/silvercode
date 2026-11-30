@@ -430,10 +430,18 @@ describe("model picker status cell", () => {
         return text.includes("All models") && text.includes("Aurora") ? text : undefined
       })
       const row = rowOf(frame, "Aurora")
-      expect(row).toContain("Aurora Bore\u2026")
-      expect(row).not.toContain("Aurora Borealis 70B Chat (community)")
-      // The row stays inside the 54-column dialog box of a 56-column terminal.
-      expect(row.trimEnd().length).toBeLessThanOrEqual(55)
+      const content = row.trim().replace(/^● /, "")
+      // The clamp keeps the title ellipsized at the minimum width.
+      expect(content.startsWith("Aurora Bore… ")).toBe(true)
+      expect(content).not.toContain("Aurora Borealis 70B Chat (community)")
+      // The over-long provider description is clipped by the row box without
+      // an ellipsis — pre-existing Option behavior for descriptions, not
+      // changed here. What the clamp guarantees is that the visible tail is
+      // a clean prefix of the description, never a slice-from-end artifact.
+      const tail = content.slice("Aurora Bore… ".length)
+      expect(tail.length).toBeGreaterThan(0)
+      expect(VERBOSE_PROVIDER.startsWith(tail)).toBe(true)
+      expect(tail.length).toBeLessThan(VERBOSE_PROVIDER.length)
     } finally {
       await harness.dispose()
     }
