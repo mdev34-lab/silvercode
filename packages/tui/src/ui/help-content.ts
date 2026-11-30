@@ -26,6 +26,7 @@ export const HELP_SECTIONS: HelpSection[] = [
     commands: [
       { command: "/new", desc: "Start a fresh conversation session" },
       { command: "/sessions", desc: "List, pin, and switch sessions" },
+      { command: "/sidebar", desc: "Show or hide the session sidebar" },
       { command: "/rename", desc: "Rename the current session" },
       { command: "/timeline", desc: "Jump to a specific message" },
       { command: "/fork", desc: "Fork a new session from a message" },
