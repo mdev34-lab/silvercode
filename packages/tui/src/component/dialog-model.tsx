@@ -30,6 +30,17 @@ export function DialogModel(props: { providerID?: string }) {
   // the right-aligned footer cell so long names end with an ellipsis
   // instead of clipping mid-word.
   const rowBudget = createMemo(() => Math.max(24, Math.min(60, dimensions().width - 2) - 10))
+  // Never hand Locale.truncate a non-positive width: with a negative length
+  // its slice(0, len - 1) counts from the end of the string, which yields a
+  // title longer than the budget and reintroduces the overflow. Long
+  // provider names can otherwise eat the whole budget.
+  const MIN_TITLE_WIDTH = 12
+  function titleWidthFor(description: string | undefined, right: string | undefined) {
+    return Math.max(
+      MIN_TITLE_WIDTH,
+      rowBudget() - (description ? description.length + 1 : 0) - (right ? right.length + 1 : 0),
+    )
+  }
 
   const showExtra = createMemo(() => connected() && !props.providerID)
 
@@ -69,10 +80,7 @@ export function DialogModel(props: { providerID?: string }) {
             description,
             category,
             disabled: provider.id === "opencode" && model.id.includes("-nano"),
-            titleWidth:
-              rowBudget() -
-              (description ? description.length + 1 : 0) -
-              ((status ?? free) ? (status ?? free)!.length + 1 : 0),
+            titleWidth: titleWidthFor(description, (status ?? free) || undefined),
             footer: state ? <span style={{ fg: state.color }}>{status}</span> : free,
             healthStatus: state?.status ?? "unknown",
             onSelect: () => {
@@ -113,7 +121,7 @@ export function DialogModel(props: { providerID?: string }) {
               description,
               category: showSections && !props.providerID ? "All models" : connected() ? provider.name : undefined,
               disabled: provider.id === "opencode" && model.includes("-nano"),
-              titleWidth: rowBudget() - (description ? description.length + 1 : 0) - (free ? free.length + 1 : 0),
+              titleWidth: titleWidthFor(description, free),
               footer: free,
               onSelect() {
                 onSelect(provider.id, model)

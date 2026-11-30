@@ -81,6 +81,9 @@ const QUANTUM_NAME = "Quantum Harbor 8B Instruct (community)"
 const WIDE_ID = "community/acme/qianfan-cosmos-32b"
 const WIDE_NAME = "星辰大海量子计算模型星辰大海量子计算 (community)"
 
+const VERBOSE_PROVIDER = "Pollinations Community Relay Extended Catalog"
+const VERBOSE_MODEL_ID = "relay/aurora-borealis-70b"
+
 const providersPayload = {
   providers: [
     {
@@ -103,6 +106,27 @@ const providersPayload = {
             output: 3,
             context: 262_144,
           }),
+        ].map((model) => [model.id, model]),
+      ),
+    },
+    {
+      id: "relay",
+      name: VERBOSE_PROVIDER,
+      source: "env",
+      env: ["RELAY_API_KEY"],
+      options: {},
+      models: Object.fromEntries(
+        [
+          {
+            ...testModel({
+              id: VERBOSE_MODEL_ID,
+              name: "Aurora Borealis 70B Chat (community)",
+              input: 0.1,
+              output: 0.1,
+              context: 128_000,
+            }),
+            providerID: "relay",
+          },
         ].map((model) => [model.id, model]),
       ),
     },
@@ -389,6 +413,27 @@ describe("model picker status cell", () => {
       })
       const wide = rowOf(frame, "星辰")
       expect(wide.trimEnd()).toMatch(/● unknown$/)
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("clamps the title budget when a long provider name would drive it negative", async () => {
+    // A 46-column provider description at 56 columns leaves a negative
+    // title budget; the clamp must keep the title ellipsized at the
+    // minimum width instead of slice-from-end overflow.
+    const harness = await mountModelDialog(56, 40, { favorite: [] })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("All models") && text.includes("Aurora") ? text : undefined
+      })
+      const row = rowOf(frame, "Aurora")
+      expect(row).toContain("Aurora Bore\u2026")
+      expect(row).not.toContain("Aurora Borealis 70B Chat (community)")
+      // The row stays inside the 54-column dialog box of a 56-column terminal.
+      expect(row.trimEnd().length).toBeLessThanOrEqual(55)
     } finally {
       await harness.dispose()
     }
