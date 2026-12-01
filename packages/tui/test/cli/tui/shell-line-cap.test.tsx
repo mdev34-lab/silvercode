@@ -170,7 +170,8 @@ async function mountSession(options: { height?: number; width?: number } = {}) {
       tui,
       activity: () => activity(),
       activityAllExpanded: () => false,
-      activityExpanded: () => false,
+      // Show the shell row; the nested tool-output disclosure stays collapsed.
+      activityExpanded: () => true,
       toggleActivity: () => {},
     }
     return (
@@ -246,8 +247,10 @@ describe("bash tool output per-line cap", () => {
       const part = shellPart("m1", longLine)
       seed(sync, [{ message: assistant("m1"), parts: [part] }])
 
-      // Collapsed: the preview budget already clips at the terminal width.
-      await app.waitForFrame((frame: string) => frame.includes("Click to expand"))
+      // The activity block is open; this nested output panel remains collapsed.
+      await app.waitForFrame(
+        (frame: string) => frame.includes("− Ran 1 command") && frame.includes("Click to expand"),
+      )
       // Expand: before the fix the <text> renderer wrapped the full 4000-char
       // line into dozens of rows past any per-line bound.
       await app.mockMouse.click(5, rowOf(await frameOf(app), "Click to expand"))

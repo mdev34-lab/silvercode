@@ -93,6 +93,7 @@ import { getScrollAcceleration } from "../../util/scroll"
 import { collapseToolOutput } from "../../util/collapse-tool-output"
 import { capOutputLines } from "../../util/cap-lines"
 import {
+  activityKindOf,
   computeActivityGroups,
   computeActivitySubGroups,
   countActivityTargets,
@@ -2038,16 +2039,20 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
       <For each={props.parts}>
         {(part, index) => {
           // Tool and reasoning parts belong to an activity group when their
-          // run contains two or more tool calls. Only the first visible part
-          // of the run (the owner) renders the group; the rest are rendered
-          // inside it when expanded.
+          // run contains two or more tool calls, or the run is a shell call.
+          // Only the first visible part of the run (the owner) renders the
+          // group; the rest are rendered inside it when expanded.
           const group = createMemo(() => {
             if (part.type !== "tool" && part.type !== "reasoning") return undefined
             const activity = ctx.activity()
             const groupID = activity.groupOf.get(part.id)
             if (!groupID) return undefined
             const info = activity.byID.get(groupID)
-            if (!info || info.items.length < 2) return undefined
+            if (
+              !info ||
+              (info.items.length < 2 && !info.items.some((item) => activityKindOf(item.part.tool) === "shell"))
+            )
+              return undefined
             return { groupID, owner: info.parts[0]?.part.id === part.id }
           })
           const component = createMemo(() => PART_MAPPING[part.type as keyof typeof PART_MAPPING])

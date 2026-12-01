@@ -375,6 +375,31 @@ describe("activity group TUI", () => {
     }
   })
 
+  test("collapses a lone Bash or shell call into its own working block", async () => {
+    const { app, sync } = await mountActivity()
+    try {
+      const m1 = assistant("m1", at(1))
+      const bash = running(m1.id, "bash", { command: "printf bash-singleton" }, 1000)
+      const note = textPart(m1.id, "A separate shell action follows.")
+      const shell = running(m1.id, "shell", { command: "printf shell-singleton" }, 1100)
+      seed(sync, [{ message: m1, parts: [bash, note, shell] }])
+      await waitFrame(app, (frame: string) => countOf(frame, "Running command...") === 2)
+
+      const frame = await frameOf(app)
+      expect(frame).toMatch(/\+ . Running command\.\.\./)
+      expect(frame).not.toContain("bash-singleton")
+      expect(frame).not.toContain("shell-singleton")
+
+      await app.mockMouse.click(5, rowOf(frame, "Running command..."))
+      const expanded = await waitFrame(app, (next) => next.includes("bash-singleton"))
+      expect(expanded).toContain("bash-singleton")
+      expect(expanded).not.toContain("shell-singleton")
+      expect(countOf(expanded, "Running command...")).toBe(2)
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
   test("streams new tool calls into the same group", async () => {
     const { app, sync } = await mountActivity()
     try {
