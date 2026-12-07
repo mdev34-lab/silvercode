@@ -38,9 +38,8 @@ type Setup = Awaited<ReturnType<typeof testRender>>
 
 // Rows for the status-cell layout regression: one short pinned name that
 // always fits, one 38-column pinned name that must ellipsize in a narrow
-// terminal but render in full once the dialog has room, and one unpinned
-// model for the provider list. The provider is not `opencode`, so no row
-// carries a "Free" footer and the only right-aligned cell is the status.
+// terminal but render in full once the dialog has room, and provider-list
+// models including a Pollinations free model with its own right-aligned tag.
 function testModel(input: { id: string; name: string; input: number; output: number; context: number }) {
   return {
     id: input.id,
@@ -75,6 +74,8 @@ const NEBULAR_ID = "community/acme/nebular-frontier-13b"
 const NEBULAR_NAME = "Nebular Frontier 13B Chat (community)"
 const QUANTUM_ID = "community/acme/quantum-harbor-8b"
 const QUANTUM_NAME = "Quantum Harbor 8B Instruct (community)"
+const FREE_ID = "community/acme/aetherion-cascade-70b"
+const FREE_NAME = "Aetherion Cascade Frontier Reasoning 70B (community, free)"
 // Wide-character name: 18 CJK glyphs are 18 UTF-16 code units (inside the
 // 34-unit truncation budget) but 36 display columns (outside it), so the
 // character-counted truncation lets this row overflow its title budget.
@@ -98,6 +99,7 @@ const providersPayload = {
           testModel({ id: LONG_ID, name: LONG_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({ id: NEBULAR_ID, name: NEBULAR_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({ id: QUANTUM_ID, name: QUANTUM_NAME, input: 0.1, output: 0.1, context: 128_000 }),
+          testModel({ id: FREE_ID, name: FREE_NAME, input: 0, output: 0, context: 128_000 }),
           testModel({ id: WIDE_ID, name: WIDE_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({
             id: "moonshotai/kimi-k2.7-code",
@@ -398,6 +400,23 @@ describe("model picker status cell", () => {
       await harness?.dispose()
     }
   }, 30_000)
+
+  test("keeps the Pollinations Free tag visible when a long model name is truncated", async () => {
+    const harness = await mountModelDialog(56, 40, { favorite: [] })
+    try {
+      harness.dialog.replace(() => <DialogModel providerID="pollinations" />)
+      const frame = await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("Aetherion") && text.includes("Free") ? text : undefined
+      })
+      const free = rowOf(frame, "Aetherion")
+      expect(free).toContain("…")
+      expect(free.trimEnd()).toMatch(/Free$/)
+      expect(free).not.toContain(FREE_NAME)
+    } finally {
+      await harness.dispose()
+    }
+  })
 
   test("keeps the status cell intact when a wide-character name overflows its truncation budget", async () => {
     // Locale.truncate counts UTF-16 code units, so a CJK-heavy name can

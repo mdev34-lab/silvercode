@@ -42,6 +42,14 @@ export function DialogModel(props: { providerID?: string }) {
     )
   }
 
+  function isFreeModel(providerID: string, model: { cost?: { input?: number }; name?: string }) {
+    if (providerID === "opencode") return model.cost?.input === 0
+    // Pollinations carries the parsed /v1/models free classification in its
+    // generated name; its cost can be zero for other reasons (for example a
+    // model with a free input tier but paid output).
+    return providerID === "pollinations" && /\((?:community, )?free\)$/i.test(model.name ?? "")
+  }
+
   const showExtra = createMemo(() => connected() && !props.providerID)
 
   const options = createMemo(() => {
@@ -71,7 +79,7 @@ export function DialogModel(props: { providerID?: string }) {
         const state = category === "Pinned" ? health({ providerID: provider.id, modelID: model.id }) : undefined
         const status = state ? `● ${state.status}` : undefined
         const description = category === "Pinned" ? undefined : provider.name
-        const free = !state && model.cost?.input === 0 && provider.id === "opencode" ? "Free" : undefined
+        const free = !state && isFreeModel(provider.id, model) ? "Free" : undefined
         return [
           {
             key: item,
@@ -113,7 +121,7 @@ export function DialogModel(props: { providerID?: string }) {
           filter(([_, info]) => (props.providerID ? info.providerID === props.providerID : true)),
           map(([model, info]) => {
             const description = showSections ? provider.name : undefined
-            const free = info.cost?.input === 0 && provider.id === "opencode" ? "Free" : undefined
+            const free = isFreeModel(provider.id, info) ? "Free" : undefined
             return {
               value: { providerID: provider.id, modelID: model },
               title: info.name ?? model,
