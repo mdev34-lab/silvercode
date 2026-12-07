@@ -12,6 +12,15 @@ import { useTheme } from "../context/theme"
 import * as ModelHealth from "../util/model-health"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
 
+function isFreeModel(providerID: string, model: { cost?: { input?: number }; name?: string }) {
+  // Free indicators are provider-specific. Avoid inferring free status from zero cost alone,
+  // because missing prices can also normalize to zero.
+  if (providerID === "opencode") return model.cost?.input === 0
+  // Pollinations' /v1/models parser appends `(free)` or `(community, free)` to the name
+  // when the catalog declares the model free; zero input cost alone is not sufficient.
+  return providerID === "pollinations" && /\((?:community, )?free\)$/i.test(model.name ?? "")
+}
+
 export function DialogModel(props: { providerID?: string }) {
   const local = useLocal()
   const sync = useSync()
@@ -71,7 +80,8 @@ export function DialogModel(props: { providerID?: string }) {
         const state = category === "Pinned" ? health({ providerID: provider.id, modelID: model.id }) : undefined
         const status = state ? `● ${state.status}` : undefined
         const description = category === "Pinned" ? undefined : provider.name
-        const free = !state && model.cost?.input === 0 && provider.id === "opencode" ? "Free" : undefined
+        // Health status shares this footer cell and takes precedence when available.
+        const free = !state && isFreeModel(provider.id, model) ? "Free" : undefined
         return [
           {
             key: item,
@@ -113,7 +123,7 @@ export function DialogModel(props: { providerID?: string }) {
           filter(([_, info]) => (props.providerID ? info.providerID === props.providerID : true)),
           map(([model, info]) => {
             const description = showSections ? provider.name : undefined
-            const free = info.cost?.input === 0 && provider.id === "opencode" ? "Free" : undefined
+            const free = isFreeModel(provider.id, info) ? "Free" : undefined
             return {
               value: { providerID: provider.id, modelID: model },
               title: info.name ?? model,
