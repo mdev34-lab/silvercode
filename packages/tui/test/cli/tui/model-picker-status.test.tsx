@@ -439,7 +439,6 @@ describe("model picker status cell", () => {
         const text: string = harness.app.captureCharFrame()
         return text.includes("Seaglass Alpha") && text.includes("Aetherion") ? text : undefined
       })
-      await Bun.write(".model-provider-alignment.json", JSON.stringify(harness.app.captureSpans()))
       const openCode = rowOf(frame, "Seaglass Alpha")
       const pollinations = rowOf(frame, "Aetherion")
       expect(openCode.trimEnd()).toMatch(/OpenCode +Free$/)
