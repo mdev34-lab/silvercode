@@ -2150,7 +2150,13 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
         <Match
           when={((props.last || final()) && !isFinishOnly()) || props.message.error?.name === "MessageAbortedError"}
         >
-          <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3} maxWidth={ctx.assistantWidth}>
+          <box
+            ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+            paddingLeft={3}
+            maxWidth={ctx.assistantWidth}
+            width="100%"
+            alignItems="flex-end"
+          >
             <text marginTop={1}>
               <span
                 style={{
