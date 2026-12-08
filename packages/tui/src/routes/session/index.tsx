@@ -83,7 +83,7 @@ import * as Model from "../../util/model"
 import { pauseMarker } from "../../util/pause"
 import { elapsed, useClock } from "../../util/clock"
 import { formatTranscriptPaged } from "../../util/transcript"
-import { formatGenerationMetricParts } from "../../util/generation-metrics"
+import { formatGenerationMetrics } from "../../util/generation-metrics"
 import { sessionEpilogue } from "../../util/presentation"
 import { resolveSessionLayout, SESSION_WIDE_THRESHOLD, setPreLayoutSiblingMargin } from "../../util/layout"
 import { useTuiConfig } from "../../config"
@@ -2008,7 +2008,7 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
   })
   const footerMuted = createMemo(() => (running() ? theme.text : theme.textMuted))
 
-  const metrics = createMemo(() => formatGenerationMetricParts(props.message))
+  const metrics = createMemo(() => formatGenerationMetrics(props.message))
 
   // A mid-task model/thinking-effort switch becomes visible on the first
   // assistant turn that actually ran with the new selection.
@@ -2150,7 +2150,7 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
         <Match
           when={((props.last || final()) && !isFinishOnly()) || props.message.error?.name === "MessageAbortedError"}
         >
-          <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3} maxWidth={ctx.assistantWidth}>
+          <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3} width={ctx.assistantWidth} maxWidth={ctx.assistantWidth} alignItems="flex-end">
             <text marginTop={1}>
               <span
                 style={{
@@ -2170,11 +2170,8 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
               <Show when={duration()}>
                 <span style={{ fg: theme.textMuted }}> · {Locale.duration(duration())}</span>
               </Show>
-              <Show when={metrics().tokensPerSecond}>
-                {(rate) => <span style={{ fg: theme.textMuted }}> · {rate().padStart(6)} tok/s</span>}
-              </Show>
-              <Show when={metrics().ttft}>
-                {(ttft) => <span style={{ fg: theme.textMuted }}> · TTFT {ttft()}</span>}
+              <Show when={metrics()}>
+                <span style={{ fg: theme.textMuted }}> · {metrics()}</span>
               </Show>
               <Show when={props.message.error?.name === "MessageAbortedError"}>
                 <span style={{ fg: theme.textMuted }}> · interrupted</span>
