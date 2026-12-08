@@ -1420,7 +1420,7 @@ describe("activity group TUI", () => {
     }
   })
 
-  test("aligns response footers at the right edge across different content lengths", async () => {
+  test("right-aligns only throughput values while preserving neighboring footer positions", async () => {
     const { app, sync } = await mountActivity({ height: 24, width: 100 })
     try {
       const short = { ...assistant("short", at(1)), finish: "stop", tokensPerSecond: 1, ttft: 1 }
@@ -1446,8 +1446,13 @@ describe("activity group TUI", () => {
       await waitFrame(app, (frame: string) => (frame.match(/Work · model/g) ?? []).length === 2)
       const footers = (await frameOf(app)).split("\n").filter((line) => line.includes("Work · model"))
       expect(footers).toHaveLength(2)
-      expect(footers[0].indexOf("▣")).not.toBe(footers[1].indexOf("▣"))
-      expect(footers[0].length).toBe(footers[1].length)
+      expect(footers[0].indexOf("▣")).toBe(footers[1].indexOf("▣"))
+      expect(footers[0].indexOf("Work")).toBe(footers[1].indexOf("Work"))
+      expect(footers[0].indexOf("model")).toBe(footers[1].indexOf("model"))
+      expect(footers[0].indexOf("2.0s")).toBe(footers[1].indexOf("3.0s"))
+      expect(footers[0].indexOf("tok/s")).toBe(footers[1].indexOf("tok/s"))
+      expect(footers[0].indexOf("TTFT")).toBe(footers[1].indexOf("TTFT"))
+      expect(footers[0].indexOf("1.0") + "1.0".length).toBe(footers[1].indexOf("1234.5") + "1234.5".length)
     } finally {
       app.renderer.destroy()
     }
