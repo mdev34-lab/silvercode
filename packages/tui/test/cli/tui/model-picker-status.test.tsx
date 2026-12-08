@@ -112,6 +112,19 @@ const providersPayload = {
       ),
     },
     {
+      id: "opencode",
+      name: "OpenCode",
+      source: "env",
+      env: [],
+      options: {},
+      models: {
+        "seaglass-alpha": {
+          ...testModel({ id: "seaglass-alpha", name: "Seaglass Alpha 1.4", input: 0, output: 0, context: 128_000 }),
+          providerID: "opencode",
+        },
+      },
+    },
+    {
       id: "relay",
       name: VERBOSE_PROVIDER,
       source: "env",
@@ -413,6 +426,26 @@ describe("model picker status cell", () => {
       expect(free).toContain("…")
       expect(free.trimEnd()).toMatch(/Free$/)
       expect(free).not.toContain(FREE_NAME)
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("right-aligns provider names before the Free footer", async () => {
+    const harness = await mountModelDialog(56, 40, { favorite: [] })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("Seaglass Alpha") && text.includes("Aetherion") ? text : undefined
+      })
+      const openCode = rowOf(frame, "Seaglass Alpha")
+      const pollinations = rowOf(frame, "Aetherion")
+      expect(openCode.trimEnd()).toMatch(/OpenCode +Free$/)
+      expect(pollinations.trimEnd()).toMatch(/Pollinations +Free$/)
+      expect(openCode.indexOf("OpenCode") + "OpenCode".length).toBe(
+        pollinations.indexOf("Pollinations") + "Pollinations".length,
+      )
     } finally {
       await harness.dispose()
     }
