@@ -1420,7 +1420,7 @@ describe("activity group TUI", () => {
     }
   })
 
-  test("right-aligns the complete response information footer", async () => {
+  test("keeps model information left and right-aligns generation metrics", async () => {
     const { app, sync } = await mountActivity({ height: 24, width: 100 })
     try {
       const short = { ...assistant("short", at(1)), finish: "stop", tokensPerSecond: 1, ttft: 1 }
@@ -1448,7 +1448,12 @@ describe("activity group TUI", () => {
       expect(footers).toHaveLength(2)
       expect(footers[0]).toContain("1.0 tok/s")
       expect(footers[1]).toContain("1234.5 tok/s")
+      expect(footers[0].indexOf("Work")).toBe(footers[1].indexOf("Work"))
+      expect(footers[0].indexOf("Work")).toBeLessThan(12)
+      expect(footers[0].indexOf("1.0 tok/s")).toBeGreaterThan(footers[0].indexOf("model"))
+      expect(footers[1].indexOf("1234.5 tok/s")).toBeGreaterThan(footers[1].indexOf("model"))
       expect(footers[0].trimEnd().length).toBe(footers[1].trimEnd().length)
+      expect(footers[0].trimEnd().length).toBeGreaterThan(80)
     } finally {
       app.renderer.destroy()
     }
