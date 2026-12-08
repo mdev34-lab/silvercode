@@ -1420,6 +1420,39 @@ describe("activity group TUI", () => {
     }
   })
 
+  test("aligns response footers at the right edge across different content lengths", async () => {
+    const { app, sync } = await mountActivity({ height: 24, width: 100 })
+    try {
+      const short = { ...assistant("short", at(1)), finish: "stop", tokensPerSecond: 1, ttft: 1 }
+      const long = { ...assistant("long", at(2)), finish: "stop", tokensPerSecond: 1234.5, ttft: 62_000 }
+      const userMsg = {
+        id: "msg_user",
+        sessionID: SESSION,
+        role: "user" as const,
+        time: { created: at(0) },
+        parentID: "",
+        model: { providerID: "test", modelID: "model" },
+        modelID: "model",
+        providerID: "test",
+        mode: "work",
+        agent: "work",
+        path: { cwd: "/tmp", root: "/tmp" },
+      }
+      seed(sync, [
+        { message: userMsg, parts: [textPart(userMsg.id, "A request.")] },
+        { message: short, parts: [textPart(short.id, "Short response.")] },
+        { message: long, parts: [textPart(long.id, "Long response.")] },
+      ])
+      await waitFrame(app, (frame: string) => (frame.match(/Work · model/g) ?? []).length === 2)
+      const footers = (await frameOf(app)).split("\n").filter((line) => line.includes("Work · model"))
+      expect(footers).toHaveLength(2)
+      expect(footers[0].indexOf("▣")).not.toBe(footers[1].indexOf("▣"))
+      expect(footers[0].length).toBe(footers[1].length)
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
   test("genuine separate model turns each render their own footer", async () => {
     const { app, sync } = await mountActivity({
       render: (storeSync) => {
