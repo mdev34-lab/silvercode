@@ -45,10 +45,9 @@ export function DialogModel(props: { providerID?: string }) {
   // provider names can otherwise eat the whole budget.
   const MIN_TITLE_WIDTH = 12
   function titleWidthFor(description: string | undefined, right: string | undefined) {
-    return Math.max(
-      MIN_TITLE_WIDTH,
-      rowBudget() - (description ? description.length + 1 : 0) - (right ? right.length + 1 : 0),
-    )
+    // The fixed description cell needs room for its leading column boundary.
+    const descriptionWidth = description ? description.length + 2 : 0
+    return Math.max(MIN_TITLE_WIDTH, rowBudget() - descriptionWidth - (right ? right.length + 1 : 0))
   }
 
   const showExtra = createMemo(() => connected() && !props.providerID)
@@ -88,6 +87,7 @@ export function DialogModel(props: { providerID?: string }) {
             value: { providerID: provider.id, modelID: model.id },
             title: model.name ?? item.modelID,
             description,
+            descriptionAlign: description ? ("right" as const) : undefined,
             category,
             disabled: provider.id === "opencode" && model.id.includes("-nano"),
             titleWidth: titleWidthFor(description, (status ?? free) || undefined),
@@ -129,6 +129,7 @@ export function DialogModel(props: { providerID?: string }) {
               title: info.name ?? model,
               releaseDate: info.release_date,
               description,
+              descriptionAlign: description ? ("right" as const) : undefined,
               category: showSections && !props.providerID ? "All models" : connected() ? provider.name : undefined,
               disabled: provider.id === "opencode" && model.includes("-nano"),
               titleWidth: titleWidthFor(description, free),
