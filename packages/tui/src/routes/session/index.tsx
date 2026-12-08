@@ -2150,7 +2150,14 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
         <Match
           when={((props.last || final()) && !isFinishOnly()) || props.message.error?.name === "MessageAbortedError"}
         >
-          <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3} width={ctx.assistantWidth} maxWidth={ctx.assistantWidth} alignItems="flex-end">
+          <box
+            ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+            paddingLeft={3}
+            width={ctx.assistantWidth}
+            maxWidth={ctx.assistantWidth}
+            flexDirection="row"
+            justifyContent="space-between"
+          >
             <text marginTop={1}>
               <span
                 style={{
@@ -2170,13 +2177,15 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
               <Show when={duration()}>
                 <span style={{ fg: theme.textMuted }}> · {Locale.duration(duration())}</span>
               </Show>
-              <Show when={metrics()}>
-                <span style={{ fg: theme.textMuted }}> · {metrics()}</span>
-              </Show>
               <Show when={props.message.error?.name === "MessageAbortedError"}>
                 <span style={{ fg: theme.textMuted }}> · interrupted</span>
               </Show>
             </text>
+            <Show when={metrics()}>
+              <text marginTop={1}>
+                <span style={{ fg: theme.textMuted }}>{metrics()}</span>
+              </text>
+            </Show>
           </box>
         </Match>
       </Switch>
