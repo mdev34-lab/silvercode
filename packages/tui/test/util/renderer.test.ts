@@ -55,3 +55,29 @@ test("returns the renderer's closed promise so callers can await teardown", asyn
   // An already-destroyed renderer resolves immediately.
   await destroyRenderer({ isDestroyed: true, setTerminalTitle() {}, destroy() {}, closed: Promise.resolve() })
 })
+
+test("destroyRenderer waits for closed even when renderer is already destroyed", async () => {
+  let settle!: () => void
+  const closed = new Promise<void>((resolve) => {
+    settle = resolve
+  })
+  let destroyed = false
+  const pending = destroyRenderer({
+    isDestroyed: true,
+    setTerminalTitle() {},
+    destroy() {
+      destroyed = true
+    },
+    closed,
+  })
+  let done = false
+  void pending.then(() => {
+    done = true
+  })
+  await Bun.sleep(10)
+  expect(destroyed).toBe(false)
+  expect(done).toBe(false)
+  settle()
+  await pending
+  expect(done).toBe(true)
+})

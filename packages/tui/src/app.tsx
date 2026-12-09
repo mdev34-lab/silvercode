@@ -275,22 +275,47 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
             process.off("unhandledRejection", onUnhandledRejection)
           }),
       )
-      const onSighup = () => {
+      const onSignal = () => {
         exit.intentional = true
         void destroyRenderer(renderer)
       }
+      const signals = ["SIGHUP", "SIGINT", "SIGTERM", "SIGQUIT", "SIGABRT", "SIGPIPE", "SIGBREAK", "SIGBUS"] as const
       yield* Effect.acquireRelease(
-        Effect.sync(() => process.prependListener("SIGHUP", onSighup)),
-        () => Effect.sync(() => process.off("SIGHUP", onSighup)),
+        Effect.sync(() => {
+          for (const signal of signals) {
+            try {
+              process.prependListener(signal, onSignal)
+            } catch {}
+          }
+        }),
+        () =>
+          Effect.sync(() => {
+            for (const signal of signals) {
+              try {
+                process.off(signal, onSignal)
+              } catch {}
+            }
+          }),
       )
       renderer.once("destroy", () => {
-        try {
-          if (!exit.consoleLogs) exit.consoleLogs = renderer.console.getCachedLogs()
-        } catch {}
-        if (exit.reason === undefined && !exit.intentional) {
-          exit.reason = new Error("renderer destroyed unexpectedly")
-        }
-        Deferred.doneUnsafe(shutdown, Effect.void)
+        void (async () => {
+          try {
+            if (!exit.consoleLogs && !(exit.intentional && exit.reason === undefined)) {
+              exit.consoleLogs = renderer.console.getCachedLogs()
+            }
+          } catch {}
+          if (exit.reason === undefined && !exit.intentional) {
+            exit.reason = new Error("renderer destroyed unexpectedly")
+          }
+          try {
+            await renderer.closed
+          } catch {}
+          Deferred.doneUnsafe(shutdown, Effect.void)
+        })().catch(() => {
+          try {
+            Deferred.doneUnsafe(shutdown, Effect.void)
+          } catch {}
+        })
       })
       const pluginRuntime = createPluginRuntime()
 
@@ -417,8 +442,10 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   )
   yield* Effect.sync(() => {
     win32FlushInputBuffer()
-    if (result.reason !== undefined)
+    if (result.reason !== undefined) {
       process.stderr.write((cliErrorMessage(result.reason) || errorFormat(result.reason)) + "\n")
+      if (typeof process.exitCode !== "number" || process.exitCode === 0) process.exitCode = 1
+    }
     if (result.consoleLogs) process.stderr.write("Renderer console cache:\n" + result.consoleLogs + "\n")
     if (result.epilogue) process.stdout.write(result.epilogue + "\n")
   })

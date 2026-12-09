@@ -261,25 +261,28 @@ export const TuiThreadCommand = cmd({
         },
         onExit: (exit: WorkerExit) => {
           if (stopped) return
+          stopped = true
           workerLogs.push(
             `Bun worker stopped unexpectedly (${exit.signal ? `signal ${exit.signal}` : `exit code ${exit.code ?? "unknown"}`})`,
           )
           process.exitCode = 1
           // Trigger graceful TUI shutdown so buffered logs print after terminal restore.
-          // Remove tui.ts's SIGHUP handler first so it doesn't abruptly exit(129).
-          const sighup = signalHandlers.get("SIGHUP")
-          if (sighup) {
-            process.off("SIGHUP", sighup)
-            signalHandlers.delete("SIGHUP")
-          }
+          // Remove tui.ts signal handlers first so they don't abruptly exit or
+          // overwrite the failure exit code while the TUI is shutting down.
+          for (const [s, h] of signalHandlers) process.off(s, h)
+          signalHandlers.clear()
+          let emitted = false
           try {
-            process.emit("SIGHUP", "SIGHUP")
-          } catch {
-            void stop().finally(() => {
-              flushWorkerLogs()
-              process.exit(typeof process.exitCode === "number" ? process.exitCode : 1)
-            })
+            emitted = process.emit("SIGHUP", "SIGHUP")
+          } catch {}
+          if (!emitted) {
+            // No TUI SIGHUP handler (startup/shutdown window): worker is already
+            // dead, so flush buffered logs and exit without waiting for RPC shutdown.
+            flushWorkerLogs()
+            process.exit(typeof process.exitCode === "number" ? process.exitCode : 1)
           }
+          // If emitted, the TUI shuts down gracefully; run() resolves and the
+          // finally block flushes logs and exits.
         },
       })
       client = Rpc.client<typeof rpc>(worker)
@@ -298,15 +301,28 @@ export const TuiThreadCommand = cmd({
       }
 
       for (const signal of forwardSignals) {
-        // Graceful shutdown first: ask the worker to dispose via RPC, then
-        // terminate it. Signaling the child before the shutdown RPC would let
-        // it die before the RPC executes (the worker has no signal handler),
-        // turning every SIGINT/SIGTERM into a 5s shutdown timeout. A SIGHUP'd
-        // parent cannot usefully continue workerless, so it exits too (129).
+        // Preserve the expected signal exit code, then ask the TUI to shut down
+        // gracefully so terminal teardown can complete.  Emitting SIGHUP reuses
+        // the app.tsx signal handler (which destroys the renderer) when it is
+        // already registered; if no TUI handler exists yet (startup/shutdown
+        // window) we fall back to stopping the worker and exiting directly.
         const handler = () => {
-          void stop().finally(() => {
-            process.exit(signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 129)
-          })
+          const code = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 129
+          if (typeof process.exitCode !== "number" || process.exitCode === 0) process.exitCode = code
+          for (const [s, h] of signalHandlers) process.off(s, h)
+          signalHandlers.clear()
+          let emitted = false
+          try {
+            emitted = process.emit("SIGHUP", "SIGHUP")
+          } catch {}
+          if (!emitted) {
+            void stop().finally(() => {
+              flushWorkerLogs()
+              process.exit(typeof process.exitCode === "number" ? process.exitCode : code)
+            })
+          }
+          // If emitted, the TUI shuts down gracefully; run() resolves and the
+          // finally block stops the worker, flushes logs, and exits.
         }
         try {
           process.on(signal, handler)
