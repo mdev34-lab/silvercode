@@ -113,6 +113,114 @@ test("handler failures restore the terminal and report cached console logs", asy
   }
 })
 
+test("unexpected renderer destroy reports cached console logs instead of exiting silently", async () => {
+  const setup = await createTestRenderer({ width: 80, height: 24 })
+  const core = await import("@opentui/core")
+  mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
+  const events = createEventSource()
+  const calls = createFetch()
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  let stderr = ""
+  let started!: () => void
+  const ready = new Promise<void>((resolve) => {
+    started = resolve
+  })
+
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += String(chunk)
+    return true
+  }) as typeof process.stderr.write
+
+  try {
+    const { run } = await import("../src/app")
+    const task = Effect.runPromise(
+      run({
+        url: "http://test",
+        directory,
+        config: createTuiResolvedConfig({ plugin_enabled: {} }),
+        fetch: calls.fetch,
+        events: events.source,
+        args: {},
+        pluginHost: {
+          async start() {
+            started()
+          },
+          async dispose() {},
+        },
+      }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
+    )
+
+    await ready
+    setup.renderer.console.getCachedLogs = () => "native session closed unexpectedly"
+    // Simulate opentui's native-session closed path: renderer destroys itself
+    // without an application exit reason (B2 in silent-crash-diagnosis.md).
+    setup.renderer.destroy()
+    await task
+
+    expect(setup.renderer.isDestroyed).toBe(true)
+    expect(stderr).toContain("renderer destroyed unexpectedly")
+    expect(stderr).toContain("Renderer console cache:")
+    expect(stderr).toContain("native session closed unexpectedly")
+  } finally {
+    process.stderr.write = originalWrite
+    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+    mock.restore()
+  }
+})
+
+test("empty-string cliErrorMessage falls back to formatted error", async () => {
+  const setup = await createTestRenderer({ width: 80, height: 24 })
+  const core = await import("@opentui/core")
+  mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
+  const events = createEventSource()
+  const calls = createFetch()
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  let stderr = ""
+  let started!: () => void
+  const ready = new Promise<void>((resolve) => {
+    started = resolve
+  })
+
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += String(chunk)
+    return true
+  }) as typeof process.stderr.write
+
+  try {
+    const { run } = await import("../src/app")
+    const task = Effect.runPromise(
+      run({
+        url: "http://test",
+        directory,
+        config: createTuiResolvedConfig({ plugin_enabled: {} }),
+        fetch: calls.fetch,
+        events: events.source,
+        args: {},
+        pluginHost: {
+          async start() {
+            started()
+          },
+          async dispose() {},
+        },
+      }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
+    )
+
+    await ready
+    // UICancelledError's cliErrorMessage is "" (empty string). The TUI must not
+    // treat that as a usable message and print only a blank line.
+    setup.renderer.emit("handler:error", { error: { _tag: "UICancelledError" }, event: undefined })
+    await task
+
+    expect(setup.renderer.isDestroyed).toBe(true)
+    expect(stderr).toContain("UICancelledError")
+    expect(stderr.trim()).not.toBe("")
+  } finally {
+    process.stderr.write = originalWrite
+    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+    mock.restore()
+  }
+})
+
 test("app.exit prints the session epilogue after scoped cleanup", async () => {
   const setup = await createTestRenderer({ width: 80, height: 24 })
   const core = await import("@opentui/core")

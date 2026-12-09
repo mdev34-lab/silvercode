@@ -237,12 +237,23 @@ export const TuiThreadCommand = cmd({
       let client!: RpcClient
       let stopped = false
       let stop!: () => Promise<void>
+      const workerLogs: string[] = []
+      const flushWorkerLogs = () => {
+        if (workerLogs.length === 0) return
+        process.stderr.write(workerLogs.join("\n") + "\n")
+        workerLogs.length = 0
+      }
+      const forwardSignals = ["SIGINT", "SIGTERM", "SIGHUP"] as const
+      const signalHandlers = new Map<(typeof forwardSignals)[number], () => void>()
       const env = Object.fromEntries(
         Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
       )
       const worker = createTuiWorker(workerFile, {
         cwd,
         env,
+        log: (message) => {
+          workerLogs.push(message)
+        },
         onRestart: async () => {
           if (!external) return
           const result = await client.call("server", network)
@@ -250,8 +261,25 @@ export const TuiThreadCommand = cmd({
         },
         onExit: (exit: WorkerExit) => {
           if (stopped) return
-          UI.error(`Bun worker stopped unexpectedly (${exit.signal ? `signal ${exit.signal}` : `exit code ${exit.code ?? "unknown"}`})`)
+          workerLogs.push(
+            `Bun worker stopped unexpectedly (${exit.signal ? `signal ${exit.signal}` : `exit code ${exit.code ?? "unknown"}`})`,
+          )
           process.exitCode = 1
+          // Trigger graceful TUI shutdown so buffered logs print after terminal restore.
+          // Remove tui.ts's SIGHUP handler first so it doesn't abruptly exit(129).
+          const sighup = signalHandlers.get("SIGHUP")
+          if (sighup) {
+            process.off("SIGHUP", sighup)
+            signalHandlers.delete("SIGHUP")
+          }
+          try {
+            process.emit("SIGHUP", "SIGHUP")
+          } catch {
+            void stop().finally(() => {
+              flushWorkerLogs()
+              process.exit(typeof process.exitCode === "number" ? process.exitCode : 1)
+            })
+          }
         },
       })
       client = Rpc.client<typeof rpc>(worker)
@@ -259,9 +287,6 @@ export const TuiThreadCommand = cmd({
         client.call("reload", undefined).catch(() => {})
       }
       process.on("SIGUSR2", reload)
-
-      const forwardSignals = ["SIGINT", "SIGTERM", "SIGHUP"] as const
-      const signalHandlers = new Map<(typeof forwardSignals)[number], () => void>()
 
       stop = async () => {
         if (stopped) return
@@ -351,12 +376,13 @@ export const TuiThreadCommand = cmd({
         )
       } finally {
         await stop()
+        flushWorkerLogs()
       }
     } finally {
       try {
         unguard?.()
       } catch {}
     }
-    process.exit(0)
+    process.exit(typeof process.exitCode === "number" ? process.exitCode : 0)
   },
 })
