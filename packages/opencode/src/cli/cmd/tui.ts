@@ -236,6 +236,7 @@ export const TuiThreadCommand = cmd({
 
       let client!: RpcClient
       let stopped = false
+      let workerExited = false
       let stop!: () => Promise<void>
       const workerLogs: string[] = []
       const flushWorkerLogs = () => {
@@ -260,8 +261,8 @@ export const TuiThreadCommand = cmd({
           network.port = Number(new URL(result.url).port) || network.port
         },
         onExit: (exit: WorkerExit) => {
-          if (stopped) return
-          stopped = true
+          if (stopped || workerExited) return
+          workerExited = true
           workerLogs.push(
             `Bun worker stopped unexpectedly (${exit.signal ? `signal ${exit.signal}` : `exit code ${exit.code ?? "unknown"}`})`,
           )
@@ -271,10 +272,13 @@ export const TuiThreadCommand = cmd({
           // overwrite the failure exit code while the TUI is shutting down.
           for (const [s, h] of signalHandlers) process.off(s, h)
           signalHandlers.clear()
+          const hasTui = process.listeners("SIGHUP").some((fn) => (fn as any).__ocTuiSignal === true)
           let emitted = false
-          try {
-            emitted = process.emit("SIGHUP", "SIGHUP")
-          } catch {}
+          if (hasTui) {
+            try {
+              emitted = process.emit("SIGHUP", "SIGHUP")
+            } catch {}
+          }
           if (!emitted) {
             // No TUI SIGHUP handler (startup/shutdown window): worker is already
             // dead, so flush buffered logs and exit without waiting for RPC shutdown.
@@ -282,7 +286,7 @@ export const TuiThreadCommand = cmd({
             process.exit(typeof process.exitCode === "number" ? process.exitCode : 1)
           }
           // If emitted, the TUI shuts down gracefully; run() resolves and the
-          // finally block flushes logs and exits.
+          // finally block stops/cleans up and flushes logs, then exits.
         },
       })
       client = Rpc.client<typeof rpc>(worker)
@@ -296,6 +300,8 @@ export const TuiThreadCommand = cmd({
         stopped = true
         process.off("SIGUSR2", reload)
         for (const [signal, handler] of signalHandlers) process.off(signal, handler)
+        signalHandlers.clear()
+        if (workerExited) return
         await withTimeout(client.call("shutdown", undefined), 5000).catch(() => {})
         await worker.terminate()
       }
@@ -311,10 +317,13 @@ export const TuiThreadCommand = cmd({
           if (typeof process.exitCode !== "number" || process.exitCode === 0) process.exitCode = code
           for (const [s, h] of signalHandlers) process.off(s, h)
           signalHandlers.clear()
+          const hasTui = process.listeners("SIGHUP").some((fn) => (fn as any).__ocTuiSignal === true)
           let emitted = false
-          try {
-            emitted = process.emit("SIGHUP", "SIGHUP")
-          } catch {}
+          if (hasTui) {
+            try {
+              emitted = process.emit("SIGHUP", "SIGHUP")
+            } catch {}
+          }
           if (!emitted) {
             void stop().finally(() => {
               flushWorkerLogs()

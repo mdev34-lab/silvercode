@@ -20,12 +20,14 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
   const listeners = new Set(process.listeners("SIGHUP"))
   const events = createEventSource()
   const calls = createFetch()
+  const prevExitCode = process.exitCode
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
   let disposes = 0
 
+  process.exitCode = undefined
   try {
     const { run } = await import("../src/app")
     const task = Effect.runPromise(
@@ -53,8 +55,10 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
     expect(setup.renderer.isDestroyed).toBe(true)
     expect(titles.at(-1)).toBe("")
     expect(disposes).toBe(1)
+    expect(process.exitCode as unknown).toBe(129)
     expect(process.listeners("SIGHUP").every((listener) => listeners.has(listener))).toBe(true)
   } finally {
+    process.exitCode = prevExitCode
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
   }
@@ -73,10 +77,19 @@ test("SIGTERM tears down the renderer for attach-style signal handling", async (
   const listeners = new Set(process.listeners("SIGTERM"))
   const events = createEventSource()
   const calls = createFetch()
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  const prevExitCode = process.exitCode
+  let stderr = ""
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
+
+  process.exitCode = undefined
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += String(chunk)
+    return true
+  }) as typeof process.stderr.write
 
   try {
     const { run } = await import("../src/app")
@@ -97,13 +110,23 @@ test("SIGTERM tears down the renderer for attach-style signal handling", async (
       }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
     )
     await ready
-    process.emit("SIGTERM")
+    setup.renderer.console.getCachedLogs = () => "should not be printed"
+    // Call the registered handler directly to avoid triggering other process-level
+    // SIGTERM listeners (e.g. the test runner) in the same process.
+    const handler = process.listeners("SIGTERM").find((l) => (l as any).__ocTuiSignal === true)
+    if (!handler) throw new Error("expected SIGTERM handler")
+    ;(handler as () => void)()
     await task
 
     expect(setup.renderer.isDestroyed).toBe(true)
     expect(titles.at(-1)).toBe("")
     expect(process.listeners("SIGTERM").every((listener) => listeners.has(listener))).toBe(true)
+    expect(process.exitCode as unknown).toBe(143)
+    expect(stderr).not.toContain("renderer destroyed unexpectedly")
+    expect(stderr).not.toContain("Renderer console cache:")
   } finally {
+    process.exitCode = prevExitCode
+    process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
   }
@@ -155,7 +178,7 @@ test("intentional SIGHUP exit does not dump renderer console cache", async () =>
     expect(setup.renderer.isDestroyed).toBe(true)
     expect(stderr).not.toContain("Renderer console cache:")
     expect(stderr).not.toContain("noise that should not be printed on clean exit")
-    expect(process.exitCode).toBeUndefined()
+    expect(process.exitCode as unknown).toBe(129)
   } finally {
     process.exitCode = prevExitCode
     process.stderr.write = originalWrite

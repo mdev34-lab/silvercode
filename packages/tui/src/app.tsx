@@ -275,26 +275,33 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
             process.off("unhandledRejection", onUnhandledRejection)
           }),
       )
-      const onSignal = () => {
+      const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const
+      const onSignal = (signal: NodeJS.Signals) => {
         exit.intentional = true
+        if (exit.reason === undefined && (typeof process.exitCode !== "number" || process.exitCode === 0)) {
+          const code = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 129
+          process.exitCode = code
+        }
         void destroyRenderer(renderer)
       }
-      const signals = ["SIGHUP", "SIGINT", "SIGTERM", "SIGQUIT", "SIGABRT", "SIGPIPE", "SIGBREAK", "SIGBUS"] as const
+      const handlers = signals.map((signal) => Object.assign(() => onSignal(signal), { __ocTuiSignal: true }))
       yield* Effect.acquireRelease(
         Effect.sync(() => {
-          for (const signal of signals) {
+          handlers.forEach((handler, i) => {
+            const signal = signals[i]!
             try {
-              process.prependListener(signal, onSignal)
+              process.prependListener(signal, handler)
             } catch {}
-          }
+          })
         }),
         () =>
           Effect.sync(() => {
-            for (const signal of signals) {
+            handlers.forEach((handler, i) => {
+              const signal = signals[i]!
               try {
-                process.off(signal, onSignal)
+                process.off(signal, handler)
               } catch {}
-            }
+            })
           }),
       )
       renderer.once("destroy", () => {
@@ -308,7 +315,13 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
             exit.reason = new Error("renderer destroyed unexpectedly")
           }
           try {
-            await renderer.closed
+            let timer: ReturnType<typeof setTimeout> | undefined
+            const timeout = new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 5000)
+            })
+            await Promise.race([Promise.resolve(renderer.closed), timeout]).finally(() => {
+              if (timer !== undefined) clearTimeout(timer)
+            })
           } catch {}
           Deferred.doneUnsafe(shutdown, Effect.void)
         })().catch(() => {
