@@ -20,12 +20,14 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
   const listeners = new Set(process.listeners("SIGHUP"))
   const events = createEventSource()
   const calls = createFetch()
+  const prevExitCode = process.exitCode
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
   let disposes = 0
 
+  process.exitCode = undefined
   try {
     const { run } = await import("../src/app")
     const task = Effect.runPromise(
@@ -53,8 +55,133 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
     expect(setup.renderer.isDestroyed).toBe(true)
     expect(titles.at(-1)).toBe("")
     expect(disposes).toBe(1)
+    expect(process.exitCode as unknown).toBe(129)
     expect(process.listeners("SIGHUP").every((listener) => listeners.has(listener))).toBe(true)
   } finally {
+    process.exitCode = prevExitCode
+    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+    mock.restore()
+  }
+})
+
+test("SIGTERM tears down the renderer for attach-style signal handling", async () => {
+  const setup = await createTestRenderer({ width: 80, height: 24 })
+  const core = await import("@opentui/core")
+  mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
+  const titles: string[] = []
+  const setTitle = setup.renderer.setTerminalTitle.bind(setup.renderer)
+  setup.renderer.setTerminalTitle = (title) => {
+    titles.push(title)
+    setTitle(title)
+  }
+  const listeners = new Set(process.listeners("SIGTERM"))
+  const events = createEventSource()
+  const calls = createFetch()
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  const prevExitCode = process.exitCode
+  let stderr = ""
+  let started!: () => void
+  const ready = new Promise<void>((resolve) => {
+    started = resolve
+  })
+
+  process.exitCode = undefined
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += String(chunk)
+    return true
+  }) as typeof process.stderr.write
+
+  try {
+    const { run } = await import("../src/app")
+    const task = Effect.runPromise(
+      run({
+        url: "http://test",
+        directory,
+        config: createTuiResolvedConfig({ plugin_enabled: {} }),
+        fetch: calls.fetch,
+        events: events.source,
+        args: {},
+        pluginHost: {
+          async start() {
+            started()
+          },
+          async dispose() {},
+        },
+      }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
+    )
+    await ready
+    setup.renderer.console.getCachedLogs = () => "should not be printed"
+    // Call the registered handler directly to avoid triggering other process-level
+    // SIGTERM listeners (e.g. the test runner) in the same process.
+    const handler = process.listeners("SIGTERM").find((l) => (l as any).__ocTuiSignal === true)
+    if (!handler) throw new Error("expected SIGTERM handler")
+    ;(handler as () => void)()
+    await task
+
+    expect(setup.renderer.isDestroyed).toBe(true)
+    expect(titles.at(-1)).toBe("")
+    expect(process.listeners("SIGTERM").every((listener) => listeners.has(listener))).toBe(true)
+    expect(process.exitCode as unknown).toBe(143)
+    expect(stderr).not.toContain("renderer destroyed unexpectedly")
+    expect(stderr).not.toContain("Renderer console cache:")
+  } finally {
+    process.exitCode = prevExitCode
+    process.stderr.write = originalWrite
+    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+    mock.restore()
+  }
+})
+
+test("intentional SIGHUP exit does not dump renderer console cache", async () => {
+  const setup = await createTestRenderer({ width: 80, height: 24 })
+  const core = await import("@opentui/core")
+  mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
+  const events = createEventSource()
+  const calls = createFetch()
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  const prevExitCode = process.exitCode
+  let stderr = ""
+  let started!: () => void
+  const ready = new Promise<void>((resolve) => {
+    started = resolve
+  })
+
+  process.exitCode = undefined
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += String(chunk)
+    return true
+  }) as typeof process.stderr.write
+
+  try {
+    const { run } = await import("../src/app")
+    const task = Effect.runPromise(
+      run({
+        url: "http://test",
+        directory,
+        config: createTuiResolvedConfig({ plugin_enabled: {} }),
+        fetch: calls.fetch,
+        events: events.source,
+        args: {},
+        pluginHost: {
+          async start() {
+            started()
+          },
+          async dispose() {},
+        },
+      }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
+    )
+    await ready
+    setup.renderer.console.getCachedLogs = () => "noise that should not be printed on clean exit"
+    process.emit("SIGHUP")
+    await task
+
+    expect(setup.renderer.isDestroyed).toBe(true)
+    expect(stderr).not.toContain("Renderer console cache:")
+    expect(stderr).not.toContain("noise that should not be printed on clean exit")
+    expect(process.exitCode as unknown).toBe(129)
+  } finally {
+    process.exitCode = prevExitCode
+    process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
   }
@@ -106,6 +233,195 @@ test("handler failures restore the terminal and report cached console logs", asy
     expect(setup.renderer.isDestroyed).toBe(true)
     expect(stderr).toContain("handler failed")
     expect(stderr).toContain("cached console failure")
+  } finally {
+    process.stderr.write = originalWrite
+    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+    mock.restore()
+  }
+})
+
+test("unexpected renderer destroy reports cached console logs instead of exiting silently", async () => {
+  const setup = await createTestRenderer({ width: 80, height: 24 })
+  const core = await import("@opentui/core")
+  mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
+  const events = createEventSource()
+  const calls = createFetch()
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  const prevExitCode = process.exitCode
+  let stderr = ""
+  let started!: () => void
+  const ready = new Promise<void>((resolve) => {
+    started = resolve
+  })
+
+  process.exitCode = undefined
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += String(chunk)
+    return true
+  }) as typeof process.stderr.write
+
+  try {
+    const { run } = await import("../src/app")
+    const task = Effect.runPromise(
+      run({
+        url: "http://test",
+        directory,
+        config: createTuiResolvedConfig({ plugin_enabled: {} }),
+        fetch: calls.fetch,
+        events: events.source,
+        args: {},
+        pluginHost: {
+          async start() {
+            started()
+          },
+          async dispose() {},
+        },
+      }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
+    )
+
+    await ready
+    setup.renderer.console.getCachedLogs = () => "native session closed unexpectedly"
+    // Simulate opentui's native-session closed path: renderer destroys itself
+    // without an application exit reason (B2 in silent-crash-diagnosis.md).
+    setup.renderer.destroy()
+    await task
+
+    expect(setup.renderer.isDestroyed).toBe(true)
+    expect(stderr).toContain("renderer destroyed unexpectedly")
+    expect(stderr).toContain("Renderer console cache:")
+    expect(stderr).toContain("native session closed unexpectedly")
+    expect(process.exitCode as unknown).toBe(1)
+  } finally {
+    process.exitCode = prevExitCode
+    process.stderr.write = originalWrite
+    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+    mock.restore()
+  }
+})
+
+test("unexpected renderer destroy waits for renderer.closed before resolving", async () => {
+  const setup = await createTestRenderer({ width: 80, height: 24 })
+  const core = await import("@opentui/core")
+  mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
+  const events = createEventSource()
+  const calls = createFetch()
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  const prevExitCode = process.exitCode
+  let stderr = ""
+  let started!: () => void
+  const ready = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  let settleClosed!: () => void
+  const closed = new Promise<void>((resolve) => {
+    settleClosed = resolve
+  })
+
+  process.exitCode = undefined
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += String(chunk)
+    return true
+  }) as typeof process.stderr.write
+
+  try {
+    const { run } = await import("../src/app")
+    Object.defineProperty(setup.renderer, "closed", { get: () => closed, configurable: true })
+
+    const task = Effect.runPromise(
+      run({
+        url: "http://test",
+        directory,
+        config: createTuiResolvedConfig({ plugin_enabled: {} }),
+        fetch: calls.fetch,
+        events: events.source,
+        args: {},
+        pluginHost: {
+          async start() {
+            started()
+          },
+          async dispose() {},
+        },
+      }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
+    )
+
+    await ready
+    setup.renderer.console.getCachedLogs = () => "native session closed unexpectedly"
+    setup.renderer.destroy()
+
+    let done = false
+    void task.then(
+      () => {
+        done = true
+      },
+      () => {
+        done = true
+      },
+    )
+    await Bun.sleep(50)
+    expect(done).toBe(false)
+    expect(stderr).not.toContain("renderer destroyed unexpectedly")
+
+    settleClosed()
+    await task
+
+    expect(stderr).toContain("renderer destroyed unexpectedly")
+    expect(stderr).toContain("Renderer console cache:")
+    expect(process.exitCode as unknown).toBe(1)
+  } finally {
+    process.exitCode = prevExitCode
+    process.stderr.write = originalWrite
+    settleClosed?.()
+    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+    mock.restore()
+  }
+})
+
+test("empty-string cliErrorMessage falls back to formatted error", async () => {
+  const setup = await createTestRenderer({ width: 80, height: 24 })
+  const core = await import("@opentui/core")
+  mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
+  const events = createEventSource()
+  const calls = createFetch()
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  let stderr = ""
+  let started!: () => void
+  const ready = new Promise<void>((resolve) => {
+    started = resolve
+  })
+
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += String(chunk)
+    return true
+  }) as typeof process.stderr.write
+
+  try {
+    const { run } = await import("../src/app")
+    const task = Effect.runPromise(
+      run({
+        url: "http://test",
+        directory,
+        config: createTuiResolvedConfig({ plugin_enabled: {} }),
+        fetch: calls.fetch,
+        events: events.source,
+        args: {},
+        pluginHost: {
+          async start() {
+            started()
+          },
+          async dispose() {},
+        },
+      }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
+    )
+
+    await ready
+    // UICancelledError's cliErrorMessage is "" (empty string). The TUI must not
+    // treat that as a usable message and print only a blank line.
+    setup.renderer.emit("handler:error", { error: { _tag: "UICancelledError" }, event: undefined })
+    await task
+
+    expect(setup.renderer.isDestroyed).toBe(true)
+    expect(stderr).toContain("UICancelledError")
+    expect(stderr.trim()).not.toBe("")
   } finally {
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
