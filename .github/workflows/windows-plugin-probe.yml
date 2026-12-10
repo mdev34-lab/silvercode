@@ -41,7 +41,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$SAMPLE_SHA"
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
-      - name: Trace both cases in the full file
+      - name: Trace both cases under equivalent suite load
         working-directory: packages/opencode
         env:
           OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: 'true'
@@ -49,4 +49,14 @@ jobs:
           cd ../..
           python "$RUNNER_TEMP/trace-plugin-loader.py"
           cd packages/opencode
-          bun test --timeout 30000 test/cli/tui/plugin-loader.test.ts
+          # One sibling process, matching the two-way Windows shard shape. No test is skipped or reset on failure.
+          bun test --timeout 30000 test/agent/agent.test.ts test/config/config.test.ts > "$RUNNER_TEMP/plugin-probe-load.log" 2>&1 &
+          load_pid=$!
+          printf '[win-loader] sibling pid=%s\n' "$load_pid"
+          probe_result=0
+          bun test --timeout 30000 test/cli/tui/plugin-loader-entrypoint.test.ts test/cli/tui/plugin-loader.test.ts || probe_result=$?
+          load_result=0
+          wait "$load_pid" || load_result=$?
+          printf '[win-loader] probe exit=%s sibling exit=%s\n' "$probe_result" "$load_result"
+          tail -40 "$RUNNER_TEMP/plugin-probe-load.log"
+          test "$probe_result" = 0 && test "$load_result" = 0

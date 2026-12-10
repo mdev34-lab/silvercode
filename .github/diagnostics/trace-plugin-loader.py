@@ -11,7 +11,13 @@ for title, tag in [
     case = source[start:end]
     case = case.replace('  await using tmp', f'''  const since = performance.now()
   const mark = (phase: string) => console.error(`[win-loader] {tag} ${{phase}} ms=${{Math.round(performance.now() - since)}}`)
-  using finished = {{ [Symbol.dispose]: () => mark("after-cleanup") }}
+  let tick = since
+  const sampler = setInterval(() => {{
+    const now = performance.now()
+    if (now - tick > 250) mark(`event-loop-gap:${{Math.round(now - tick)}}ms rss:${{Math.round(process.memoryUsage.rss() / 1048576)}}MiB`)
+    tick = now
+  }}, 100).unref()
+  using finished = {{ [Symbol.dispose]: () => {{ clearInterval(sampler); mark("after-cleanup") }} }}
   mark("before-tmpdir")
   await using tmp''', 1)
     case = case.replace('    init: async (dir) => {', '    init: async (dir) => {\n      mark("fixture-realpath-ready")', 1)
