@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test"
+import { LLM, Message, SystemPart } from "@opencode-ai/llm"
+import * as Gemini from "@opencode-ai/llm/protocols/gemini"
 import { SessionCompaction } from "@opencode-ai/core/session/compaction"
 
 test("compaction prompt preserves detailed work state and relevant files", () => {
@@ -44,4 +46,47 @@ test("compaction describes tool media without embedding base64", () => {
 
   expect(serialized).toBe("Image read successfully\n[Attached image/png: pixel.png]")
   expect(serialized).not.toContain(base64)
+})
+
+test("compaction prices audio and video by payload instead of base64 length", () => {
+  const payload = "A".repeat(650_000)
+  const request = LLM.request({
+    model: Gemini.route.with({ provider: "test", endpoint: { baseURL: "https://test.invalid/" } }).model({ id: "m" }),
+    prompt: "Transcribe.",
+    messages: [
+      Message.user([
+        { type: "text", text: "Transcribe." },
+        { type: "media", mediaType: "audio/wav", data: payload, filename: "clip.wav" },
+      ]),
+    ],
+  })
+
+  const estimated = SessionCompaction.estimateRequest(request)
+  // The payload is 650k characters — 162k tokens if counted as text. Priced as
+  // audio it is 1k tokens, so the request is still nowhere near a compaction.
+  expect(estimated).toBeLessThan(2_000)
+  expect(estimated).toBeGreaterThanOrEqual(1_000)
+})
+
+test("compaction counts text as text", () => {
+  const request = LLM.request({
+    model: Gemini.route.with({ provider: "test", endpoint: { baseURL: "https://test.invalid/" } }).model({ id: "m" }),
+    system: [SystemPart.make("abcd".repeat(25))],
+    prompt: "abcd",
+  })
+
+  // 100 characters of system prompt and 4 of user text at 4 characters per token.
+  expect(SessionCompaction.estimateRequest(request)).toBe(26)
+})
+
+test("compaction labels audio and video attachments by kind", () => {
+  const audio = SessionCompaction.serializeToolContent([
+    { type: "file", uri: "data:audio/wav;base64,AAAA", mime: "audio/wav", name: "clip.wav" },
+  ])
+  const video = SessionCompaction.serializeToolContent([
+    { type: "file", uri: "data:video/mp4;base64,AAAA", mime: "video/mp4", name: "clip.mp4" },
+  ])
+
+  expect(audio).toBe("[Attached audio audio/wav: clip.wav]")
+  expect(video).toBe("[Attached video video/mp4: clip.mp4]")
 })

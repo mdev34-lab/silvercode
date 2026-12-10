@@ -10,7 +10,7 @@ import {
   type Renderable,
 } from "@opentui/core"
 import type { CommandContext } from "@opentui/keymap"
-import { createEffect, createMemo, onMount, createSignal, onCleanup, on, Show, Switch, Match } from "solid-js"
+import { createEffect, createMemo, onMount, createSignal, onCleanup, on, For, Show, Switch, Match } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { useLocal } from "../../context/local"
@@ -106,6 +106,26 @@ function randomIndex(count: number) {
 
 function fadeColor(color: RGBA, alpha: number) {
   return RGBA.fromValues(color.r, color.g, color.b, color.a * alpha)
+}
+
+/**
+ * The `omni` tag's gradient: audio input, left to right, from a cool blue into
+ * a soft violet. It is a static gradient — one color per character — because the
+ * tag sits on the always-visible footer and must not draw the eye away from the
+ * prompt. `alpha` follows the same fade-in the neighbouring tags use.
+ */
+const OMNI_FROM = RGBA.fromInts(0x63, 0xa7, 0xff, 255)
+const OMNI_TO = RGBA.fromInts(0xbb, 0xa1, 0xff, 255)
+
+export function omniGradient(text: string, alpha: number): RGBA[] {
+  const spans = Math.max(text.length - 1, 1)
+  return Array.from({ length: text.length }, (_, index) => {
+    const position = text.length === 1 ? 0 : index / spans
+    const r = OMNI_FROM.r + (OMNI_TO.r - OMNI_FROM.r) * position
+    const g = OMNI_FROM.g + (OMNI_TO.g - OMNI_FROM.g) * position
+    const b = OMNI_FROM.b + (OMNI_TO.b - OMNI_FROM.b) * position
+    return RGBA.fromValues(r, g, b, alpha)
+  })
 }
 
 function hasEditorRangeSelection(selection: EditorSelection["ranges"][number]) {
@@ -1378,6 +1398,10 @@ export function Prompt(props: PromptProps) {
     return local.model.parsed().vision
   })
 
+  // Effective audio input, not merely a catalog flag: the same rule the request
+  // path applies decides whether the tag is shown.
+  const showOmni = createMemo(() => local.model.parsed().omni)
+
   const agentMetaAlpha = createFadeIn(() => !!local.agent.current(), animationsEnabled)
   const modelMetaAlpha = createFadeIn(() => !!local.agent.current() && store.mode === "normal", animationsEnabled)
   const variantMetaAlpha = createFadeIn(
@@ -1386,6 +1410,10 @@ export function Prompt(props: PromptProps) {
   )
   const visionMetaAlpha = createFadeIn(
     () => !!local.agent.current() && store.mode === "normal" && showVision(),
+    animationsEnabled,
+  )
+  const omniMetaAlpha = createFadeIn(
+    () => !!local.agent.current() && store.mode === "normal" && showOmni(),
     animationsEnabled,
   )
   const borderHighlight = createMemo(() => tint(theme.border, highlight(), agentMetaAlpha()))
@@ -1399,6 +1427,7 @@ export function Prompt(props: PromptProps) {
     let width = local.effort.current().length
     if (showVariant()) width += 3 + (local.model.variant.current()?.length ?? 0)
     if (showVision()) width += 3 + "vision".length
+    if (showOmni()) width += 3 + "omni".length
     return width
   })
   // Room left for the model name on the footer row, with a gap before the tags.
@@ -1605,6 +1634,23 @@ export function Prompt(props: PromptProps) {
                         <text fg={fadeColor(theme.textMuted, visionMetaAlpha())}>·</text>
                         <text>
                           <span style={{ fg: fadeColor(theme.accent, visionMetaAlpha()), bold: true }}>vision</span>
+                        </text>
+                      </Show>
+                      <Show when={showOmni()}>
+                        <text fg={fadeColor(theme.textMuted, omniMetaAlpha())}>·</text>
+                        <text>
+                          <For each={[..."omni"]}>
+                            {(character, index) => (
+                              <span
+                                style={{
+                                  fg: omniGradient("omni", omniMetaAlpha())[index()]!,
+                                  bold: true,
+                                }}
+                              >
+                                {character}
+                              </span>
+                            )}
+                          </For>
                         </text>
                       </Show>
                   </box>

@@ -17,7 +17,7 @@ import { useTheme } from "./theme"
 import { useToast } from "../ui/toast"
 import { useRoute } from "./route"
 import { usePermission } from "./permission"
-import { supportsVision } from "../util/model"
+import { supportsAudio, supportsVision } from "../util/model"
 import {
   coupledThinking,
   defaultLevel,
@@ -388,6 +388,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               model: "No provider selected",
               reasoning: false,
               vision: false,
+              omni: false,
             }
           }
           const provider = sync.data.provider?.find((item) => item.id === value.providerID)
@@ -397,6 +398,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             model: info?.name ?? value.modelID,
             reasoning: info?.capabilities?.reasoning ?? false,
             vision: supportsVision(info),
+            omni: supportsAudio(info),
           }
         }),
         cycle(direction: 1 | -1) {

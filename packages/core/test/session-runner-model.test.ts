@@ -252,6 +252,61 @@ describe("SessionRunnerModel", () => {
     }),
   )
 
+  it.effect("carries the catalog modality claim onto the selected model", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.fromCatalogModel(
+        ModelV2.Info.make({
+          ...model({ type: "aisdk", package: "@ai-sdk/google", url: "https://gemini.example/v1beta" }),
+          capabilities: { tools: true, input: ["text", "image", "audio", "video"], output: ["text"] },
+        }),
+      )
+
+      // Media gating reads this beside the route protocol; without it audio and
+      // video would look unsupported even on a route that can carry them.
+      expect(resolved.capabilities).toEqual({ input: ["text", "image", "audio", "video"] })
+    }),
+  )
+
+  it.effect("maps catalog Google AI SDK models into the native Gemini route", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.fromCatalogModel(
+        ModelV2.Info.make({
+          ...model({ type: "aisdk", package: "@ai-sdk/google", url: "https://gemini.example/v1beta" }),
+          request: { headers: {}, body: { apiKey: "google-secret" } },
+        }),
+      )
+
+      expect(resolved.route).toMatchObject({
+        id: "gemini",
+        endpoint: { baseURL: "https://gemini.example/v1beta" },
+      })
+      const prepared = yield* LLMClient.prepare(LLM.request({ model: resolved, prompt: "Hello" }))
+      expect(JSON.stringify(prepared.body)).not.toContain("google-secret")
+    }),
+  )
+
+  it.effect("authenticates Gemini with the API key header", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.fromCatalogModel(
+        ModelV2.Info.make({
+          ...model({ type: "aisdk", package: "@ai-sdk/google", url: "https://gemini.example/v1beta" }),
+          request: { headers: {}, body: {} },
+        }),
+        Credential.Key.make({ type: "key", key: "google-secret" }),
+      )
+      const headers = yield* resolved.route.auth.apply({
+        request: LLM.request({ model: resolved, prompt: "Hello" }),
+        method: "POST",
+        url: "https://gemini.example/v1beta/models/api-test-model:streamGenerateContent?alt=sse",
+        body: "{}",
+        headers: Headers.empty,
+      })
+
+      expect(headers["x-goog-api-key"]).toBe("google-secret")
+      expect(headers.authorization).toBeUndefined()
+    }),
+  )
+
   it.effect("uses resolved credentials for bearer auth", () =>
     Effect.gen(function* () {
       const resolved = yield* SessionRunnerModel.fromCatalogModel(
@@ -321,16 +376,16 @@ describe("SessionRunnerModel", () => {
   it.effect("rejects catalog APIs without a native route", () =>
     Effect.gen(function* () {
       const failure = yield* SessionRunnerModel.fromCatalogModel(
-        model({ type: "aisdk", package: "@ai-sdk/google", url: "https://google.example/v1" }),
+        model({ type: "aisdk", package: "@ai-sdk/cohere", url: "https://cohere.example/v1" }),
       ).pipe(Effect.flip)
 
       expect(failure).toMatchObject({
         _tag: "SessionRunnerModel.UnsupportedApiError",
         providerID: "test-provider",
         modelID: "test-model",
-        api: "aisdk:@ai-sdk/google",
+        api: "aisdk:@ai-sdk/cohere",
       })
-      expect(failure.message).toBe("Unsupported API for test-provider/test-model: aisdk:@ai-sdk/google")
+      expect(failure.message).toBe("Unsupported API for test-provider/test-model: aisdk:@ai-sdk/cohere")
     }),
   )
 
@@ -341,11 +396,9 @@ describe("SessionRunnerModel", () => {
           model({ type: "aisdk", package: "@ai-sdk/openai", url: "https://openai.example/v1" }),
         ),
       ).toBe(true)
-      expect(
-        SessionRunnerModel.supported(
-          model({ type: "aisdk", package: "@ai-sdk/google", url: "https://google.example/v1" }),
-        ),
-      ).toBe(false)
+      // Gemini now has a native route, so a Google catalog model is supported
+      // even without an explicit base URL.
+      expect(SessionRunnerModel.supported(model({ type: "aisdk", package: "@ai-sdk/google" }))).toBe(true)
       expect(SessionRunnerModel.supported(model({ type: "native", settings: {} }))).toBe(false)
     }),
   )

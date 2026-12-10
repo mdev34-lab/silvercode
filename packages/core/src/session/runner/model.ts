@@ -1,8 +1,9 @@
 export * as SessionRunnerModel from "./model"
 
 import { makeLocationNode } from "../../effect/app-node"
-import { type Model } from "@opencode-ai/llm"
+import { Model } from "@opencode-ai/llm"
 import * as AnthropicMessages from "@opencode-ai/llm/protocols/anthropic-messages"
+import * as Gemini from "@opencode-ai/llm/protocols/gemini"
 import * as OpenAICompatibleChat from "@opencode-ai/llm/protocols/openai-compatible-chat"
 import * as OpenAIResponses from "@opencode-ai/llm/protocols/openai-responses"
 import { Auth, type AnyRoute } from "@opencode-ai/llm/route"
@@ -101,6 +102,13 @@ const withDefaults = (model: ModelV2.Info, route: AnyRoute) => {
   })
 }
 
+/**
+ * The catalog's modality claim, which media gating needs beside the route's
+ * protocol. Passed at model selection so every route gets it.
+ */
+const withCapabilities = (resolved: Model, catalog: ModelV2.Info) =>
+  Model.update(resolved, { capabilities: { input: [...catalog.capabilities.input] } })
+
 const withVariant = (
   model: ModelV2.Info,
   variantID: ModelV2.VariantID | undefined,
@@ -139,27 +147,23 @@ export const fromCatalogModel = (
           Object.assign(draft.request.body, credential.metadata)
         })
   const key = apiKey(resolved, credential)
-  if (resolved.api.type === "aisdk" && resolved.api.package === "@ai-sdk/openai") {
-    return Effect.succeed(
-      withDefaults(resolved, OpenAIResponses.route)
-        .with({ auth: key === undefined ? Auth.none : Auth.bearer(key) })
+  // Every branch funnels through `fromRoute`, so the catalog's modality claim
+  // reaches the selected model exactly once, whichever protocol family it uses.
+  const fromRoute = (route: AnyRoute, auth: Parameters<AnyRoute["with"]>[0]["auth"]) =>
+    withCapabilities(
+      withDefaults(resolved, route)
+        .with({ auth })
         .model({ id: resolved.api.id }),
+      resolved,
     )
-  }
-  if (resolved.api.type === "aisdk" && resolved.api.package === "@ai-sdk/anthropic") {
-    return Effect.succeed(
-      withDefaults(resolved, AnthropicMessages.route)
-        .with({ auth: key === undefined ? Auth.none : Auth.header("x-api-key", key) })
-        .model({ id: resolved.api.id }),
-    )
-  }
-  if (resolved.api.type === "aisdk" && resolved.api.package === "@ai-sdk/openai-compatible" && resolved.api.url) {
-    return Effect.succeed(
-      withDefaults(resolved, OpenAICompatibleChat.route)
-        .with({ auth: key === undefined ? Auth.none : Auth.bearer(key) })
-        .model({ id: resolved.api.id }),
-    )
-  }
+  if (resolved.api.type === "aisdk" && resolved.api.package === "@ai-sdk/openai")
+    return Effect.succeed(fromRoute(OpenAIResponses.route, key === undefined ? Auth.none : Auth.bearer(key)))
+  if (resolved.api.type === "aisdk" && resolved.api.package === "@ai-sdk/anthropic")
+    return Effect.succeed(fromRoute(AnthropicMessages.route, key === undefined ? Auth.none : Auth.header("x-api-key", key)))
+  if (resolved.api.type === "aisdk" && resolved.api.package === "@ai-sdk/google")
+    return Effect.succeed(fromRoute(Gemini.route, key === undefined ? Auth.none : Auth.header("x-goog-api-key", key)))
+  if (resolved.api.type === "aisdk" && resolved.api.package === "@ai-sdk/openai-compatible" && resolved.api.url)
+    return Effect.succeed(fromRoute(OpenAICompatibleChat.route, key === undefined ? Auth.none : Auth.bearer(key)))
   return Effect.fail(
     new UnsupportedApiError({
       providerID: resolved.providerID,
@@ -176,6 +180,7 @@ export const supported = (model: ModelV2.Info) =>
   model.api.type === "aisdk" &&
   (model.api.package === "@ai-sdk/openai" ||
     model.api.package === "@ai-sdk/anthropic" ||
+    model.api.package === "@ai-sdk/google" ||
     (model.api.package === "@ai-sdk/openai-compatible" && model.api.url !== undefined))
 
 /** Resolves models from the catalog belonging to the current Location runtime. */
