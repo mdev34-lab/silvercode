@@ -92,7 +92,7 @@ type CompactInput = {
 }
 
 // Only sessions created around the same moment can already hold the fallback
-// title written for `time`, so a minute-wide window is enough to detect a
+// title written for `time`, so a ±1-minute window is enough to detect a
 // collision. Manual titles never match, so a busy minute full of named sessions
 // does not push the new session into showing seconds.
 function fallbackTitle(db: Database.Interface["db"], input: { projectID: ProjectV2.ID; time: number }) {

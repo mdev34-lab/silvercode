@@ -68,8 +68,17 @@ describe("SessionTitle.isDefault", () => {
     const time = Date.UTC(2026, 11, 9, 20, 22, 37)
 
     for (const locale of ["en-US", "en-GB", "pt-BR", "de-DE", "fr-FR", "ja-JP", "zh-CN", "ko-KR", "ar-EG", "hi-IN"]) {
-      const title = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(time)
-      expect(SessionTitle.isDefault(`New session - ${title}`)).toBeTrue()
+      for (const timeStyle of ["short", "medium"] as const) {
+        const title = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle }).format(time)
+        expect(SessionTitle.isDefault(`New session - ${title}`)).toBeTrue()
+      }
     }
+  })
+
+  test("does not mistake manual titles containing a year and clock for fallbacks", () => {
+    expect(SessionTitle.isDefault("New session - meeting 2026 at 10:30")).toBeFalse()
+    expect(SessionTitle.isDefault("New session - Meeting 9, 2026, 10:30")).toBeFalse()
+    expect(SessionTitle.isDefault("Child session - notes from 2026 meeting at 10:30")).toBeFalse()
+    expect(SessionTitle.isDefault("New session - 2026 at 10:30")).toBeFalse()
   })
 })

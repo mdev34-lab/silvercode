@@ -96,4 +96,25 @@ describe("session fallback title", () => {
       expect(SessionTitle.isDefault(child.title)).toBeTrue()
     }),
   )
+
+  it.instance("avoids title collisions between children of different parents", () =>
+    Effect.gen(function* () {
+      const session = yield* SessionNs.Service
+      const firstParent = yield* Effect.acquireRelease(session.create({}), (info) =>
+        session.remove(info.id).pipe(Effect.ignore),
+      )
+      const secondParent = yield* Effect.acquireRelease(session.create({}), (info) =>
+        session.remove(info.id).pipe(Effect.ignore),
+      )
+      const firstChild = yield* Effect.acquireRelease(session.create({ parentID: firstParent.id }), (info) =>
+        session.remove(info.id).pipe(Effect.ignore),
+      )
+      const secondChild = yield* Effect.acquireRelease(session.create({ parentID: secondParent.id }), (info) =>
+        session.remove(info.id).pipe(Effect.ignore),
+      )
+
+      expect(firstChild.title).not.toBe(secondChild.title)
+      expect(secondChild.title).toBe(`Child session - ${shape(secondChild.time.created, "medium")}`)
+    }),
+  )
 })
