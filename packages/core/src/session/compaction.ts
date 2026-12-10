@@ -230,14 +230,17 @@ export const make = (dependencies: Dependencies) => {
     })
     return true
   })
-  const compactIfNeeded = Effect.fn("SessionCompaction.compactIfNeeded")(function* (input: Input) {
+  const compactIfNeeded = Effect.fn("SessionCompaction.compactIfNeeded")(function* (
+    input: Input & { readonly exhausted?: boolean },
+  ) {
     if (!config.auto) return false
     const context = input.model.route.defaults.limits?.context
     if (context === undefined || context <= 0) return false
     const output = input.request.generation?.maxTokens ?? input.model.route.defaults.limits?.output ?? 0
     if (
+      !input.exhausted &&
       estimate({ system: input.request.system, messages: input.request.messages, tools: input.request.tools }) <=
-      context - Math.max(output, config.buffer)
+        context - Math.max(output, config.buffer)
     )
       return false
     return yield* compactAfterOverflow(input)
