@@ -3,7 +3,7 @@ import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { captureFrame, captureSpans } from "./frame"
 import { testRender, useRenderer } from "@opentui/solid"
 import type { Renderable, ScrollBoxRenderable } from "@opentui/core"
-import { onCleanup } from "solid-js"
+import { onCleanup, Show } from "solid-js"
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
 import type { TuiPluginApi, TuiSlotPlugin } from "@opencode-ai/plugin/tui"
@@ -39,6 +39,7 @@ import { ProjectProvider } from "../../src/context/project"
 import { PromptRefProvider } from "../../src/context/prompt"
 import { RouteProvider, useRoute } from "../../src/context/route"
 import { SDKProvider, useSDK } from "../../src/context/sdk"
+import { SessionTabsProvider, useSessionTabs } from "../../src/context/session-tabs"
 import { SyncProvider, useSync } from "../../src/context/sync"
 import type { TuiPaths } from "../../src/context/runtime"
 import { ThemeProvider, useTheme } from "../../src/context/theme"
@@ -58,6 +59,7 @@ import { FrecencyProvider } from "../../src/prompt/frecency"
 import { PromptHistoryProvider } from "../../src/prompt/history"
 import { PromptStashProvider } from "../../src/prompt/stash"
 import { Session } from "../../src/routes/session"
+import { SessionTabsBar } from "../../src/component/session-tabs-bar"
 import { DialogProvider, useDialog } from "../../src/ui/dialog"
 import { ToastProvider, useToast } from "../../src/ui/toast"
 
@@ -180,6 +182,10 @@ export type MountOptions = {
   // stable form the server returns, and the only one that models pagination
   // while the timeline is being mutated.
   cursor?: "offset" | "id"
+  // Renders the real session tab strip above the route, the way the app does.
+  // The tab provider is always mounted (it owns no layout), so a test can read
+  // the open tabs even without the strip.
+  tabs?: boolean
 }
 
 const setups: { app: Setup; dispose: () => Promise<void> }[] = []
@@ -262,6 +268,15 @@ export async function mountSessionRoute(options: MountOptions) {
   let keymapRef: OpenTuiKeymap | undefined
   let syncRef: ReturnType<typeof useSync> | undefined
   let navigateRef: ReturnType<typeof useRoute>["navigate"] | undefined
+  let routeRef: ReturnType<typeof useRoute> | undefined
+  let tabsRef: ReturnType<typeof useSessionTabs> | undefined
+
+  // The tab provider owns no layout, so it is mounted for every route. Tests
+  // that drive tabs read the same API the tab strip and the route read.
+  function Tabs() {
+    tabsRef = useSessionTabs()
+    return null
+  }
 
   // Mirrors the plugin host (packages/opencode/src/plugin/tui/runtime.ts): slots
   // only render once the registry exists, and the builtin sidebar plugins own
@@ -278,6 +293,7 @@ export async function mountSessionRoute(options: MountOptions) {
     }))
     const renderer = useRenderer()
     navigateRef = useRoute().navigate
+    routeRef = useRoute()
     const adapters = createTuiApiAdapters({
       version: "0.0.0-test",
       tuiConfig,
@@ -338,18 +354,24 @@ export async function mountSessionRoute(options: MountOptions) {
                                   <DataProvider>
                                     <ThemeProvider mode="dark" source={{ discover: async () => ({}) }}>
                                       <LocalProvider>
-                                        <PromptStashProvider>
-                                          <DialogProvider>
-                                            <FrecencyProvider>
-                                              <PromptHistoryProvider>
-                                                <PromptRefProvider>
-                                                  <Plugins />
-                                                  <Session />
-                                                </PromptRefProvider>
-                                              </PromptHistoryProvider>
-                                            </FrecencyProvider>
-                                          </DialogProvider>
-                                        </PromptStashProvider>
+                                        <SessionTabsProvider>
+                                          <PromptStashProvider>
+                                            <DialogProvider>
+                                              <FrecencyProvider>
+                                                <PromptHistoryProvider>
+                                                  <PromptRefProvider>
+                                                    <Tabs />
+                                                    <Plugins />
+                                                    <Show when={options.tabs}>
+                                                      <SessionTabsBar />
+                                                    </Show>
+                                                    <Session />
+                                                  </PromptRefProvider>
+                                                </PromptHistoryProvider>
+                                              </FrecencyProvider>
+                                            </DialogProvider>
+                                          </PromptStashProvider>
+                                        </SessionTabsProvider>
                                       </LocalProvider>
                                     </ThemeProvider>
                                   </DataProvider>
@@ -407,6 +429,10 @@ export async function mountSessionRoute(options: MountOptions) {
     requests: calls.requests,
     pages,
     keymap: () => keymapRef!,
+    // The route the app is on, so a test can assert where a key press landed.
+    route: () => routeRef!,
+    // The tab provider's API: open tabs, the active one, close and select.
+    tabs: () => tabsRef!,
     // Route changes a test drives while a command is still awaiting input.
     navigate: (sessionID: string) => navigateRef!({ type: "session", sessionID }),
   }
