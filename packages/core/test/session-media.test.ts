@@ -198,6 +198,49 @@ describe("SessionMedia.bound", () => {
     expect(tool.result.value.map((item) => item.type)).toEqual(["text", "text"])
   })
 
+  test("one byte budget applies across top-level and tool-result media in request order", () => {
+    const input = request([
+      user(audio("older.wav")),
+      Message.assistant([{ type: "tool-call", id: "c1", name: "read", input: {} }]),
+      Message.tool({
+        id: "c1",
+        name: "read",
+        result: {
+          type: "content",
+          value: [
+            { type: "text", text: "read ok" },
+            { type: "file", uri: `data:audio/wav;base64,${b64(64)}`, mime: "audio/wav", name: "nested.wav" },
+            { type: "file", uri: `data:image/png;base64,${b64(64)}`, mime: "image/png", name: "keep.png" },
+            { type: "file", uri: `data:video/mp4;base64,${b64(64)}`, mime: "video/mp4", name: "new.mp4" },
+          ],
+        },
+      }),
+    ])
+    const selected = SessionMedia.selection(model(Gemini.route))
+    const limits = { ...SessionMedia.DEFAULT_BUDGET, triggerBytes: 2 * b64(64).length, targetBytes: b64(64).length }
+    const result = SessionMedia.bound(input, selected, limits)
+
+    expect(result.reasons.budget).toBe(2)
+    expect(texts(result.request)[0]).toContain("older.wav")
+    expect(result.request.messages[1]).toEqual(input.messages[1])
+    expect(result.request.messages[2]!.content[0]).toMatchObject({
+      type: "tool-result",
+      id: "c1",
+      name: "read",
+      result: {
+        type: "content",
+        value: [
+          { type: "text", text: "read ok" },
+          { type: "text", text: expect.stringContaining("nested.wav") },
+          { type: "file", name: "keep.png" },
+          { type: "file", name: "new.mp4" },
+        ],
+      },
+    })
+    const within = SessionMedia.bound(input, selected, { ...limits, triggerBytes: 3 * b64(64).length })
+    expect(within.request).toBe(input)
+  })
+
   test("rolls the item budget from the oldest audio or video item", () => {
     // The trigger is inclusive: three items need a trigger of two to start a cut.
     const limits = { ...SessionMedia.DEFAULT_BUDGET, triggerItems: 2, targetItems: 1, triggerBytes: Infinity }

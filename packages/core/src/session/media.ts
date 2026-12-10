@@ -119,11 +119,6 @@ export const bytes = (part: { data: string | Uint8Array }) =>
       : part.data.length
     : Math.ceil(part.data.byteLength / 3) * 4
 
-interface Item {
-  readonly key: string
-  readonly size: number
-}
-
 export interface Result {
   readonly request: LLMRequest
   /** How many parts were replaced with a marker. */
@@ -184,10 +179,20 @@ export const bound = (request: LLMRequest, selected: Selection, limits: Budget =
 
   let seen = 0
   const bounded = transform(gated, (part) => {
-    if (part.type !== "media" || !isMedia(part.mediaType)) return undefined
-    if (seen++ >= cut) return undefined
-    reasons.budget++
-    return note({ mime: part.mediaType, name: part.filename }, "budget")
+    if (part.type === "media" && isMedia(part.mediaType)) {
+      if (seen++ >= cut) return undefined
+      reasons.budget++
+      return note({ mime: part.mediaType, name: part.filename }, "budget")
+    }
+    if (part.type !== "tool-result" || part.result.type !== "content") return undefined
+    let replaced = false
+    const value = part.result.value.map((item): ToolContent => {
+      if (item.type !== "file" || !isMedia(item.mime) || seen++ >= cut) return item
+      replaced = true
+      reasons.budget++
+      return { type: "text", text: note({ mime: item.mime, name: item.name }, "budget") }
+    })
+    return replaced ? { ...part, result: { ...part.result, value } } : undefined
   }) as LLMRequest["messages"]
   return { request: rebind(request, bounded), removed: removed(reasons), reasons }
 }
@@ -213,18 +218,18 @@ const removed = (reasons: Record<Removal, number>) =>
  * prefix is dropped, so a request that already paid for a cut does not pay for
  * a different one on the next turn.
  */
-const rollingCut = (items: ReadonlyArray<Item>, limits: Budget) => {
+const rollingCut = (items: ReadonlyArray<number>, limits: Budget) => {
   let cut = 0
   let kept = 0
   let count = 0
-  for (let index = 0; index < items.length; index++) {
-    kept += items[index]!.size
+  for (const size of items) {
+    kept += size
     count++
     if (kept <= limits.triggerBytes && count <= limits.triggerItems) continue
     // Keep only the newest window: drop from the front until both arms fit the
     // target, and never drop the item being added.
     while (count > 1 && (kept > limits.targetBytes || count > limits.targetItems)) {
-      kept -= items[cut]!.size
+      kept -= items[cut]!
       count--
       cut++
     }
@@ -233,12 +238,16 @@ const rollingCut = (items: ReadonlyArray<Item>, limits: Budget) => {
 }
 
 const measure = (messages: LLMRequest["messages"]) => {
-  const items: Item[] = []
-  messages.forEach((message, messageIndex) =>
-    message.content.forEach((part, partIndex) => {
-      if (part.type === "media" && isMedia(part.mediaType)) items.push({ key: `${messageIndex}:${partIndex}`, size: bytes(part) })
-    }),
-  )
+  const items: number[] = []
+  for (const message of messages) {
+    for (const part of message.content) {
+      if (part.type === "media" && isMedia(part.mediaType)) items.push(bytes(part))
+      if (part.type !== "tool-result" || part.result.type !== "content") continue
+      for (const item of part.result.value) {
+        if (item.type === "file" && isMedia(item.mime)) items.push(bytes({ data: item.uri }))
+      }
+    }
+  }
   return items
 }
 
