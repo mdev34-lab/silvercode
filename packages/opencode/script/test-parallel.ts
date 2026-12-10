@@ -3,10 +3,14 @@
 // expects. The suite is ~350 files serialized in one process (#872); sharding
 // cuts CI wall time without dropping any test. Pass file filters to run
 // single-process as before, e.g. `bun run test test/session/prompt.test.ts`.
-// Override the shard count with TEST_SHARDS (default 3, accepted range 1-16).
-const requested = Number(Bun.env.TEST_SHARDS ?? 3)
-const shards = Number.isInteger(requested) && requested >= 1 && requested <= 16 ? requested : 3
-if (shards !== requested) console.warn(`TEST_SHARDS=${Bun.env.TEST_SHARDS} is not an integer in 1-16; using 3`)
+// Override the shard count with TEST_SHARDS (accepted range 1-16). Default 3, but
+// 2 on Windows: runners there spawn CLI children much more slowly, and tests with
+// internal 60s interaction bounds (e.g. cli/run/child-permission, cli/run/
+// fixture-session-isolation) time out under 3-way parallelism while passing serially.
+const fallback = process.platform === "win32" ? 2 : 3
+const requested = Number(Bun.env.TEST_SHARDS ?? fallback)
+const shards = Number.isInteger(requested) && requested >= 1 && requested <= 16 ? requested : fallback
+if (shards !== requested) console.warn(`TEST_SHARDS=${Bun.env.TEST_SHARDS} is not an integer in 1-16; using ${fallback}`)
 const args = process.argv.slice(2)
 const base = ["bun", "test", "--timeout", "30000", "--only-failures", "--reporter=junit"]
 
