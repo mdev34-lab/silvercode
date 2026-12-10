@@ -7,6 +7,13 @@ import { Global } from "@opencode-ai/core/global"
 import { createTuiResolvedConfig } from "./fixture/tui-runtime"
 import { createEventSource, createFetch, directory, json } from "./fixture/tui-sdk"
 
+// Bun ignores assigning undefined to process.exitCode (unlike Node, where it
+// resets the code): the assignment is silently dropped and the previous code
+// survives. Reset to 0 instead, which the app's signal and exit paths treat as unset.
+const resetExitCode = (code?: number) => {
+  process.exitCode = code ?? 0
+}
+
 test("SIGHUP clears title and disposes scoped resources once", async () => {
   const setup = await createTestRenderer({ width: 80, height: 24 })
   const core = await import("@opentui/core")
@@ -27,7 +34,7 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
   })
   let disposes = 0
 
-  process.exitCode = undefined
+  resetExitCode()
   try {
     const { run } = await import("../src/app")
     const task = Effect.runPromise(
@@ -58,7 +65,7 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
     expect(process.exitCode as unknown).toBe(129)
     expect(process.listeners("SIGHUP").every((listener) => listeners.has(listener))).toBe(true)
   } finally {
-    process.exitCode = prevExitCode
+    resetExitCode(prevExitCode)
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
   }
@@ -85,7 +92,7 @@ test("SIGTERM tears down the renderer for attach-style signal handling", async (
     started = resolve
   })
 
-  process.exitCode = undefined
+  resetExitCode()
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -125,7 +132,7 @@ test("SIGTERM tears down the renderer for attach-style signal handling", async (
     expect(stderr).not.toContain("renderer destroyed unexpectedly")
     expect(stderr).not.toContain("Renderer console cache:")
   } finally {
-    process.exitCode = prevExitCode
+    resetExitCode(prevExitCode)
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -146,7 +153,7 @@ test("intentional SIGHUP exit does not dump renderer console cache", async () =>
     started = resolve
   })
 
-  process.exitCode = undefined
+  resetExitCode()
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -180,7 +187,7 @@ test("intentional SIGHUP exit does not dump renderer console cache", async () =>
     expect(stderr).not.toContain("noise that should not be printed on clean exit")
     expect(process.exitCode as unknown).toBe(129)
   } finally {
-    process.exitCode = prevExitCode
+    resetExitCode(prevExitCode)
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -254,7 +261,7 @@ test("unexpected renderer destroy reports cached console logs instead of exiting
     started = resolve
   })
 
-  process.exitCode = undefined
+  resetExitCode()
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -292,7 +299,7 @@ test("unexpected renderer destroy reports cached console logs instead of exiting
     expect(stderr).toContain("native session closed unexpectedly")
     expect(process.exitCode as unknown).toBe(1)
   } finally {
-    process.exitCode = prevExitCode
+    resetExitCode(prevExitCode)
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -317,7 +324,7 @@ test("unexpected renderer destroy waits for renderer.closed before resolving", a
     settleClosed = resolve
   })
 
-  process.exitCode = undefined
+  resetExitCode()
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -368,7 +375,7 @@ test("unexpected renderer destroy waits for renderer.closed before resolving", a
     expect(stderr).toContain("Renderer console cache:")
     expect(process.exitCode as unknown).toBe(1)
   } finally {
-    process.exitCode = prevExitCode
+    resetExitCode(prevExitCode)
     process.stderr.write = originalWrite
     settleClosed?.()
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
@@ -449,6 +456,9 @@ test("app.exit prints the session epilogue after scoped cleanup", async () => {
       ])
     // The session route bounces back home when the detail request fails, which would clear
     // the epilogue before app.exit prints it.
+    if (url.pathname === "/session/dummy/message") return json([])
+    if (url.pathname === "/session/dummy/todo") return json([])
+    if (url.pathname === "/session/dummy/diff") return json([])
     if (url.pathname === "/session/dummy")
       return json({
         id: "dummy",
@@ -494,8 +504,14 @@ test("app.exit prints the session epilogue after scoped cleanup", async () => {
     )
 
     await ready
-    await setup.renderOnce()
-    await setup.renderOnce()
+    // Wait until the resumed session has actually rendered before exiting: the
+    // epilogue is set by the session route only after the session data arrives.
+    // Wait until the resumed session has actually rendered before exiting: the
+    // epilogue is set by the session route only after the session data arrives.
+    const deadline = Date.now() + 10000
+    do {
+      await setup.renderOnce()
+    } while (!setup.captureCharFrame().includes("Demo session") && Date.now() < deadline)
     api?.keymap.dispatchCommand("app.exit")
     await task
 
