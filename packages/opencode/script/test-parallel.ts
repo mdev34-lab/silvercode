@@ -25,6 +25,22 @@ if (args.length > 0 || shards === 1) {
 // an old junit.shard-N.xml merged as if it were from this run.
 for await (const stale of new Bun.Glob("junit*.xml").scan({ onlyFiles: true })) await Bun.file(stale).delete()
 
+
+// Probe branch only: sample each shard's RSS so junit per-file timings can be
+// mapped against memory growth. Main process pid only (the panicking process).
+const rssSample = async (pid: number): Promise<number> => {
+  if (process.platform === "win32") {
+    try {
+      const out = Bun.spawnSync(["tasklist", "/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]).stdout.toString()
+      const m = out.match(/"([\d,\.]+)\s*K"\s*$/)
+      return m ? Number(m[1].replace(/[.,]/g, "")) / 1024 : 0
+    } catch { return 0 }
+  }
+  const status = await Bun.file(`/proc/${pid}/status`).text().catch(() => "")
+  const m = status.match(/^VmRSS:\s+(\d+) kB/m)
+  return m ? Number(m[1]) / 1024 : 0
+}
+
 const pump = async (stream: ReadableStream<Uint8Array>, prefix: string, out: { write: (chunk: string) => unknown }) => {
   const reader = stream.getReader()
   const decoder = new TextDecoder()
@@ -47,11 +63,20 @@ const running = Array.from({ length: shards }, async (_, i) => {
   const proc = Bun.spawn([...base, `--shard=${i + 1}/${shards}`, `--reporter-outfile=junit.shard-${i + 1}.xml`], {
     stdio: ["ignore", "pipe", "pipe"],
   })
+  const t0 = performance.now()
+  const sampler = setInterval(() => {
+    void rssSample(proc.pid).then((rss) => {
+      if (rss > 0) console.log(`[RSSPROBE] shard=${i + 1} t=${((performance.now() - t0) / 1000).toFixed(1)} rssMB=${rss.toFixed(0)}`)
+    })
+  }, process.platform === "win32" ? 1000 : 500)
   const [, , exit] = await Promise.all([
     pump(proc.stdout, prefix, process.stdout),
     pump(proc.stderr, prefix, process.stderr),
     proc.exited,
   ])
+  clearInterval(sampler)
+  const finalRss = await rssSample(proc.pid)
+  console.log(`[RSSPROBE] shard=${i + 1} final t=${((performance.now() - t0) / 1000).toFixed(1)} rssMB=${finalRss.toFixed(0)} exit=${exit}`)
   return exit
 })
 const exits = await Promise.all(running)
