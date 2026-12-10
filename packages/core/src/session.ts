@@ -3,7 +3,7 @@ export * from "./session/schema"
 
 import { DateTime, Effect, Layer, Schema, Context, Stream, Option } from "effect"
 import { ListAnchor } from "@opencode-ai/schema/session"
-import { and, asc, desc, eq, gt, gte, like, lt, lte, or, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, gte, isNull, like, lt, lte, or, type SQL } from "drizzle-orm"
 import { ProjectV2 } from "./project"
 import { WorkspaceV2 } from "./workspace"
 import { ModelV2 } from "./model"
@@ -104,6 +104,7 @@ function fallbackTitle(db: Database.Interface["db"], input: { projectID: Project
     .where(
       and(
         eq(SessionTable.project_id, input.projectID),
+        isNull(SessionTable.parent_id),
         gte(SessionTable.time_created, input.time - minute),
         lte(SessionTable.time_created, input.time + minute),
       ),

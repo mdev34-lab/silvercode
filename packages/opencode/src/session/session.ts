@@ -69,6 +69,7 @@ function fallbackTitle(
     .where(
       and(
         eq(SessionTable.project_id, input.projectID),
+        input.parentID ? eq(SessionTable.parent_id, input.parentID) : isNull(SessionTable.parent_id),
         gte(SessionTable.time_created, input.time - minute),
         lte(SessionTable.time_created, input.time + minute),
       ),

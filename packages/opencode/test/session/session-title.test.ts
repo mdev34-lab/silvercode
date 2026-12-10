@@ -97,7 +97,7 @@ describe("session fallback title", () => {
     }),
   )
 
-  it.instance("avoids title collisions between children of different parents", () =>
+  it.instance("keeps fallback titles independent across different parents", () =>
     Effect.gen(function* () {
       const session = yield* SessionNs.Service
       const firstParent = yield* Effect.acquireRelease(session.create({}), (info) =>
@@ -113,8 +113,29 @@ describe("session fallback title", () => {
         session.remove(info.id).pipe(Effect.ignore),
       )
 
-      expect(firstChild.title).not.toBe(secondChild.title)
-      expect(secondChild.title).toBe(`Child session - ${shape(secondChild.time.created, "medium")}`)
+      expect(firstChild.title).toBe(`Child session - ${shape(firstChild.time.created, "short")}`)
+      expect(secondChild.title).toBe(`Child session - ${shape(secondChild.time.created, "short")}`)
+    }),
+  )
+
+  it.instance("adds seconds when sibling sessions share a fallback title", () =>
+    Effect.gen(function* () {
+      const session = yield* SessionNs.Service
+      const parent = yield* Effect.acquireRelease(session.create({}), (info) =>
+        session.remove(info.id).pipe(Effect.ignore),
+      )
+      const firstChild = yield* Effect.acquireRelease(session.create({ parentID: parent.id }), (info) =>
+        session.remove(info.id).pipe(Effect.ignore),
+      )
+      const secondChild = yield* Effect.acquireRelease(session.create({ parentID: parent.id }), (info) =>
+        session.remove(info.id).pipe(Effect.ignore),
+      )
+      const sameMinute = shape(firstChild.time.created, "short") === shape(secondChild.time.created, "short")
+
+      expect(firstChild.title).toBe(`Child session - ${shape(firstChild.time.created, "short")}`)
+      expect(secondChild.title).toBe(
+        `Child session - ${shape(secondChild.time.created, sameMinute ? "medium" : "short")}`,
+      )
     }),
   )
 })
