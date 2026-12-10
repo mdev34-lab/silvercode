@@ -16,6 +16,7 @@ import { Env } from "@/env"
 import { Auth } from "@/auth"
 import { Account } from "@/account/account"
 import { InstanceRef } from "@/effect/instance-ref"
+import { disposeInstance } from "@/effect/instance-registry"
 import { InstanceRuntime } from "@/project/instance-runtime"
 import type { InstanceContext } from "@/project/instance-context"
 import { ProjectV2 } from "@opencode-ai/core/project"
@@ -23,6 +24,7 @@ import { AuthTest } from "../fake/auth"
 import { AccountTest } from "../fake/account"
 import { tmpdir } from "../fixture/fixture"
 import { MockRegistry } from "../fixture/mock-registry"
+import { awaitWithTimeout } from "../lib/effect"
 
 // Diagnostic-only: keep process identity and phase visible if Windows exits before Bun reports (#590).
 const installPhase = (phase: string) =>
@@ -467,6 +469,105 @@ describe("Config Dependency Install Integration with MockRegistry", () => {
       else process.env.OPENCODE_CONFIG_DEP_INSTALL_TIMEOUT_MS = previousTimeout
     }
   })
+
+  test("disposing one config instance cancels only its pending pre-install and allows reload", async () => {
+    await using tmp = await tmpdir()
+    await using registry = await MockRegistry.start([{ name: "@opencode-ai/plugin", version: "1.0.0" }])
+    const enteredA = Deferred.makeUnsafe<void>()
+    const closedA = Deferred.makeUnsafe<void>()
+    const enteredB = Deferred.makeUnsafe<{ response: http.ServerResponse; location: string }>()
+    const closedB = Deferred.makeUnsafe<void>()
+    const released = new Set<string>()
+    const redirect = (response: http.ServerResponse, location: string) => response.writeHead(307, { location }).end()
+    const server = http.createServer((request, response) => {
+      // Separate registry prefixes distinguish project installs; the shared global config uses the normal registry.
+      const route = request.url?.split("/")[1]
+      const location = registry.url + (request.url ?? "").slice((route?.length ?? 0) + 1)
+      if (route && released.has(route)) {
+        redirect(response, location)
+        return
+      }
+      if (route === "a") {
+        request.socket.once("close", () => Deferred.doneUnsafe(closedA, Effect.void))
+        Deferred.doneUnsafe(enteredA, Effect.void)
+        return
+      }
+      if (route === "b") {
+        request.socket.once("close", () => Deferred.doneUnsafe(closedB, Effect.void))
+        Deferred.doneUnsafe(enteredB, Effect.succeed({ response, location }))
+        return
+      }
+      response.writeHead(404).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const address = server.address()
+      if (!address || typeof address === "string") throw new Error("missing registry address")
+      const cacheDir = path.join(tmp.path, "cache")
+      const a = await createProjectFixture(tmp.path, registry.url, path.join(tmp.path, "npm-cache"))
+      const projectB = path.join(tmp.path, "project-b")
+      const opencodeB = path.join(projectB, ".opencode")
+      await fs.mkdir(opencodeB, { recursive: true })
+      await fs.copyFile(path.join(a.opencodeDir, "opencode.json"), path.join(opencodeB, "opencode.json"))
+      await fs.copyFile(path.join(a.opencodeDir, ".npmrc"), path.join(opencodeB, ".npmrc"))
+      const b = { ...a.ctx, directory: projectB, worktree: projectB }
+      await Promise.all(
+        (
+          [
+            ["a", a.opencodeDir],
+            ["b", opencodeB],
+          ] as const
+        ).map(([route, dir]) =>
+          fs.appendFile(path.join(dir, ".npmrc"), `@opencode-ai:registry=http://127.0.0.1:${address.port}/${route}/\n`),
+        ),
+      )
+      const installed = (dir: string) =>
+        Bun.file(path.join(dir, "node_modules", "@opencode-ai", "plugin", "package.json")).json()
+      const bound = "10 seconds"
+      await Effect.gen(function* () {
+        const cfg = yield* Config.Service
+        const inA = Effect.provideService(InstanceRef, a.ctx)
+        const inB = Effect.provideService(InstanceRef, b)
+        // Both get calls must return without either registry responding.
+        expect(
+          yield* awaitWithTimeout(cfg.get().pipe(inA), "Config.get blocked on project A install", bound),
+        ).toMatchObject({
+          formatter: false,
+        })
+        expect(
+          yield* awaitWithTimeout(cfg.get().pipe(inB), "Config.get blocked on project B install", bound),
+        ).toMatchObject({
+          formatter: false,
+        })
+        yield* awaitWithTimeout(Deferred.await(enteredA), "project A never reached the registry", bound)
+        const pendingB = yield* awaitWithTimeout(
+          Deferred.await(enteredB),
+          "project B never reached the registry",
+          bound,
+        )
+        const joinB = yield* cfg.waitForDependencies().pipe(inB, Effect.forkChild({ startImmediately: true }))
+        expect(joinB.pollUnsafe()).toBeUndefined()
+
+        yield* Effect.promise(() => disposeInstance(a.ctx.directory))
+        yield* awaitWithTimeout(Deferred.await(closedA), "project A registry socket survived instance disposal", bound)
+        expect(Deferred.isDoneUnsafe(closedB)).toBe(false)
+        expect(joinB.pollUnsafe()).toBeUndefined()
+
+        released.add("b")
+        redirect(pendingB.response, pendingB.location)
+        yield* awaitWithTimeout(Fiber.join(joinB), "project B install did not finish", bound)
+        expect(yield* Effect.promise(() => installed(opencodeB))).toMatchObject({ version: "1.0.0" })
+
+        // Loading A's cache entry again must start a new install and acquire the same directory lock.
+        released.add("a")
+        yield* awaitWithTimeout(cfg.waitForDependencies().pipe(inA), "reloaded project A could not install", bound)
+        expect(yield* Effect.promise(() => installed(a.opencodeDir))).toMatchObject({ version: "1.0.0" })
+      }).pipe(Effect.provide(makeIntegrationLayer(cacheDir)), Effect.runPromise)
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  }, 30_000)
 
   test("interrupting a real stalled registry request closes its TCP socket and releases locks", async () => {
     installPhase("tcp:enter")

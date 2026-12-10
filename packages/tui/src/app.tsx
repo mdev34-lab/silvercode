@@ -243,6 +243,14 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       )
       yield* Effect.addFinalizer(() => Effect.sync(TuiAudio.dispose))
       const shutdown = yield* Deferred.make<unknown>()
+      // The Solid root is disposed on the renderer's "destroy" event, and the
+      // session route's onCleanup clears exit.epilogue there, before `shutdown`
+      // resolves and the result is read. Snapshot the epilogue before teardown
+      // so it still prints after a clean exit.
+      let epilogueSnapshot: string | undefined
+      const preserveEpilogue = () => {
+        if (epilogueSnapshot === undefined) epilogueSnapshot = exit.epilogue
+      }
       // opentui 0.6.6 catches renderer/process errors, but with its console overlay disabled
       // those errors and cached console output are not visible. Restore the terminal before reporting.
       let stoppingOnError = false
@@ -253,6 +261,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         try {
           exit.consoleLogs = renderer.console.getCachedLogs()
         } catch {}
+        preserveEpilogue()
         void destroyRenderer(renderer)
       }
       const onRenderError = (event: { error: Error }) => stopOnError(event.error)
@@ -282,6 +291,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
           const code = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 129
           process.exitCode = code
         }
+        preserveEpilogue()
         void destroyRenderer(renderer)
       }
       const handlers = signals.map((signal) => Object.assign(() => onSignal(signal), { __ocTuiSignal: true }))
@@ -305,6 +315,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
           }),
       )
       renderer.once("destroy", () => {
+        preserveEpilogue()
         void (async () => {
           try {
             if (!exit.consoleLogs && !(exit.intentional && exit.reason === undefined)) {
@@ -345,6 +356,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                 if (renderer.isDestroyed) return
                 if (reason === undefined) exit.intentional = true
                 exit.reason = reason
+                preserveEpilogue()
                 void destroyRenderer(renderer)
               }}
             >
@@ -450,7 +462,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         }, renderer)
       })
       yield* Deferred.await(shutdown)
-      return { epilogue: exit.epilogue, reason: exit.reason, consoleLogs: exit.consoleLogs }
+      return { epilogue: epilogueSnapshot, reason: exit.reason, consoleLogs: exit.consoleLogs }
     }),
   )
   yield* Effect.sync(() => {

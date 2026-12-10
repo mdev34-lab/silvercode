@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
-import { Duration, Effect, Layer, Logger } from "effect"
+import { Effect, Layer, Logger } from "effect"
 import { HttpClient } from "effect/unstable/http"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
@@ -146,7 +146,7 @@ it.instance(
 )
 
 it.instance(
-  "disposes the instance without waiting for a stalled install, which self-terminates at the bound",
+  "disposing the instance cancels a stalled install before its timeout",
   () =>
     withEnv(
       TIMEOUT_KEY,
@@ -160,19 +160,11 @@ it.instance(
             "dependency install never started",
             "10 seconds",
           )
-          const startedAt = Date.now()
-          yield* disposeAllInstancesEffect
-          const elapsed = Date.now() - startedAt
-          // Disposal returned while the install was still stalled (its 8s bound
-          // had not expired), so disposal does not wait on the install fiber.
-          // The generous bound keeps slow Windows CI runners deterministic.
-          expect(elapsed).toBeLessThan(8000)
           expect(install.interrupted).toBe(false)
-          // The detached install fiber does not outlive its bound even though
-          // nobody joined it: it self-terminates, leaving no orphan work.
-          yield* Effect.sleep(Duration.millis(9000))
+          // Disposal owns the running install and waits for its interruption, not its timeout.
+          yield* disposeAllInstancesEffect
           expect(install.interrupted).toBe(true)
-          expect(warned("background dependency install timed out")).toBe(true)
+          expect(warned("background dependency install timed out")).toBe(false)
         }),
       ),
     ),
