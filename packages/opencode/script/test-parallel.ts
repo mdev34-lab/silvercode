@@ -22,10 +22,13 @@ if (args.length > 0 || shards === 1) {
 for await (const stale of new Bun.Glob("junit*.xml").scan({ onlyFiles: true })) await Bun.file(stale).delete()
 
 const pump = async (stream: ReadableStream<Uint8Array>, prefix: string, out: { write: (chunk: string) => unknown }) => {
+  const reader = stream.getReader()
   const decoder = new TextDecoder()
   let rest = ""
-  for await (const chunk of stream) {
-    const lines = (rest + decoder.decode(chunk)).split("\n")
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    const lines = (rest + decoder.decode(value, { stream: true })).split("\n")
     rest = lines.pop() ?? ""
     for (const line of lines) out.write(`${prefix}${line}\n`)
   }
