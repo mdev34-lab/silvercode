@@ -1,0 +1,52 @@
+name: Windows plugin-loader probe (temporary)
+
+on:
+  push:
+    branches: [windows-plugin-probe]
+    paths: [.github/workflows/windows-plugin-probe.yml, .github/diagnostics/trace-plugin-loader.py]
+
+permissions:
+  contents: read
+
+jobs:
+  plugin-loader:
+    name: plugin-loader (${{ matrix.sample.label }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sample:
+          - label: base
+            sha: a4b2f088fa941945cc380a1e36caba0a55259f14
+          - label: candidate
+            sha: f1b16d827651e54c103ce5a2d7d9261193495330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout probe
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Save probe script
+        run: cp .github/diagnostics/trace-plugin-loader.py "$RUNNER_TEMP/trace-plugin-loader.py"
+      - name: Checkout sample
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ matrix.sample.sha }}
+          persist-credentials: false
+      - name: Verify sample
+        env:
+          SAMPLE_SHA: ${{ matrix.sample.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SAMPLE_SHA"
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+      - name: Trace both cases in the full file
+        working-directory: packages/opencode
+        env:
+          OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: 'true'
+        run: |
+          cd ../..
+          python "$RUNNER_TEMP/trace-plugin-loader.py"
+          cd packages/opencode
+          bun test --timeout 30000 test/cli/tui/plugin-loader.test.ts
