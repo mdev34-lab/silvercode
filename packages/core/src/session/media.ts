@@ -186,7 +186,7 @@ export const bound = (request: LLMRequest, selected: Selection, limits: Budget =
     }
     if (part.type !== "tool-result" || part.result.type !== "content") return undefined
     let replaced = false
-    const value = part.result.value.map((item): ToolContent => {
+    const value = part.result.value.map((item: ToolContent): ToolContent => {
       if (item.type !== "file" || !isMedia(item.mime) || seen++ >= cut) return item
       replaced = true
       reasons.budget++
