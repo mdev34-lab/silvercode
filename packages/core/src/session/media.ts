@@ -1,6 +1,6 @@
 export * as SessionMedia from "./media"
 
-import { LLMRequest, type ContentPart, type Model } from "@opencode-ai/llm"
+import { LLMRequest, type ContentPart, type Model, type ToolContent } from "@opencode-ai/llm"
 import { Media } from "@opencode-ai/schema/media"
 import type { Config } from "../config"
 import { Token } from "../util/token"
@@ -162,7 +162,7 @@ export const bound = (request: LLMRequest, selected: Selection, limits: Budget =
     if (part.type !== "tool-result") return undefined
     if (part.result.type !== "content") return undefined
     let replaced = false
-    const value = part.result.value.map((item) => {
+    const value = part.result.value.map((item: ToolContent) => {
       if (item.type !== "file") return item
       const reason = removable(item.mime)
       if (reason === undefined) return item
@@ -309,7 +309,8 @@ export const estimatePart = (part: ContentPart): number => {
     return Token.estimate(typeof value === "string" ? value : (JSON.stringify(value) ?? ""))
   }
   return part.result.value.reduce(
-    (sum, item) => sum + (item.type === "text" ? Token.estimate(item.text) : estimate(item.mime, item.uri.length)),
+    (sum: number, item: ToolContent) =>
+      sum + (item.type === "text" ? Token.estimate(item.text) : estimate(item.mime, item.uri.length)),
     0,
   )
 }
