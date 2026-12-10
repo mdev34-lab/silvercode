@@ -228,6 +228,7 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       promotion: SessionInput.Delivery | undefined,
       step: number,
+      exhaustedCompactionBudget: { attempted: boolean },
       recoverOverflow?: typeof compaction.compactAfterOverflow,
     ) {
       const session = yield* getSession(sessionID)
@@ -297,7 +298,25 @@ const layer = Layer.effect(
       request = SessionMedia.bound(request, SessionMedia.selection(model), mediaBudget).request
       // Compaction is the escalation reduction cannot perform: it summarizes history durably, so it
       // only runs once the deterministic rungs have given everything they may give.
-      if (yield* compaction.compactIfNeeded({ sessionID: session.id, entries, model, request }))
+      const hasToolHistory = context.some(
+        (message) => message.type === "assistant" && message.content.some((part) => part.type === "tool"),
+      )
+      const exhausted =
+        reduction.report.outcome === "exhausted" &&
+        reduction.report.limit !== undefined &&
+        reduction.report.tokens > reduction.report.limit &&
+        !hasToolHistory &&
+        !exhaustedCompactionBudget.attempted
+      if (exhausted) exhaustedCompactionBudget.attempted = true
+      if (
+        yield* compaction.compactIfNeeded({
+          sessionID: session.id,
+          entries,
+          model,
+          request,
+          exhausted,
+        })
+      )
         return yield* Effect.die(continueAfterCompaction(currentStep))
       if (reduction.report.outcome === "exhausted")
         yield* Effect.logWarning("context.reduce.exhausted", {
@@ -448,31 +467,50 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       promotion: SessionInput.Delivery | undefined,
       step: number,
+      exhaustedCompactionBudget: { attempted: boolean },
     ) => Effect.Effect<{ readonly needsContinuation: boolean; readonly step: number }, RunError>
 
-    const runAfterOverflowCompaction: RunTurn = Effect.fnUntraced(function* (sessionID, promotion, step) {
-      return yield* runTurnAttempt(sessionID, promotion, step).pipe(
-        Effect.catchDefect(
-          Effect.fnUntraced(function* (defect) {
-            if (!(defect instanceof TurnTransitionError)) return yield* Effect.die(defect)
-            if (defect.transition._tag === "ContinueAfterOverflowCompaction")
-              return yield* Effect.die("Post-compaction provider attempt cannot recover another overflow")
-            yield* Effect.yieldNow
-            return yield* runAfterOverflowCompaction(sessionID, undefined, defect.transition.step)
-          }),
-        ),
-      )
-    })
+    const runAfterOverflowCompaction: RunTurn = Effect.fnUntraced(
+      function* (sessionID, promotion, step, exhaustedCompactionBudget) {
+        return yield* runTurnAttempt(sessionID, promotion, step, exhaustedCompactionBudget, undefined).pipe(
+          Effect.catchDefect(
+            Effect.fnUntraced(function* (defect) {
+              if (!(defect instanceof TurnTransitionError)) return yield* Effect.die(defect)
+              if (defect.transition._tag === "ContinueAfterOverflowCompaction")
+                return yield* Effect.die("Post-compaction provider attempt cannot recover another overflow")
+              yield* Effect.yieldNow
+              return yield* runAfterOverflowCompaction(
+                sessionID,
+                undefined,
+                defect.transition.step,
+                exhaustedCompactionBudget,
+              )
+            }),
+          ),
+        )
+      },
+    )
 
-    const runTurn: RunTurn = Effect.fnUntraced(function* (sessionID, promotion, step) {
-      return yield* runTurnAttempt(sessionID, promotion, step, compaction.compactAfterOverflow).pipe(
+    const runTurn: RunTurn = Effect.fnUntraced(function* (sessionID, promotion, step, exhaustedCompactionBudget) {
+      return yield* runTurnAttempt(
+        sessionID,
+        promotion,
+        step,
+        exhaustedCompactionBudget,
+        compaction.compactAfterOverflow,
+      ).pipe(
         Effect.catchDefect(
           Effect.fnUntraced(function* (defect) {
             if (!(defect instanceof TurnTransitionError)) return yield* Effect.die(defect)
             yield* Effect.yieldNow
             if (defect.transition._tag === "ContinueAfterOverflowCompaction")
-              return yield* runAfterOverflowCompaction(sessionID, undefined, defect.transition.step)
-            return yield* runTurn(sessionID, undefined, defect.transition.step)
+              return yield* runAfterOverflowCompaction(
+                sessionID,
+                undefined,
+                defect.transition.step,
+                exhaustedCompactionBudget,
+              )
+            return yield* runTurn(sessionID, undefined, defect.transition.step, exhaustedCompactionBudget)
           }),
         ),
       )
@@ -489,10 +527,11 @@ const layer = Layer.effect(
       let promotion: SessionInput.Delivery | undefined = hasSteer ? "steer" : hasQueue ? "queue" : undefined
       let shouldRun = input.force || hasSteer || hasQueue
       while (shouldRun) {
+        const exhaustedCompactionBudget = { attempted: false }
         let needsContinuation = true
         let step = 1
         while (needsContinuation) {
-          const result = yield* runTurn(input.sessionID, promotion, step)
+          const result = yield* runTurn(input.sessionID, promotion, step, exhaustedCompactionBudget)
           needsContinuation = result.needsContinuation
           step = result.step + 1
           promotion = "steer"

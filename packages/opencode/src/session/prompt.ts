@@ -1822,6 +1822,9 @@ const layer = Layer.effect(
         let ending: MessageID | undefined
         // Stream-interruption auto-resume is bounded per runLoop invocation.
         let resumeAttempts = 0
+        // Exhausted prepared context gets one automatic summary attempt per caller lineage.
+        // If compaction does not make the projection fit, dispatch once rather than looping.
+        const exhaustedCompactionAttempts = new Set<string>()
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         while (true) {
@@ -2254,6 +2257,7 @@ const layer = Layer.effect(
               sessionID,
               auto: task.auto,
               overflow: task.overflow,
+              replay: exhaustedCompactionAttempts.has(promptID),
               promptID: MessageID.make(promptID),
             })
             if (result === "stop") break
@@ -2407,9 +2411,7 @@ const layer = Layer.effect(
                 ),
             )
             const showEffortProcess =
-              agent.name !== "think" &&
-              !isReviewAgent(agent.name) &&
-              (sessionWroteFiles || effort === "fast")
+              agent.name !== "think" && !isReviewAgent(agent.name) && (sessionWroteFiles || effort === "fast")
             const system = [
               ...env,
               ...instructions,
@@ -2448,6 +2450,28 @@ const layer = Layer.effect(
               model,
               config: effortConfig.context,
             })
+            if (
+              reduction.report.outcome === "exhausted" &&
+              reduction.report.limit !== undefined &&
+              reduction.report.tokens > reduction.report.limit &&
+              (yield* config.get()).compaction?.auto !== false &&
+              !view.some(
+                (message) => isCompactionTask(message) && compactionPromptID(view, message.info.id) === root,
+              ) &&
+              !exhaustedCompactionAttempts.has(root)
+            ) {
+              exhaustedCompactionAttempts.add(root)
+              yield* compaction.create({
+                sessionID,
+                agent: lastUser.agent,
+                model: selection,
+                auto: true,
+              })
+              handle.message.finish = "stop"
+              handle.message.time.completed = Date.now()
+              yield* sessions.updateMessage(handle.message)
+              return "continue" as const
+            }
             yield* events
               .publish(SessionEvent.Context.Prepared, {
                 sessionID,

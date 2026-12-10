@@ -139,3 +139,12 @@ test("mode-less bindings stay active when opencode mode changes", async () => {
     app.renderer.destroy()
   }
 })
+
+test("message copy and permission mode use distinct default shortcuts", () => {
+  const copy = TuiKeybind.defaultValue("messages_copy")
+  const permission = TuiKeybind.defaultValue("permission_auto_toggle")
+
+  expect(copy).toBe("<leader>y")
+  expect(permission).toBe("<leader>Y")
+  expect(permission).not.toBe(copy)
+})
