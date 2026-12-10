@@ -123,6 +123,32 @@ describe("Gemini media input", () => {
     }),
   )
 
+  it.effect("accepts a data URL whose type is a documented alias of the declared MIME", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare<Gemini.GeminiBody>(
+        LLM.request({
+          model: gemini,
+          messages: [
+            Message.user([
+              { type: "media", mediaType: "audio/x-wav", data: `data:audio/wav;base64,${wav}` },
+              { type: "media", mediaType: "video/quicktime", data: `data:video/mov;base64,${mp4}` },
+            ]),
+          ],
+        }),
+      )
+
+      expect(prepared.body.contents).toEqual([
+        {
+          role: "user",
+          parts: [
+            { inlineData: { mimeType: "audio/wav", data: wav } },
+            { inlineData: { mimeType: "video/quicktime", data: mp4 } },
+          ],
+        },
+      ])
+    }),
+  )
+
   it.effect("rejects a mismatched data URL type for audio", () =>
     Effect.gen(function* () {
       const error = yield* LLMClient.prepare(

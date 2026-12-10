@@ -199,7 +199,14 @@ export const lowerAudioVideoMedia = Effect.fn("ProviderShared.lowerAudioVideoMed
     return yield* invalidRequest(`${route} does not support ${kind} media type ${part.mediaType}`)
   // Validate against the declared MIME (aliases are accepted, then normalized to
   // the MIME the provider documents) so a data URL prefix check still matches.
-  const media = yield* validateMedia(route, part, new Set<string>([part.mediaType.split(";", 1)[0]!.trim().toLowerCase()]))
+  // A data URL may carry any spelling that canonicalizes to the same wire MIME.
+  const equivalents = new Set<string>(adapter.input[kind].filter((entry) => Media.wireMime(adapter, kind, entry) === mime))
+  const media = yield* validateMedia(
+    route,
+    part,
+    new Set<string>([part.mediaType.split(";", 1)[0]!.trim().toLowerCase()]),
+    equivalents,
+  )
   return { kind, mime, base64: media.base64 }
 })
 
@@ -216,6 +223,7 @@ export const validateMedia = Effect.fn("ProviderShared.validateMedia")(function*
   route: string,
   part: MediaPart,
   supportedMimes: ReadonlySet<string>,
+  equivalentMimes?: ReadonlySet<string>,
 ) {
   const mime = part.mediaType.toLowerCase()
   if (!supportedMimes.has(mime)) return yield* invalidRequest(`${route} does not support media type ${part.mediaType}`)
@@ -228,7 +236,8 @@ export const validateMedia = Effect.fn("ProviderShared.validateMedia")(function*
   } else if (part.data.startsWith("data:")) {
     const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]*={0,2})$/s.exec(part.data)
     if (!match) return yield* invalidRequest(`${route} media data URL must contain valid base64`)
-    if (match[1]!.toLowerCase() !== mime)
+    const declared = match[1]!.toLowerCase()
+    if (declared !== mime && equivalentMimes?.has(declared) !== true)
       return yield* invalidRequest(`${route} media type ${part.mediaType} does not match data URL type ${match[1]}`)
     base64 = match[2]!
   } else {
