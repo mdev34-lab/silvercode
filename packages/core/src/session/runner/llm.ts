@@ -29,6 +29,7 @@ import { ToolRegistry } from "../../tool/registry"
 import { ToolOutputStore } from "../../tool-output-store"
 import { SessionContextEpoch } from "../context-epoch"
 import { SessionCompaction } from "../compaction"
+import { SessionMedia } from "../media"
 import { SessionContextReduction } from "../context-reduction"
 import { SessionEvent } from "../event"
 import { SessionHistory } from "../history"
@@ -117,6 +118,9 @@ const layer = Layer.effect(
     // The runner owns dynamic context reduction: it is the only place that knows the canonical
     // history, the request envelope and the model, and reduction keeps no state of its own.
     const contextPolicy = SessionContextReduction.policy(documents)
+    // Media budgets are a request concern, exactly like reduction: derived from
+    // configuration on every request and never remembered between them.
+    const mediaBudget = SessionMedia.budget(documents)
     const getSession = Effect.fn("SessionRunner.getSession")(function* (sessionID: SessionSchema.ID) {
       const session = yield* store.get(sessionID)
       if (!session) return yield* Effect.die(`Session not found: ${sessionID}`)
@@ -273,7 +277,7 @@ const layer = Layer.effect(
       const loweredMessages = yield* toLLMMessages(reduction.messages, model).pipe(
         Effect.provideService(FSUtil.Service, fsys),
       )
-      const request = LLM.request({
+      let request = LLM.request({
         model,
         http: {
           headers: {
@@ -288,6 +292,10 @@ const layer = Layer.effect(
         tools: toolDefinitions,
         toolChoice: isLastStep ? "none" : undefined,
       })
+      // Media gating and budgets are the last thing that happens to a request before it is sent:
+      // they are a property of this route and this model, never of the stored history. Doing them
+      // here keeps every provider on the same rules and keeps the history untouched.
+      request = SessionMedia.bound(request, SessionMedia.selection(model), mediaBudget).request
       // Compaction is the escalation reduction cannot perform: it summarizes history durably, so it
       // only runs once the deterministic rungs have given everything they may give.
       const hasToolHistory = context.some(

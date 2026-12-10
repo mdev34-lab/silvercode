@@ -13,6 +13,7 @@ import {
   type TextPart,
   type ToolResultPart,
 } from "../schema"
+import { Media } from "@opencode-ai/schema/media"
 import { isRecord } from "../utils/record"
 export { isRecord }
 
@@ -156,11 +157,58 @@ export const parseToolInput = (route: string, name: string, raw: string) =>
   parseJson(route, raw || "{}", `Invalid JSON input for ${route} tool call ${name}`)
 
 export const IMAGE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const
-export const VIDEO_MIMES = ["video/mp4", "video/webm", "video/quicktime"] as const
-export const AUDIO_MIMES = ["audio/wav", "audio/mp3", "audio/aiff", "audio/aac", "audio/ogg", "audio/flac"] as const
-export const MEDIA_MIMES = [...IMAGE_MIMES, ...VIDEO_MIMES, ...AUDIO_MIMES] as const
+
+/**
+ * Audio and video MIME support lives in `@opencode-ai/schema/media`, keyed by
+ * media adapter. This module exposes the sets the route adapters validate
+ * against so a lowering path can never accept a MIME the capability table
+ * denies.
+ */
+const audioMimes = Media.forProtocol("gemini-generate-content")!.input.audio
+const videoMimes = Media.forProtocol("gemini-generate-content")!.input.video
+export const AUDIO_MIMES: ReadonlyArray<string> = audioMimes
+export const VIDEO_MIMES: ReadonlyArray<string> = videoMimes
+export const MEDIA_MIMES: ReadonlyArray<string> = [...IMAGE_MIMES, ...AUDIO_MIMES, ...VIDEO_MIMES]
+
+/**
+ * Gemini's inline-data payload cap is 100 MB per request, but base64 inflation
+ * and the surrounding conversation leave far less usable room. Keep the LLM
+ * media budget conservative so one attachment cannot dominate a request.
+ */
 export const MAX_MEDIA_ENCODED_BYTES = 28 * 1024 * 1024
 export const MAX_MEDIA_DECODED_BYTES = 20 * 1024 * 1024
+
+/**
+ * Lower a `MediaPart` to a provider's audio/video wire payload, validating the
+ * MIME against the adapter's declared support first. Callers choose which
+ * payload shape to emit; this helper only answers "is this actually supported,
+ * and what is the canonical MIME and base64 payload?".
+ */
+export const lowerAudioVideoMedia = Effect.fn("ProviderShared.lowerAudioVideoMedia")(function* (
+  route: string,
+  adapter: Media.Adapter,
+  part: MediaPart,
+) {
+  const kind = Media.kindOf(part.mediaType)
+  if (kind === undefined)
+    return yield* invalidRequest(`${route} does not support media type ${part.mediaType} as audio or video`)
+  if (!Media.supportsAny(adapter, kind))
+    return yield* invalidRequest(`${route} does not support ${kind} input`)
+  const mime = Media.wireMime(adapter, kind, part.mediaType)
+  if (mime === undefined)
+    return yield* invalidRequest(`${route} does not support ${kind} media type ${part.mediaType}`)
+  // Validate against the declared MIME (aliases are accepted, then normalized to
+  // the MIME the provider documents) so a data URL prefix check still matches.
+  // A data URL may carry any spelling that canonicalizes to the same wire MIME.
+  const equivalents = new Set<string>(adapter.input[kind].filter((entry) => Media.wireMime(adapter, kind, entry) === mime))
+  const media = yield* validateMedia(
+    route,
+    part,
+    new Set<string>([part.mediaType.split(";", 1)[0]!.trim().toLowerCase()]),
+    equivalents,
+  )
+  return { kind, mime, base64: media.base64 }
+})
 
 const base64Pattern = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
@@ -175,6 +223,7 @@ export const validateMedia = Effect.fn("ProviderShared.validateMedia")(function*
   route: string,
   part: MediaPart,
   supportedMimes: ReadonlySet<string>,
+  equivalentMimes?: ReadonlySet<string>,
 ) {
   const mime = part.mediaType.toLowerCase()
   if (!supportedMimes.has(mime)) return yield* invalidRequest(`${route} does not support media type ${part.mediaType}`)
@@ -187,7 +236,8 @@ export const validateMedia = Effect.fn("ProviderShared.validateMedia")(function*
   } else if (part.data.startsWith("data:")) {
     const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]*={0,2})$/s.exec(part.data)
     if (!match) return yield* invalidRequest(`${route} media data URL must contain valid base64`)
-    if (match[1]!.toLowerCase() !== mime)
+    const declared = match[1]!.toLowerCase()
+    if (declared !== mime && equivalentMimes?.has(declared) !== true)
       return yield* invalidRequest(`${route} media type ${part.mediaType} does not match data URL type ${match[1]}`)
     base64 = match[2]!
   } else {

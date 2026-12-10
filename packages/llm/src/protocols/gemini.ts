@@ -17,13 +17,16 @@ import {
   type ToolDefinition,
   type ToolContent,
 } from "../schema"
+import { Media } from "@opencode-ai/schema/media"
 import { JsonObject, optionalArray, ProviderShared } from "./shared"
 import { GeminiToolSchema } from "./utils/gemini-tool-schema"
 import { Lifecycle } from "./utils/lifecycle"
 import { ToolSchemaProjection } from "./utils/tool-schema"
 
+// Kept as `gemini` so provider resolution and recorded-fixture tags stay stable.
 const ADAPTER = "gemini"
 const MEDIA_MIMES = new Set<string>(ProviderShared.MEDIA_MIMES)
+const media = Media.forProtocol(ADAPTER)!
 export const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 // =============================================================================
@@ -182,10 +185,17 @@ const lowerToolConfig = (toolChoice: NonNullable<LLMRequest["toolChoice"]>) =>
     tool: (name) => ({ functionCallingConfig: { mode: "ANY" as const, allowedFunctionNames: [name] } }),
   })
 
+// Gemini accepts images, audio, and video as `inlineData` parts. Audio and video
+// MIME support is resolved from the shared media adapter so this lowering can
+// never accept a format the capability table denies.
 const lowerUserPart = Effect.fn("Gemini.lowerUserPart")(function* (part: TextPart | MediaPart) {
   if (part.type === "text") return { text: part.text }
-  const media = yield* ProviderShared.validateMedia("Gemini", part, MEDIA_MIMES)
-  return { inlineData: { mimeType: media.mime, data: media.base64 } }
+  if (Media.kindOf(part.mediaType) !== undefined) {
+    const lowered = yield* ProviderShared.lowerAudioVideoMedia("Gemini", media, part)
+    return { inlineData: { mimeType: lowered.mime, data: lowered.base64 } }
+  }
+  const validated = yield* ProviderShared.validateMedia("Gemini", part, MEDIA_MIMES)
+  return { inlineData: { mimeType: validated.mime, data: validated.base64 } }
 })
 
 const googleMetadata = (metadata: Record<string, unknown>): ProviderMetadata => ({ google: metadata })
@@ -277,8 +287,18 @@ const lowerMessages = Effect.fn("Gemini.lowerMessages")(function* (request: LLMR
       })
       for (const item of content) {
         if (item.type === "text") continue
-        const media = yield* ProviderShared.validateToolFile("Gemini", item, MEDIA_MIMES)
-        parts.push({ inlineData: { mimeType: media.mime, data: media.base64 } })
+        if (Media.kindOf(item.mime) !== undefined) {
+          const lowered = yield* ProviderShared.lowerAudioVideoMedia("Gemini", media, {
+            type: "media",
+            mediaType: item.mime,
+            data: item.uri,
+            filename: item.name,
+          })
+          parts.push({ inlineData: { mimeType: lowered.mime, data: lowered.base64 } })
+          continue
+        }
+        const validated = yield* ProviderShared.validateToolFile("Gemini", item, MEDIA_MIMES)
+        parts.push({ inlineData: { mimeType: validated.mime, data: validated.base64 } })
       }
     }
     contents.push({ role: "user", parts })

@@ -8,6 +8,7 @@ import { SessionEvent } from "./event"
 import { SessionMessage } from "./message"
 import { SessionSchema } from "./schema"
 import { Token } from "../util/token"
+import { SessionMedia } from "./media"
 
 const DEFAULT_BUFFER = 20_000
 const DEFAULT_KEEP_TOKENS = 8_000
@@ -80,22 +81,65 @@ type Input = {
   readonly request: LLMRequest
 }
 
-const estimate = (value: unknown) => Token.estimate(JSON.stringify(value))
+/**
+ * Prompt size of one lowered request part.
+ *
+ * Media is priced by kind — a clip costs what its payload costs, not what its
+ * base64 would cost as text — so compaction waits for the window the provider
+ * actually sees instead of compacting the moment a large attachment appears.
+ */
+const estimateRequestPart = SessionMedia.estimatePart
+
+/** Prompt size of one lowered request message. */
+const estimateMessage = (message: LLMRequest["messages"][number]) =>
+  message.content.reduce((sum, part) => sum + estimateRequestPart(part), 0)
+
+/** Prompt size of the parts of a request that are not the collected history. */
+const estimateEnvelope = (request: Pick<LLMRequest, "system" | "tools">) =>
+  request.system.reduce((sum, part) => sum + Token.estimate(part.text), 0) +
+  request.tools.reduce((sum, tool) => sum + Token.estimate(tool.name + tool.description + JSON.stringify(tool.inputSchema)), 0)
+
+/**
+ * Estimated prompt tokens of a whole request, media included.
+ *
+ * This is the number `compactIfNeeded` compares against the window. It prices
+ * media by kind (see `SessionMedia.estimatePart`) rather than by serialized
+ * length, so an audio or video attachment costs what the provider will charge
+ * for it and does not compact a session that still has plenty of room.
+ */
+export const estimateRequest = (request: Pick<LLMRequest, "system" | "tools" | "messages">) =>
+  estimateEnvelope(request) + request.messages.reduce((sum, message) => sum + estimateMessage(message), 0)
 
 const truncate = (value: string) =>
   value.length <= TOOL_OUTPUT_MAX_CHARS ? value : `${value.slice(0, TOOL_OUTPUT_MAX_CHARS)}\n[truncated]`
 
+/**
+ * One-line description of an attachment for summarization prompts.
+ *
+ * Media bodies never enter the summary: the payload would dwarf the summary
+ * budget and the text form is what the model can reason about. The kind is
+ * spelled out so a summary of a conversation that carried audio or video keeps
+ * that fact instead of reading like an image attachment.
+ */
+const describeAttachment = (mime: string, name?: string) => {
+  const kind = mime.toLowerCase().startsWith("audio/")
+    ? "audio"
+    : mime.toLowerCase().startsWith("video/")
+      ? "video"
+      : undefined
+  const label = kind === undefined ? mime : `${kind} ${mime}`
+  return `[Attached ${label}${name === undefined ? "" : `: ${name}`}]`
+}
+
 export const serializeToolContent = (content: SessionMessage.ToolStateCompleted["content"]) =>
   content
-    .map((item) =>
-      item.type === "text" ? item.text : `[Attached ${item.mime}${item.name === undefined ? "" : `: ${item.name}`}]`,
-    )
+    .map((item) => (item.type === "text" ? item.text : describeAttachment(item.mime, item.name)))
     .join("\n")
 
 /** Flatten one canonical message into the plain-text form summarization prompts consume. */
 export const serialize = (message: SessionMessage.Message) => {
   if (message.type === "user") {
-    const files = message.files?.map((file) => `[Attached ${file.mime}: ${file.name ?? file.uri}]`) ?? []
+    const files = message.files?.map((file) => describeAttachment(file.mime, file.name ?? file.uri)) ?? []
     return [`[User]: ${message.text}`, ...files].join("\n")
   }
   if (message.type === "assistant") {
@@ -237,11 +281,7 @@ export const make = (dependencies: Dependencies) => {
     const context = input.model.route.defaults.limits?.context
     if (context === undefined || context <= 0) return false
     const output = input.request.generation?.maxTokens ?? input.model.route.defaults.limits?.output ?? 0
-    if (
-      !input.exhausted &&
-      estimate({ system: input.request.system, messages: input.request.messages, tools: input.request.tools }) <=
-        context - Math.max(output, config.buffer)
-    )
+    if (!input.exhausted && estimateRequest(input.request) <= context - Math.max(output, config.buffer))
       return false
     return yield* compactAfterOverflow(input)
   })

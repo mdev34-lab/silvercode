@@ -170,6 +170,15 @@ export class ModelCompatibility extends Schema.Class<ModelCompatibility>("LLM.Mo
   toolSchema: Schema.optional(ModelToolSchemaCompatibility),
 }) {}
 
+/**
+ * The input modalities a catalog entry advertises. Kept as the flat list the
+ * catalog stores so providers can pass it through unchanged.
+ */
+export const ModelCapabilities = Schema.Struct({
+  input: Schema.Array(Schema.String),
+})
+export type ModelCapabilities = Schema.Schema.Type<typeof ModelCapabilities>
+
 export namespace ModelCompatibility {
   export type Input = ModelCompatibility | ConstructorParameters<typeof ModelCompatibility>[0]
 
@@ -183,6 +192,12 @@ export class Model {
   readonly route: AnyRoute
   readonly defaults?: ModelDefaults
   readonly compatibility?: ModelCompatibility
+  /**
+   * What the catalog says the model accepts by kind (`text`, `image`,
+   * `audio`, `video`, `pdf`). The route decides what the wire protocol can
+   * carry; this is the model's own claim. Media gating needs both.
+   */
+  readonly capabilities?: ModelCapabilities
 
   constructor(input: Model.ConstructorInput) {
     this.id = input.id
@@ -190,6 +205,7 @@ export class Model {
     this.route = input.route
     this.defaults = input.defaults
     this.compatibility = input.compatibility
+    this.capabilities = input.capabilities
   }
 
   static make(input: Model.Input) {
@@ -199,6 +215,7 @@ export class Model {
       route: input.route,
       defaults: input.defaults === undefined ? undefined : ModelDefaults.make(input.defaults),
       compatibility: input.compatibility === undefined ? undefined : ModelCompatibility.make(input.compatibility),
+      capabilities: input.capabilities,
     })
   }
 
@@ -209,6 +226,7 @@ export class Model {
       route: model.route,
       defaults: model.defaults,
       compatibility: model.compatibility,
+      capabilities: model.capabilities,
     }
   }
 
@@ -228,6 +246,7 @@ export namespace Model {
     readonly route: AnyRoute
     readonly defaults?: ModelDefaults
     readonly compatibility?: ModelCompatibility
+    readonly capabilities?: ModelCapabilities
   }
 
   export type Input = Omit<ConstructorInput, "id" | "provider" | "defaults" | "compatibility"> & {

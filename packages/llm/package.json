@@ -30,6 +30,7 @@
     "./protocols/anthropic-messages": "./src/protocols/anthropic-messages.ts",
     "./protocols/bedrock-converse": "./src/protocols/bedrock-converse.ts",
     "./protocols/gemini": "./src/protocols/gemini.ts",
+    "./protocols/google-interactions": "./src/protocols/google-interactions.ts",
     "./protocols/openai-chat": "./src/protocols/openai-chat.ts",
     "./protocols/openai-compatible-chat": "./src/protocols/openai-compatible-chat.ts",
     "./protocols/openai-responses": "./src/protocols/openai-responses.ts"

@@ -1,6 +1,7 @@
 export * as Token from "./token"
 
-const CHARS_PER_TOKEN = 4
+/** Characters per token for text. Media is priced by `SessionMedia.estimate` instead. */
+export const CHARS_PER_TOKEN = 4
 
 export const estimate = (input: string) => Math.max(0, Math.round(input.length / CHARS_PER_TOKEN))
 
