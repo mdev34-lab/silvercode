@@ -2534,8 +2534,9 @@ function ActivitySubGroupBlock(props: { groupID: string; subID: string }) {
       </box>
       <Show when={expanded()}>
         <activityDetail.Provider value={true}>
+          {/* Separate the header from its first detail without changing spacing between later tool-only rows. */}
           <For each={parts()}>
-            {(item, index) => <ActivityGroupPartRow item={item} separate={mixedDetails() && index() > 0} />}
+            {(item, index) => <ActivityGroupPartRow item={item} separate={index() === 0 || mixedDetails()} />}
           </For>
         </activityDetail.Provider>
       </Show>
