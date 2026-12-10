@@ -10,8 +10,8 @@ import { createEventSource, createFetch, directory, json } from "./fixture/tui-s
 // Bun ignores assigning undefined to process.exitCode (unlike Node, where it
 // resets the code): the assignment is silently dropped and the previous code
 // survives. Reset to 0 instead, which the app's signal and exit paths treat as unset.
-const resetExitCode = (code?: number) => {
-  process.exitCode = code ?? 0
+const resetExitCode = (code?: typeof process.exitCode) => {
+  process.exitCode = typeof code === "number" ? code : 0
 }
 
 test("SIGHUP clears title and disposes scoped resources once", async () => {
@@ -195,6 +195,8 @@ test("intentional SIGHUP exit does not dump renderer console cache", async () =>
 })
 
 test("handler failures restore the terminal and report cached console logs", async () => {
+  const prevExitCode = process.exitCode
+  resetExitCode()
   const setup = await createTestRenderer({ width: 80, height: 24 })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
@@ -241,6 +243,7 @@ test("handler failures restore the terminal and report cached console logs", asy
     expect(stderr).toContain("handler failed")
     expect(stderr).toContain("cached console failure")
   } finally {
+    resetExitCode(prevExitCode)
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -384,6 +387,8 @@ test("unexpected renderer destroy waits for renderer.closed before resolving", a
 })
 
 test("empty-string cliErrorMessage falls back to formatted error", async () => {
+  const prevExitCode = process.exitCode
+  resetExitCode()
   const setup = await createTestRenderer({ width: 80, height: 24 })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
@@ -430,6 +435,7 @@ test("empty-string cliErrorMessage falls back to formatted error", async () => {
     expect(stderr).toContain("UICancelledError")
     expect(stderr.trim()).not.toBe("")
   } finally {
+    resetExitCode(prevExitCode)
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -525,6 +531,8 @@ test("app.exit prints the session epilogue after scoped cleanup", async () => {
 })
 
 test("app lifts the key emitter listener cap for keyboard and paste hooks", async () => {
+  const prevExitCode = process.exitCode
+  resetExitCode()
   const setup = await createTestRenderer({ width: 80, height: 24 })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
@@ -578,6 +586,7 @@ test("app lifts the key emitter listener cap for keyboard and paste hooks", asyn
     await task
     expect(setup.renderer.isDestroyed).toBe(true)
   } finally {
+    resetExitCode(prevExitCode)
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
   }
