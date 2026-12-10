@@ -59,7 +59,7 @@ export function isDefaultTitle(title: string) {
 // does not push the new session into showing seconds.
 function fallbackTitle(
   db: Database.Interface["db"],
-  input: { projectID: ProjectV2.ID; time: number; parentID?: string },
+  input: { projectID: ProjectV2.ID; time: number; parentID?: SessionID },
 ) {
   const minute = 60 * 1000
   const title = SessionTitle.fallback({ time: input.time, parentID: input.parentID })
