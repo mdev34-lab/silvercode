@@ -113,6 +113,7 @@ import { parseBackgroundResult } from "../../util/background-task"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { usePathFormatter } from "../../context/path-format"
 import { LocationProvider } from "../../context/location"
+import { useOptionalSessionTabs } from "../../context/session-tabs"
 
 addDefaultParsers(parsers.parsers)
 
@@ -257,6 +258,7 @@ export function Session() {
   const kv = useKV()
   const { theme } = useTheme()
   const promptRef = usePromptRef()
+  const tabs = useOptionalSessionTabs()
   const session = createMemo(() => sync.session.get(route.sessionID))
   const location = createMemo(() => {
     const current = session()
@@ -644,8 +646,18 @@ export function Session() {
   function moveChild(direction: number) {
     if (children().length === 1) return
 
-    const sessions = children().filter((x) => !!x.parentID)
-    let next = sessions.findIndex((x) => x.id === session()?.id) - direction
+    // A child whose tab the user closed is not a destination of arrow cycling:
+    // routing to it would reopen the very tab that was closed. Without a tab
+    // strip there is no tab state to honour, so every child stays reachable.
+    const open = tabs?.open
+    const sessions = children().filter((x) => !!x.parentID && (!open || open.includes(x.id)))
+    if (sessions.length === 0) return
+
+    // The direction is the label's direction: next walks forward through the
+    // sorted siblings, previous walks back, and both wrap around the ends.
+    const index = sessions.findIndex((x) => x.id === session()?.id)
+    let next = index + direction
+    if (index === -1) next = direction > 0 ? 0 : sessions.length - 1
 
     if (next >= sessions.length) next = 0
     if (next < 0) next = sessions.length - 1
