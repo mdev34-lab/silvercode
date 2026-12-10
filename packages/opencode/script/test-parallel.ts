@@ -5,8 +5,8 @@
 // single-process as before, e.g. `bun run test test/session/prompt.test.ts`.
 // Override the shard count with TEST_SHARDS (accepted range 1-16). Default 3, but
 // 2 on Windows: runners there spawn CLI children much more slowly, and tests with
-// internal 60s interaction bounds (e.g. cli/run/child-permission, cli/run/
-// fixture-session-isolation) time out under 3-way parallelism while passing serially.
+// internal 60s interaction bounds time out under 3-way parallelism while passing serially.
+// Examples: cli/run/child-permission and cli/run/fixture-session-isolation.
 const fallback = process.platform === "win32" ? 2 : 3
 const requested = Number(Bun.env.TEST_SHARDS ?? fallback)
 const shards = Number.isInteger(requested) && requested >= 1 && requested <= 16 ? requested : fallback

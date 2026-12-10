@@ -512,8 +512,6 @@ test("app.exit prints the session epilogue after scoped cleanup", async () => {
     await ready
     // Wait until the resumed session has actually rendered before exiting: the
     // epilogue is set by the session route only after the session data arrives.
-    // Wait until the resumed session has actually rendered before exiting: the
-    // epilogue is set by the session route only after the session data arrives.
     const deadline = Date.now() + 10000
     do {
       await setup.renderOnce()
