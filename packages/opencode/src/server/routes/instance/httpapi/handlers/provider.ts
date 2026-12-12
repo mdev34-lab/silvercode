@@ -5,6 +5,7 @@ import { Provider } from "@/provider/provider"
 import { providerInfo as qwenWebProviderInfo, QWEN_WEB_PROVIDER_ID } from "@/provider/qwen-web"
 import { providerInfo as tokenHarborProviderInfo, TOKENHARBOR_PROVIDER_ID } from "@/provider/tokenharbor"
 import { providerInfo as pollinationsProviderInfo, POLLINATIONS_PROVIDER_ID } from "@/provider/pollinations"
+import { providerInfo as freeAIProviderInfo, FREEAI_PROVIDER_ID } from "@/provider/freeai"
 import { Auth } from "@/auth"
 
 import { APICallError, generateText } from "ai"
@@ -63,6 +64,7 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
         [QWEN_WEB_PROVIDER_ID]: qwenWebProviderInfo,
         [TOKENHARBOR_PROVIDER_ID]: tokenHarborProviderInfo,
         [POLLINATIONS_PROVIDER_ID]: pollinationsProviderInfo,
+        [FREEAI_PROVIDER_ID]: freeAIProviderInfo,
       }
       const allowedBuiltins = Object.fromEntries(
         Object.entries(builtins)

@@ -47,6 +47,7 @@ import {
   providerInfo as pollinationsProviderInfo,
 } from "./pollinations"
 import { pollinationsProtocolMiddleware } from "./pollinations-protocol"
+import { providerInfo as freeAIProviderInfo, FREEAI_PROVIDER_ID, FREEAI_BASE_URL } from "./freeai"
 import {
   createQwenWebModel,
   providerInfo as qwenWebProviderInfo,
@@ -1021,6 +1022,9 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         discoverModels: () => discoverTokenHarborModels(apiKey, baseURL),
       }
     }),
+    freeai: Effect.fnUntraced(function* () {
+      return { autoload: false, options: { baseURL: FREEAI_BASE_URL } }
+    }),
     pollinations: Effect.fnUntraced(function* (input: Info) {
       const auth = yield* dep.auth(input.id)
       const apiKey = auth?.type === "api" ? auth.key : yield* dep.get(POLLINATIONS_ENV)
@@ -1742,6 +1746,7 @@ const layer = Layer.effect(
         catalog[ProviderV2.ID.make(QWEN_WEB_PROVIDER_ID)] = qwenWebProviderInfo()
         catalog[ProviderV2.ID.make(TOKENHARBOR_PROVIDER_ID)] = tokenHarborProviderInfo()
         catalog[ProviderV2.ID.make(POLLINATIONS_PROVIDER_ID)] = pollinationsProviderInfo()
+        catalog[ProviderV2.ID.make(FREEAI_PROVIDER_ID)] = freeAIProviderInfo()
         const database = mapValues(catalog, toPublicInfo)
 
         const providers: Record<ProviderV2.ID, Info> = {} as Record<ProviderV2.ID, Info>
