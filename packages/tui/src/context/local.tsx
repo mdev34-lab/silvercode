@@ -71,8 +71,7 @@ export function selectionUpdate(input: {
   const running = input.status === "busy" || input.status === "retry"
   if (!input.providerID || !input.modelID || !input.session || !running) return undefined
   if (input.agent && input.session.agent && input.session.agent !== input.agent) return undefined
-  const sameModel =
-    input.session.model?.providerID === input.providerID && input.session.model?.id === input.modelID
+  const sameModel = input.session.model?.providerID === input.providerID && input.session.model?.id === input.modelID
   const rowVariant = effectiveVariant(input.session.model?.variant)
   const variant = effectiveVariant(input.variant)
   if (sameModel && rowVariant === variant) return undefined
@@ -138,6 +137,17 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     function isModelValid(model: { providerID: string; modelID: string }) {
       const provider = sync.data.provider?.find((item) => item.id === model.providerID)
       return !!provider?.models?.[model.modelID]
+    }
+
+    // Display metadata captured while the model is listed. Persisted with the
+    // favorite so the picker can render it correctly after the listing drops it.
+    function modelSnapshot(model: { providerID: string; modelID: string }) {
+      const provider = sync.data.provider?.find((item) => item.id === model.providerID)
+      const info = provider?.models?.[model.modelID]
+      return {
+        name: info?.name ?? model.modelID,
+        providerName: provider?.name ?? model.providerID,
+      }
     }
 
     function getFirstValidModel(...modelFns: (() => { providerID: string; modelID: string } | undefined)[]) {
@@ -224,9 +234,14 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           providerID: string
           modelID: string
         }[]
+        // name/providerName are a display snapshot taken while the model was
+        // listed, so a pinned model that later disappears from its provider's
+        // listing still renders with its real name instead of raw IDs.
         favorite: {
           providerID: string
           modelID: string
+          name?: string
+          providerName?: string
         }[]
         variant: Record<string, string | undefined>
         // Provenance for the variant record: the value the effort dial
@@ -285,6 +300,30 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           setModelStore("ready", true)
           if (state.pending) save()
         })
+
+      // While a pinned model is listed, keep its stored display snapshot in
+      // step with the listing (renames, provider display-name changes). The
+      // snapshot is what survives the model disappearing from the listing, so
+      // it must be fresh; only write when something actually changed.
+      createEffect(() => {
+        if (!modelStore.ready) return
+        const providers = sync.data.provider
+        if (!providers?.length) return
+        let changed = false
+        const next = modelStore.favorite.map((item) => {
+          const provider = providers.find((entry) => entry.id === item.providerID)
+          const info = provider?.models?.[item.modelID]
+          if (!provider || !info) return item
+          const name = info.name ?? item.modelID
+          const providerName = provider.name ?? item.providerID
+          if (item.name === name && item.providerName === providerName) return item
+          changed = true
+          return { ...item, name, providerName }
+        })
+        if (!changed) return
+        setModelStore("favorite", next)
+        save()
+      })
 
       const fallbackModel = createMemo(() => {
         if (args.model) {
@@ -369,7 +408,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         current: currentModel,
         health(model: { providerID: string; modelID: string }) {
           const entry = health[healthKey(model)]
-          return { status: ModelHealth.status(entry, Date.now()), checked: entry ? ModelHealth.age(entry, Date.now()) : undefined }
+          return {
+            status: ModelHealth.status(entry, Date.now()),
+            checked: entry ? ModelHealth.age(entry, Date.now()) : undefined,
+          }
         },
         get ready() {
           return modelStore.ready
@@ -467,7 +509,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         },
         toggleFavorite(model: { providerID: string; modelID: string }) {
           batch(() => {
-            if (!isModelValid(model)) {
+            const exists = modelStore.favorite.some(
+              (x) => x.providerID === model.providerID && x.modelID === model.modelID,
+            )
+            // Unpinning never requires a live listing entry: a pinned model
+            // that disappeared from its provider must still be removable.
+            // Pinning one that was never listed stays rejected.
+            if (!exists && !isModelValid(model)) {
               toast.show({
                 message: `Model ${model.providerID}/${model.modelID} is not valid`,
                 variant: "warning",
@@ -475,16 +523,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               })
               return
             }
-            const exists = modelStore.favorite.some(
-              (x) => x.providerID === model.providerID && x.modelID === model.modelID,
-            )
             const next = exists
               ? modelStore.favorite.filter((x) => x.providerID !== model.providerID || x.modelID !== model.modelID)
-              : [model, ...modelStore.favorite]
-            setModelStore(
-              "favorite",
-              next.map((x) => ({ providerID: x.providerID, modelID: x.modelID })),
-            )
+              : [{ ...model, ...modelSnapshot(model) }, ...modelStore.favorite]
+            setModelStore("favorite", next)
             save()
           })
         },
@@ -626,9 +668,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         })
 
       const slots = createMemo(() => {
-        const existing = new Set(
-          (sync.data.session ?? []).filter((x) => x.parentID === undefined).map((x) => x.id),
-        )
+        const existing = new Set((sync.data.session ?? []).filter((x) => x.parentID === undefined).map((x) => x.id))
         return sessionStore.pinned.filter((id) => existing.has(id)).slice(0, 9)
       })
 
@@ -955,15 +995,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           })
           if (attempts.get(update.sessionID) === attempt) return
           attempts.set(update.sessionID, attempt)
-          void sdk.client.session
-            .update(update, { throwOnError: true })
-            .catch((error) => {
-              toast.show({
-                variant: "warning",
-                message: `Failed to apply model to the running session: ${errorMessage(error)}`,
-                duration: 3000,
-              })
+          void sdk.client.session.update(update, { throwOnError: true }).catch((error) => {
+            toast.show({
+              variant: "warning",
+              message: `Failed to apply model to the running session: ${errorMessage(error)}`,
+              duration: 3000,
             })
+          })
         },
         { defer: true },
       ),

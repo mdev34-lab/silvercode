@@ -73,9 +73,32 @@ export function DialogModel(props: { providerID?: string }) {
       if (!showSections) return []
       return items.flatMap((item) => {
         const provider = sync.data.provider.find((provider) => provider.id === item.providerID)
-        if (!provider) return []
-        const model = provider.models[item.modelID]
-        if (!model) return []
+        const model = provider?.models?.[item.modelID]
+        // A pinned model missing from the latest provider listing stays
+        // pinned: render it from its persisted display snapshot with a clear
+        // gone status instead of dropping the row. Recent entries keep the
+        // old behavior and disappear with the listing.
+        if (!provider || !model) {
+          if (category !== "Pinned") return []
+          const status = "● gone"
+          const description = item.providerName
+          return [
+            {
+              key: item,
+              value: { providerID: item.providerID, modelID: item.modelID },
+              title: item.name ?? item.modelID,
+              description,
+              descriptionAlign: description ? ("right" as const) : undefined,
+              category,
+              titleWidth: titleWidthFor(description, status),
+              footer: <span style={{ fg: theme.error }}>{status}</span>,
+              healthStatus: "gone" as const,
+              onSelect: () => {
+                onSelect(item.providerID, item.modelID)
+              },
+            },
+          ]
+        }
         const state = category === "Pinned" ? health({ providerID: provider.id, modelID: model.id }) : undefined
         const status = state ? `● ${state.status}` : undefined
         const description = category === "Pinned" ? undefined : provider.name

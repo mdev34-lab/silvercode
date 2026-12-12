@@ -1,0 +1,438 @@
+/** @jsxImportSource @opentui/solid */
+import { describe, expect, test } from "bun:test"
+import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
+import { testRender, useRenderer } from "@opentui/solid"
+import { onCleanup, onMount, type JSX } from "solid-js"
+import { tmpdir } from "../../fixture/fixture"
+import { waitFor, waitUntil } from "../../fixture/frame"
+import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
+import { createEventSource, createFetch, directory, json } from "../../fixture/tui-sdk"
+import { TestTuiContexts } from "../../fixture/tui-environment"
+import { TuiConfigProvider } from "../../../src/config"
+import { ArgsProvider } from "../../../src/context/args"
+import { ClipboardProvider } from "../../../src/context/clipboard"
+import { DataProvider } from "../../../src/context/data"
+import { DialogModel } from "../../../src/component/dialog-model"
+import { EditorContextProvider } from "../../../src/context/editor"
+import { EpilogueProvider } from "../../../src/context/epilogue"
+import { ExitProvider } from "../../../src/context/exit"
+import { KVProvider } from "../../../src/context/kv"
+import { LocalProvider, useLocal } from "../../../src/context/local"
+import { LocationProvider } from "../../../src/context/location"
+import { PermissionProvider } from "../../../src/context/permission"
+import { ProjectProvider } from "../../../src/context/project"
+import { PromptRefProvider } from "../../../src/context/prompt"
+import { RouteProvider } from "../../../src/context/route"
+import { SDKProvider } from "../../../src/context/sdk"
+import { SyncProvider } from "../../../src/context/sync"
+import { ThemeProvider } from "../../../src/context/theme"
+import { OpencodeKeymapProvider, registerOpencodeKeymap } from "../../../src/keymap"
+import { createPluginRuntime, PluginRuntimeProvider } from "../../../src/plugin/runtime"
+import { FrecencyProvider } from "../../../src/prompt/frecency"
+import { PromptHistoryProvider } from "../../../src/prompt/history"
+import { PromptStashProvider } from "../../../src/prompt/stash"
+import { DialogProvider, useDialog } from "../../../src/ui/dialog"
+import { Toast, ToastProvider } from "../../../src/ui/toast"
+
+type Setup = Awaited<ReturnType<typeof testRender>>
+
+// One short pinned model that stays listed, one long pinned model whose
+// listing entry the tests remove and restore.
+function testModel(input: { id: string; name: string }) {
+  return {
+    id: input.id,
+    providerID: "pollinations",
+    name: input.name,
+    family: "",
+    api: { id: input.id, url: "https://gen.pollinations.ai/v1", npm: "@ai-sdk/openai-compatible" },
+    status: "active",
+    headers: {},
+    options: {},
+    cost: { input: 0.1, output: 0.1, cache: { read: 0, write: 0 } },
+    limit: { context: 128_000, output: 16_384 },
+    capabilities: {
+      temperature: true,
+      reasoning: false,
+      attachment: false,
+      toolcall: false,
+      input: { text: true, audio: false, image: false, video: false, pdf: false },
+      output: { text: true, audio: false, image: false, video: false, pdf: false },
+      interleaved: false,
+    },
+    release_date: "",
+    variants: {},
+  }
+}
+
+const SHORT_ID = "openai/gpt-5.6-luna"
+const SHORT_NAME = "GPT-5.6 Luna"
+const LONG_ID = "community/acme/starlight-cascade-70b"
+const LONG_NAME = "Starlight Cascade 70B Chat (community)"
+
+function providersPayload(input: { withLong: boolean }) {
+  const models = [testModel({ id: SHORT_ID, name: SHORT_NAME })]
+  if (input.withLong) models.push(testModel({ id: LONG_ID, name: LONG_NAME }))
+  return {
+    providers: [
+      {
+        id: "pollinations",
+        name: "Pollinations",
+        source: "env",
+        env: ["POLLINATIONS_API_KEY"],
+        options: {},
+        models: Object.fromEntries(models.map((model) => [model.id, model])),
+      },
+    ],
+    default: {},
+  }
+}
+
+function createHarnessFetch(payload: { current: ReturnType<typeof providersPayload> }) {
+  const events = createEventSource()
+  const calls = createFetch((url, request) => {
+    if (url.pathname === "/provider/probe" && request.body) return json({ outcome: "ok" })
+    if (url.pathname === "/config") return json({})
+    if (url.pathname === "/config/providers") return json(payload.current)
+    if (url.pathname === "/agent") return json([])
+    if (url.pathname === "/api/agent")
+      return json({ location: { directory, project: { id: "proj_test", directory } }, data: [] })
+    if (url.pathname === "/session") return json([])
+    return undefined
+  }, events)
+  return { events, fetch: calls.fetch }
+}
+
+type Harness = {
+  app: Setup
+  dialog: ReturnType<typeof useDialog>
+  local: ReturnType<typeof useLocal>
+  events: ReturnType<typeof createEventSource>
+  destroyRenderer: () => void
+}
+
+async function mountModelDialog(input: {
+  width: number
+  tmp: { path: string }
+  payload: { current: ReturnType<typeof providersPayload> }
+  seedFavorite?: { providerID: string; modelID: string; name?: string; providerName?: string }[]
+}): Promise<Harness> {
+  await Bun.write(`${input.tmp.path}/kv.json`, "{}")
+  if (input.seedFavorite) {
+    await Bun.write(
+      `${input.tmp.path}/model.json`,
+      JSON.stringify({ recent: [], favorite: input.seedFavorite, variant: {}, coupled: {} }),
+    )
+  }
+  const { events, fetch } = createHarnessFetch(input.payload)
+  const config = createTuiResolvedConfig({})
+  let captured: Pick<Harness, "dialog" | "local"> | undefined
+  let done!: () => void
+  const ready = new Promise<void>((resolve) => {
+    done = resolve
+  })
+
+  function Capture() {
+    const dialog = useDialog()
+    const local = useLocal()
+    onMount(() => {
+      captured = { dialog, local }
+      done()
+    })
+    return null
+  }
+
+  function HarnessRoot(props: { children: () => JSX.Element }) {
+    const renderer = useRenderer()
+    const keymap = createDefaultOpenTuiKeymap(renderer)
+    const off = registerOpencodeKeymap(keymap, renderer, config)
+    onCleanup(off)
+    return (
+      <ClipboardProvider>
+        <OpencodeKeymapProvider keymap={keymap}>
+          <ToastProvider>
+            <RouteProvider initialRoute={{ type: "home" }}>
+              <TuiConfigProvider config={config}>
+                <PluginRuntimeProvider value={createPluginRuntime()}>
+                  <SDKProvider url="http://test" directory={directory} fetch={fetch} events={events.source}>
+                    <PermissionProvider>
+                      <ProjectProvider>
+                        <LocationProvider>
+                          <EditorContextProvider>
+                            <ExitProvider exit={() => {}}>
+                              <EpilogueProvider set={() => {}}>
+                                <SyncProvider>
+                                  <DataProvider>
+                                    <ThemeProvider mode="dark">
+                                      <LocalProvider>
+                                        <PromptStashProvider>
+                                          <DialogProvider>
+                                            <Capture />
+                                            <FrecencyProvider>
+                                              <PromptHistoryProvider>
+                                                <PromptRefProvider>{props.children()}</PromptRefProvider>
+                                              </PromptHistoryProvider>
+                                            </FrecencyProvider>
+                                          </DialogProvider>
+                                        </PromptStashProvider>
+                                      </LocalProvider>
+                                    </ThemeProvider>
+                                  </DataProvider>
+                                </SyncProvider>
+                              </EpilogueProvider>
+                            </ExitProvider>
+                          </EditorContextProvider>
+                        </LocationProvider>
+                      </ProjectProvider>
+                    </PermissionProvider>
+                  </SDKProvider>
+                </PluginRuntimeProvider>
+              </TuiConfigProvider>
+            </RouteProvider>
+          </ToastProvider>
+        </OpencodeKeymapProvider>
+      </ClipboardProvider>
+    )
+  }
+
+  const app = await testRender(
+    () => (
+      <TestTuiContexts directory={directory} paths={{ home: "/tmp", state: input.tmp.path, worktree: directory }}>
+        <ArgsProvider>
+          <KVProvider>
+            <HarnessRoot>{() => <></>}</HarnessRoot>
+          </KVProvider>
+        </ArgsProvider>
+      </TestTuiContexts>
+    ),
+    { width: input.width, height: 40, kittyKeyboard: true },
+  )
+  await ready
+  await waitUntil(() => captured !== undefined)
+  if (!captured) throw new Error("model dialog was not captured")
+  return {
+    app,
+    dialog: captured.dialog,
+    local: captured.local,
+    events,
+    destroyRenderer() {
+      app.renderer.destroy()
+    },
+  }
+}
+
+async function openPicker(harness: Harness, marker: string) {
+  harness.dialog.replace(() => <DialogModel />)
+  return waitFor(harness.app, () => {
+    const text: string = harness.app.captureCharFrame()
+    return text.includes("Pinned") && text.includes(marker) ? text : undefined
+  })
+}
+
+// Re-fetch the provider listing the way a server instance refresh does.
+function refreshListing(harness: Harness) {
+  harness.events.emit({
+    directory,
+    payload: { id: `evt_${Date.now()}`, type: "server.instance.disposed", properties: {} },
+  })
+}
+
+function rowOf(frame: string, marker: string) {
+  const line = frame.split("\n").find((line) => line.includes(marker))
+  if (!line) throw new Error(`row not found for ${marker}:\n${frame}`)
+  return line
+}
+
+function rowCount(frame: string, marker: string) {
+  return frame.split("\n").filter((line) => line.includes(marker)).length
+}
+
+async function readModelJson(tmp: { path: string }) {
+  return JSON.parse(await Bun.file(`${tmp.path}/model.json`).text()) as {
+    favorite: { providerID: string; modelID: string; name?: string; providerName?: string }[]
+  }
+}
+
+describe("model picker pinned models missing from the provider listing", () => {
+  test("keeps a disappeared pinned model visible with a gone status", async () => {
+    const tmp = await tmpdir()
+    const payload = { current: providersPayload({ withLong: false }) }
+    const harness = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      seedFavorite: [
+        { providerID: "pollinations", modelID: SHORT_ID, name: SHORT_NAME, providerName: "Pollinations" },
+        { providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" },
+      ],
+    })
+    try {
+      const frame = await openPicker(harness, "gone")
+      // The disappeared pinned model renders from its snapshot: real name,
+      // provider identity and a clear gone status instead of vanishing.
+      // (The full name is ellipsized at this width; the row keeps its start.)
+      const gone = rowOf(frame, "Starlight")
+      expect(gone).toContain("Starlight Cascade 70B Chat")
+      expect(gone).toContain("Pollinations")
+      expect(gone.trimEnd()).toMatch(/● gone$/)
+      // The pin itself is preserved.
+      expect(harness.local.model.favorite().some((item) => item.modelID === LONG_ID)).toBe(true)
+      // The still-listed pinned model behaves normally.
+      expect(rowOf(frame, SHORT_NAME).trimEnd()).toMatch(/● unknown$/)
+      // The gone row does not leak into the provider sections as a duplicate.
+      expect(rowCount(frame, "Starlight")).toBe(1)
+    } finally {
+      harness.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+
+  test("renders a disappeared pinned model from its raw IDs when no snapshot was stored", async () => {
+    const tmp = await tmpdir()
+    const payload = { current: providersPayload({ withLong: false }) }
+    const harness = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      // Legacy entry from before snapshots existed: only the IDs survive.
+      seedFavorite: [{ providerID: "pollinations", modelID: LONG_ID }],
+    })
+    try {
+      const frame = await openPicker(harness, "gone")
+      const gone = rowOf(frame, LONG_ID)
+      expect(gone.trimEnd()).toMatch(/● gone$/)
+    } finally {
+      harness.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+
+  test("restores a reappearing pinned model to its normal status", async () => {
+    const tmp = await tmpdir()
+    const payload = { current: providersPayload({ withLong: false }) }
+    const harness = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      seedFavorite: [{ providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" }],
+    })
+    try {
+      const gone = await openPicker(harness, "gone")
+      expect(rowOf(gone, "Starlight").trimEnd()).toMatch(/● gone$/)
+      // The provider lists the model again: the status recovers on its own.
+      payload.current = providersPayload({ withLong: true })
+      refreshListing(harness)
+      const frame = await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        const line = text.split("\n").find((line) => line.includes("Starlight"))
+        return line && /● unknown$/.test(line.trimEnd()) ? text : undefined
+      })
+      expect(rowOf(frame, "Starlight").trimEnd()).not.toContain("gone")
+      // Recovery did not drop or duplicate the pin.
+      expect(harness.local.model.favorite().filter((item) => item.modelID === LONG_ID)).toHaveLength(1)
+    } finally {
+      harness.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+
+  test("removes a missing pinned model entirely when it is explicitly unpinned", async () => {
+    const tmp = await tmpdir()
+    const payload = { current: providersPayload({ withLong: false }) }
+    const harness = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      seedFavorite: [
+        { providerID: "pollinations", modelID: SHORT_ID, name: SHORT_NAME, providerName: "Pollinations" },
+        { providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" },
+      ],
+    })
+    try {
+      await openPicker(harness, "gone")
+      // The same toggle path the Pin action calls.
+      harness.local.model.toggleFavorite({ providerID: "pollinations", modelID: LONG_ID })
+      await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("Pinned") && !text.includes("Starlight") ? text : undefined
+      })
+      expect(harness.local.model.favorite().some((item) => item.modelID === LONG_ID)).toBe(false)
+      // The removal is persisted, not just in memory.
+      const stored = await readModelJson(tmp)
+      expect(stored.favorite.some((item) => item.modelID === LONG_ID)).toBe(false)
+      expect(stored.favorite.some((item) => item.modelID === SHORT_ID)).toBe(true)
+    } finally {
+      harness.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+
+  test("keeps a disappeared pinned model across restarts and listing refreshes", async () => {
+    const tmp = await tmpdir()
+    const payload = { current: providersPayload({ withLong: false }) }
+    const first = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      seedFavorite: [{ providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" }],
+    })
+    try {
+      const frame = await openPicker(first, "gone")
+      expect(rowOf(frame, "Starlight").trimEnd()).toMatch(/● gone$/)
+    } finally {
+      first.destroyRenderer()
+    }
+    // Restart with the same state directory: nothing re-seeds model.json, so
+    // only the persisted pin can bring the row back.
+    const second = await mountModelDialog({ width: 72, tmp, payload })
+    try {
+      const frame = await openPicker(second, "gone")
+      expect(rowOf(frame, "Starlight").trimEnd()).toMatch(/● gone$/)
+      // A refresh while the model is still unlisted changes nothing.
+      refreshListing(second)
+      const refreshed = await waitFor(second.app, () => {
+        const text: string = second.app.captureCharFrame()
+        return text.includes("Starlight") && text.includes("● gone") ? text : undefined
+      })
+      expect(rowCount(refreshed, "Starlight")).toBe(1)
+      expect(second.local.model.favorite().filter((item) => item.modelID === LONG_ID)).toHaveLength(1)
+    } finally {
+      second.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+
+  test("survives repeated listing updates without duplicates or corrupted pin state", async () => {
+    const tmp = await tmpdir()
+    const payload = { current: providersPayload({ withLong: true }) }
+    const harness = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      seedFavorite: [{ providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" }],
+    })
+    try {
+      await openPicker(harness, "unknown")
+      for (const withLong of [false, true, false]) {
+        payload.current = providersPayload({ withLong })
+        refreshListing(harness)
+        const marker = withLong ? "● unknown" : "● gone"
+        const frame = await waitFor(harness.app, () => {
+          const text: string = harness.app.captureCharFrame()
+          const line = text.split("\n").find((line) => line.includes("Starlight"))
+          return line && line.trimEnd().endsWith(marker) ? text : undefined
+        })
+        expect(rowCount(frame, "Starlight")).toBe(1)
+      }
+      // One pin, one persisted entry, snapshot metadata intact.
+      expect(harness.local.model.favorite().filter((item) => item.modelID === LONG_ID)).toHaveLength(1)
+      const stored = await readModelJson(tmp)
+      const entries = stored.favorite.filter((item) => item.modelID === LONG_ID)
+      expect(entries).toHaveLength(1)
+      expect(entries[0].name).toBe(LONG_NAME)
+      expect(entries[0].providerName).toBe("Pollinations")
+    } finally {
+      harness.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+})
