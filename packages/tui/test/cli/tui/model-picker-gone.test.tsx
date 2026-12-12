@@ -69,21 +69,24 @@ const SHORT_NAME = "GPT-5.6 Luna"
 const LONG_ID = "community/acme/starlight-cascade-70b"
 const LONG_NAME = "Starlight Cascade 70B Chat (community)"
 
-function providersPayload(input: { withLong: boolean }) {
+function providersPayload(input: { withLong: boolean; discoveryFailed?: string[]; omitProvider?: boolean }) {
   const models = [testModel({ id: SHORT_ID, name: SHORT_NAME })]
   if (input.withLong) models.push(testModel({ id: LONG_ID, name: LONG_NAME }))
   return {
-    providers: [
-      {
-        id: "pollinations",
-        name: "Pollinations",
-        source: "env",
-        env: ["POLLINATIONS_API_KEY"],
-        options: {},
-        models: Object.fromEntries(models.map((model) => [model.id, model])),
-      },
-    ],
+    providers: input.omitProvider
+      ? []
+      : [
+          {
+            id: "pollinations",
+            name: "Pollinations",
+            source: "env",
+            env: ["POLLINATIONS_API_KEY"],
+            options: {},
+            models: Object.fromEntries(models.map((model) => [model.id, model])),
+          },
+        ],
     default: {},
+    discoveryFailed: input.discoveryFailed,
   }
 }
 
@@ -269,6 +272,94 @@ async function waitForModelJson(
 }
 
 describe("model picker pinned models missing from the provider listing", () => {
+  test("distinguishes a discovery outage from successful absence and recovery, even if the only provider disappears", async () => {
+    const tmp = await tmpdir()
+    const payload = {
+      current: providersPayload({ withLong: false, omitProvider: true, discoveryFailed: ["pollinations"] }),
+    }
+    const harness = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      seedFavorite: [{ providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" }],
+    })
+    const getRow = (status: string) =>
+      waitFor(harness.app, () => {
+        const frame: string = harness.app.captureCharFrame()
+        const row = frame.split("\n").find((line) => line.includes("Starlight") && line.trimEnd().endsWith(status))
+        return frame.includes("Pinned") && row ? row : undefined
+      })
+    try {
+      await openPicker(harness, "● unavailable")
+      expect(await getRow("● unavailable")).toContain("Pollinations")
+      payload.current = providersPayload({ withLong: false, omitProvider: true })
+      refreshListing(harness)
+      expect(await getRow("● gone")).toContain("Pollinations")
+      payload.current = providersPayload({ withLong: true })
+      refreshListing(harness)
+      expect(await getRow("● unknown")).toContain(LONG_NAME)
+      expect(harness.local.model.favorite().filter((item) => item.modelID === LONG_ID)).toHaveLength(1)
+    } finally {
+      harness.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+
+  test("pins a listed model through the Pin keybind and renders its snapshot after the listing drops it", async () => {
+    // Covers the pin path itself (modelSnapshot on toggleFavorite), which the
+    // other tests bypass by seeding model.json directly.
+    const tmp = await tmpdir()
+    const payload = { current: providersPayload({ withLong: true }) }
+    const harness = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      seedFavorite: [],
+    })
+    try {
+      // The search filter covers the listed provider options; one match is
+      // the only (hence selected) row, so ctrl+f pins exactly it.
+      harness.dialog.replace(() => <DialogModel />)
+      await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("All models") && text.includes(LONG_NAME.slice(0, 20)) ? text : undefined
+      })
+      await harness.app.mockInput.typeText("Starlight")
+      await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        // The search box echoes the query; the single result row is what
+        // proves the filter narrowed to exactly this model.
+        const rows = text.split("\n").filter((line) => line.includes("Starlight Cascade"))
+        return rows.length === 1 && !text.includes(SHORT_NAME) && !text.includes("All models") ? text : undefined
+      })
+      harness.app.mockInput.pressKey("f", { ctrl: true })
+      await waitUntil(() => harness.local.model.favorite().some((item) => item.modelID === LONG_ID))
+      // The pin captured the display snapshot.
+      const pinned = harness.local.model.favorite().find((item) => item.modelID === LONG_ID)
+      expect(pinned?.name).toBe(LONG_NAME)
+      expect(pinned?.providerName).toBe("Pollinations")
+      await waitForModelJson(tmp, (stored) =>
+        stored.favorite.some((item) => item.modelID === LONG_ID && item.name === LONG_NAME),
+      )
+    } finally {
+      harness.destroyRenderer()
+    }
+    // The listing drops the model; a fresh mount renders the row from the
+    // snapshot written by the pin, not from a seeded file.
+    payload.current = providersPayload({ withLong: false })
+    const second = await mountModelDialog({ width: 72, tmp, payload })
+    try {
+      const frame = await openPicker(second, "gone")
+      const gone = rowOf(frame, "Starlight")
+      expect(gone).toContain("Starlight Cascade 70B Chat")
+      expect(gone).toContain("Pollinations")
+      expect(gone.trimEnd()).toMatch(/● gone$/)
+    } finally {
+      second.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+
   test("aligns the gone row's name with the normal pinned rows' name column", async () => {
     const tmp = await tmpdir()
     const payload = { current: providersPayload({ withLong: false }) }
@@ -399,7 +490,8 @@ describe("model picker pinned models missing from the provider listing", () => {
     })
     try {
       const frame = await openPicker(harness, "gone")
-      const gone = rowOf(frame, LONG_ID)
+      const gone = rowOf(frame, LONG_ID.slice(0, 20))
+      expect(gone).toContain("Pollinations")
       expect(gone.trimEnd()).toMatch(/● gone$/)
     } finally {
       harness.destroyRenderer()

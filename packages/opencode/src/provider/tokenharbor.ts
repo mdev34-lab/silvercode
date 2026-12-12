@@ -113,13 +113,14 @@ export async function discoverModels(
   apiKey: string | undefined,
   baseURL = TOKENHARBOR_BASE_URL,
   fetcher: typeof fetch = fetch,
-): Promise<Record<string, Model>> {
+): Promise<Record<string, Model> | undefined> {
   if (!apiKey) return {}
   const response = await fetcher(`${baseURL.replace(/\/+$/, "")}/models`, {
     headers: { Authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(5_000),
   }).catch(() => undefined)
-  if (!response?.ok) return {}
+  if (!response?.ok) return undefined
   const body = await response.json().catch(() => undefined)
+  if (!Array.isArray(body) && (!isRecord(body) || !Array.isArray(body.data ?? body.models))) return undefined
   return Object.fromEntries(parseModelList(body).map((entry) => [entry.id, toModel(entry)]))
 }

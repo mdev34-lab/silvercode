@@ -8,9 +8,7 @@ export type HealthEntry = {
   failures: number
 }
 
-// "gone" is not a probe outcome: the picker derives it from the provider
-// listing itself when a pinned model is no longer listed at all.
-export type HealthStatus = "working" | "degraded" | "failing" | "unknown" | "gone"
+export type HealthStatus = "working" | "degraded" | "failing" | "unknown"
 
 /** Time between probes of a healthy model. */
 export const PROBE_TTL_MS = 10 * 60_000
@@ -47,7 +45,6 @@ const STATUS_ORDER: Record<HealthStatus, number> = {
   degraded: 1,
   unknown: 2,
   failing: 3,
-  gone: 4,
 }
 
 /** Sorts a copy by health, preserving the input order within each status. */

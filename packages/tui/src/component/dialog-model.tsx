@@ -11,6 +11,7 @@ import { useSync } from "../context/sync"
 import { useTheme } from "../context/theme"
 import * as ModelHealth from "../util/model-health"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
+import { useToast } from "../ui/toast"
 
 function isFreeModel(providerID: string, model: { cost?: { input?: number }; name?: string }) {
   // Free indicators are provider-specific. Avoid inferring free status from zero cost alone,
@@ -28,6 +29,7 @@ export function DialogModel(props: { providerID?: string }) {
   const { theme } = useTheme()
   const [query, setQuery] = createSignal("")
 
+  const toast = useToast()
   const connected = useConnected()
   const providers = createDialogProviderOptions()
   const dimensions = useTerminalDimensions()
@@ -50,12 +52,12 @@ export function DialogModel(props: { providerID?: string }) {
     return Math.max(MIN_TITLE_WIDTH, rowBudget() - descriptionWidth - (right ? right.length + 1 : 0))
   }
 
-  const showExtra = createMemo(() => connected() && !props.providerID)
+  const hasPins = createMemo(() => local.model.favorite().length > 0)
 
   const options = createMemo(() => {
     const needle = query().trim()
-    const showSections = showExtra() && needle.length === 0
-    const favorites = connected() ? local.model.favorite() : []
+    const showSections = (connected() || hasPins()) && !props.providerID && needle.length === 0
+    const favorites = local.model.favorite()
     const recents = local.model.recent()
 
     function health(model: { providerID: string; modelID: string }) {
@@ -65,7 +67,6 @@ export function DialogModel(props: { providerID?: string }) {
         degraded: theme.warning,
         failing: theme.error,
         unknown: theme.textMuted,
-        gone: theme.error,
       }[status]
       return { status, color }
     }
@@ -80,7 +81,7 @@ export function DialogModel(props: { providerID?: string }) {
       disabled?: boolean
       titleWidth: number
       footer?: JSX.Element | string
-      healthStatus: ModelHealth.HealthStatus
+      healthStatus?: ModelHealth.HealthStatus
       onSelect: () => void
     }
 
@@ -95,12 +96,13 @@ export function DialogModel(props: { providerID?: string }) {
         // old behavior and disappear with the listing.
         if (!provider || !model) {
           if (category !== "Pinned") return []
-          const status = "● gone"
+          const discoveryFailed = sync.data.provider_discovery_failed?.includes(item.providerID)
+          const status = discoveryFailed ? "● unavailable" : "● gone"
           // The provider name trails the title inline (muted), never in the
           // right-aligned description column: that column switches the row
           // into the two-column layout and shifts the name 3 columns right
           // of every other pinned row.
-          const description = item.providerName
+          const description = item.providerName ?? provider?.name
           return [
             {
               key: item,
@@ -111,9 +113,16 @@ export function DialogModel(props: { providerID?: string }) {
               disabled: false,
               titleWidth: titleWidthFor(description, status),
               footer: <span style={{ fg: theme.error }}>{status}</span>,
-              healthStatus: "gone",
               onSelect: () => {
-                onSelect(item.providerID, item.modelID)
+                // A model the provider no longer lists cannot run new turns;
+                // say that instead of the generic not-valid toast.
+                toast.show({
+                  message: discoveryFailed
+                    ? `Could not refresh the model list for ${item.providerName ?? item.providerID}`
+                    : `${item.name ?? item.modelID} is no longer listed by ${item.providerName ?? item.providerID}`,
+                  variant: "warning",
+                  duration: 3000,
+                })
               },
             },
           ]
@@ -143,7 +152,14 @@ export function DialogModel(props: { providerID?: string }) {
       })
     }
 
-    const favoriteOptions = ModelHealth.sortByStatus(toOptions(favorites, "Pinned"), (option) => option.healthStatus)
+    const pinnedOptions = toOptions(favorites, "Pinned")
+    const favoriteOptions = [
+      ...ModelHealth.sortByStatus(
+        pinnedOptions.filter((option) => option.healthStatus !== undefined),
+        (option) => option.healthStatus ?? "unknown",
+      ),
+      ...pinnedOptions.filter((option) => option.healthStatus === undefined),
+    ]
     const recentOptions = toOptions(
       recents.filter(
         (item) => !favorites.some((fav) => fav.providerID === item.providerID && fav.modelID === item.modelID),
@@ -265,9 +281,13 @@ export function DialogModel(props: { providerID?: string }) {
         {
           command: "model.dialog.favorite",
           title: "Pin",
-          hidden: !connected(),
+          hidden: !connected() && !hasPins(),
+          disabled: () => !local.model.ready,
           onTrigger: (option) => {
-            local.model.toggleFavorite(option.value as { providerID: string; modelID: string })
+            const value = option.value
+            if (typeof value === "object" && value && "providerID" in value && "modelID" in value) {
+              local.model.toggleFavorite(value)
+            }
           },
         },
       ]}

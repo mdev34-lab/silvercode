@@ -101,14 +101,15 @@ export async function discoverModels(
   apiKey: string | undefined,
   baseURL = POLLINATIONS_BASE_URL,
   fetcher: Fetcher = fetch,
-): Promise<Record<string, Model>> {
+): Promise<Record<string, Model> | undefined> {
   if (!apiKey) return {}
   const response = await fetcher(`${baseURL.replace(/\/+$/, "")}/models`, {
     headers: { Authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
   }).catch(() => undefined)
-  if (!response?.ok) return {}
+  if (!response?.ok) return undefined
   const body = await response.json().catch(() => undefined)
+  if (!isRecord(body) || !Array.isArray(body.data)) return undefined
   return Object.fromEntries(parseModelList(body).map((entry) => [entry.id, toModel(entry)]))
 }
 

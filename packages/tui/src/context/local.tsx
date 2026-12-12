@@ -145,8 +145,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       const provider = sync.data.provider?.find((item) => item.id === model.providerID)
       const info = provider?.models?.[model.modelID]
       return {
-        name: info?.name ?? model.modelID,
-        providerName: provider?.name ?? model.providerID,
+        name: info?.name?.trim() ? info.name : model.modelID,
+        providerName: provider?.name?.trim() ? provider.name : model.providerID,
       }
     }
 
@@ -314,8 +314,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           const provider = providers.find((entry) => entry.id === item.providerID)
           const info = provider?.models?.[item.modelID]
           if (!provider || !info) return item
-          const name = info.name ?? item.modelID
-          const providerName = provider.name ?? item.providerID
+          // Never downgrade: a listing that returns the model with a missing
+          // or empty display name must not erase the last good snapshot.
+          const name = info.name?.trim() ? info.name : (item.name ?? item.modelID)
+          const providerName = provider.name?.trim() ? provider.name : (item.providerName ?? item.providerID)
           if (item.name === name && item.providerName === providerName) return item
           changed = true
           return { ...item, name, providerName }
@@ -509,6 +511,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         },
         toggleFavorite(model: { providerID: string; modelID: string }) {
           batch(() => {
+            // A toggle before the persisted pins load would race the file read.
+            if (!modelStore.ready) return
             const exists = modelStore.favorite.some(
               (x) => x.providerID === model.providerID && x.modelID === model.modelID,
             )
