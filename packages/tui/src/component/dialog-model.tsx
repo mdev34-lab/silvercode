@@ -1,4 +1,4 @@
-import { createMemo, createSignal } from "solid-js"
+import { createMemo, createSignal, type JSX } from "solid-js"
 import { useLocal } from "../context/local"
 import { map, pipe, flatMap, entries, filter, sortBy, take } from "remeda"
 import { DialogSelect } from "../ui/dialog-select"
@@ -65,13 +65,28 @@ export function DialogModel(props: { providerID?: string }) {
         degraded: theme.warning,
         failing: theme.error,
         unknown: theme.textMuted,
+        gone: theme.error,
       }[status]
       return { status, color }
     }
 
-    function toOptions(items: typeof favorites, category: string) {
+    type PickerOption = {
+      key: unknown
+      value: { providerID: string; modelID: string }
+      title: string
+      description?: string
+      descriptionAlign?: "right"
+      category: string
+      disabled?: boolean
+      titleWidth: number
+      footer?: JSX.Element | string
+      healthStatus: ModelHealth.HealthStatus
+      onSelect: () => void
+    }
+
+    function toOptions(items: typeof favorites, category: string): PickerOption[] {
       if (!showSections) return []
-      return items.flatMap((item) => {
+      return items.flatMap((item): PickerOption[] => {
         const provider = sync.data.provider.find((provider) => provider.id === item.providerID)
         const model = provider?.models?.[item.modelID]
         // A pinned model missing from the latest provider listing stays
@@ -93,9 +108,10 @@ export function DialogModel(props: { providerID?: string }) {
               title: item.name ?? item.modelID,
               description,
               category,
+              disabled: false,
               titleWidth: titleWidthFor(description, status),
               footer: <span style={{ fg: theme.error }}>{status}</span>,
-              healthStatus: "gone" as const,
+              healthStatus: "gone",
               onSelect: () => {
                 onSelect(item.providerID, item.modelID)
               },

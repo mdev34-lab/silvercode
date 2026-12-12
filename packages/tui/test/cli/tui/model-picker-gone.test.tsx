@@ -4,7 +4,7 @@ import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { testRender, useRenderer } from "@opentui/solid"
 import { onCleanup, onMount, type JSX } from "solid-js"
 import { tmpdir } from "../../fixture/fixture"
-import { waitFor, waitUntil } from "../../fixture/frame"
+import { captureSpans, waitFor, waitUntil } from "../../fixture/frame"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 import { createEventSource, createFetch, directory, json } from "../../fixture/tui-sdk"
 import { TestTuiContexts } from "../../fixture/tui-environment"
@@ -232,7 +232,7 @@ async function openPicker(harness: Harness, marker: string) {
 function refreshListing(harness: Harness) {
   harness.events.emit({
     directory,
-    payload: { id: `evt_${Date.now()}`, type: "server.instance.disposed", properties: {} },
+    payload: { id: `evt_${Date.now()}`, type: "server.instance.disposed", properties: { directory } },
   })
 }
 
@@ -250,6 +250,22 @@ async function readModelJson(tmp: { path: string }) {
   return JSON.parse(await Bun.file(`${tmp.path}/model.json`).text()) as {
     favorite: { providerID: string; modelID: string; name?: string; providerName?: string }[]
   }
+}
+
+// The store's save() chain is async: read the persisted file only once it
+// reflects the expected state instead of racing the write.
+async function waitForModelJson(
+  tmp: { path: string },
+  predicate: (stored: {
+    favorite: { providerID: string; modelID: string; name?: string; providerName?: string }[]
+  }) => boolean,
+) {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    const stored = await readModelJson(tmp).catch(() => undefined)
+    if (stored && predicate(stored)) return stored
+    await Bun.sleep(5)
+  }
+  throw new Error("model.json never reached the expected state")
 }
 
 describe("model picker pinned models missing from the provider listing", () => {
@@ -294,9 +310,34 @@ describe("model picker pinned models missing from the provider listing", () => {
     })
     try {
       await openPicker(harness, "gone")
-      // First row is the listed pinned model; move to the gone row and hit
-      // the real model_favorite_toggle binding (ctrl+f), not the store.
+      // First row is the listed pinned model; it holds the selection. Read
+      // its ink, move down, and only press the real model_favorite_toggle
+      // binding (ctrl+f) once the gone row carries that same selected ink —
+      // on a busy runner the keypress can otherwise land on the wrong row.
+      const fgOf = async (marker: string) => {
+        const spans = await captureSpans(harness.app)
+        for (const line of spans.lines) {
+          const hit = line.spans.find((span) => span.text.includes(marker))
+          if (hit) return hit.fg
+        }
+        return undefined
+      }
+      const selectedFg = await fgOf(SHORT_NAME)
       harness.app.mockInput.pressKey("ARROW_DOWN")
+      for (let attempt = 0; attempt < 400; attempt++) {
+        const fg = await fgOf("Starlight")
+        if (
+          fg !== undefined &&
+          selectedFg !== undefined &&
+          fg.r === selectedFg.r &&
+          fg.g === selectedFg.g &&
+          fg.b === selectedFg.b
+        )
+          break
+        if (attempt === 399) throw new Error("gone row never became the selected row")
+        await harness.app.renderOnce()
+        await Bun.sleep(5)
+      }
       harness.app.mockInput.pressKey("f", { ctrl: true })
       const frame = await waitFor(harness.app, () => {
         const text: string = harness.app.captureCharFrame()
@@ -305,8 +346,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       // The keypress removed exactly the gone pin; the listed pin survives.
       expect(harness.local.model.favorite().some((item) => item.modelID === LONG_ID)).toBe(false)
       expect(harness.local.model.favorite().some((item) => item.modelID === SHORT_ID)).toBe(true)
-      const stored = await readModelJson(tmp)
-      expect(stored.favorite.some((item) => item.modelID === LONG_ID)).toBe(false)
+      const stored = await waitForModelJson(tmp, (stored) => !stored.favorite.some((item) => item.modelID === LONG_ID))
       expect(rowOf(frame, SHORT_NAME).trimEnd()).toMatch(/● \w+$/)
     } finally {
       harness.destroyRenderer()
@@ -418,8 +458,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       })
       expect(harness.local.model.favorite().some((item) => item.modelID === LONG_ID)).toBe(false)
       // The removal is persisted, not just in memory.
-      const stored = await readModelJson(tmp)
-      expect(stored.favorite.some((item) => item.modelID === LONG_ID)).toBe(false)
+      const stored = await waitForModelJson(tmp, (stored) => !stored.favorite.some((item) => item.modelID === LONG_ID))
       expect(stored.favorite.some((item) => item.modelID === SHORT_ID)).toBe(true)
     } finally {
       harness.destroyRenderer()
@@ -486,7 +525,9 @@ describe("model picker pinned models missing from the provider listing", () => {
       }
       // One pin, one persisted entry, snapshot metadata intact.
       expect(harness.local.model.favorite().filter((item) => item.modelID === LONG_ID)).toHaveLength(1)
-      const stored = await readModelJson(tmp)
+      const stored = await waitForModelJson(tmp, (stored) =>
+        stored.favorite.some((item) => item.modelID === LONG_ID && item.name === LONG_NAME),
+      )
       const entries = stored.favorite.filter((item) => item.modelID === LONG_ID)
       expect(entries).toHaveLength(1)
       expect(entries[0].name).toBe(LONG_NAME)
