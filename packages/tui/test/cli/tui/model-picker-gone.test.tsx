@@ -253,6 +253,67 @@ async function readModelJson(tmp: { path: string }) {
 }
 
 describe("model picker pinned models missing from the provider listing", () => {
+  test("aligns the gone row's name with the normal pinned rows' name column", async () => {
+    const tmp = await tmpdir()
+    const payload = { current: providersPayload({ withLong: false }) }
+    const harness = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      seedFavorite: [
+        { providerID: "pollinations", modelID: SHORT_ID, name: SHORT_NAME, providerName: "Pollinations" },
+        { providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" },
+      ],
+    })
+    try {
+      const frame = await openPicker(harness, "gone")
+      // The name starts at the same column as an available pinned model's
+      // name; the right-aligned description column would shift it right.
+      const normal = rowOf(frame, SHORT_NAME)
+      const gone = rowOf(frame, "Starlight")
+      expect(gone.indexOf("Starlight")).toBe(normal.indexOf(SHORT_NAME))
+      expect(gone).toContain("Pollinations")
+      expect(gone.trimEnd()).toMatch(/● gone$/)
+    } finally {
+      harness.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+
+  test("unpins a missing model through the picker's actual Pin keybind", async () => {
+    const tmp = await tmpdir()
+    const payload = { current: providersPayload({ withLong: false }) }
+    const harness = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      seedFavorite: [
+        { providerID: "pollinations", modelID: SHORT_ID, name: SHORT_NAME, providerName: "Pollinations" },
+        { providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" },
+      ],
+    })
+    try {
+      await openPicker(harness, "gone")
+      // First row is the listed pinned model; move to the gone row and hit
+      // the real model_favorite_toggle binding (ctrl+f), not the store.
+      harness.app.mockInput.pressKey("ARROW_DOWN")
+      harness.app.mockInput.pressKey("f", { ctrl: true })
+      const frame = await waitFor(harness.app, () => {
+        const text: string = harness.app.captureCharFrame()
+        return text.includes("Pinned") && !text.includes("Starlight") ? text : undefined
+      })
+      // The keypress removed exactly the gone pin; the listed pin survives.
+      expect(harness.local.model.favorite().some((item) => item.modelID === LONG_ID)).toBe(false)
+      expect(harness.local.model.favorite().some((item) => item.modelID === SHORT_ID)).toBe(true)
+      const stored = await readModelJson(tmp)
+      expect(stored.favorite.some((item) => item.modelID === LONG_ID)).toBe(false)
+      expect(rowOf(frame, SHORT_NAME).trimEnd()).toMatch(/● \w+$/)
+    } finally {
+      harness.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+
   test("keeps a disappeared pinned model visible with a gone status", async () => {
     const tmp = await tmpdir()
     const payload = { current: providersPayload({ withLong: false }) }

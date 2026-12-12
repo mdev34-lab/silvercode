@@ -81,6 +81,10 @@ export function DialogModel(props: { providerID?: string }) {
         if (!provider || !model) {
           if (category !== "Pinned") return []
           const status = "● gone"
+          // The provider name trails the title inline (muted), never in the
+          // right-aligned description column: that column switches the row
+          // into the two-column layout and shifts the name 3 columns right
+          // of every other pinned row.
           const description = item.providerName
           return [
             {
@@ -88,7 +92,6 @@ export function DialogModel(props: { providerID?: string }) {
               value: { providerID: item.providerID, modelID: item.modelID },
               title: item.name ?? item.modelID,
               description,
-              descriptionAlign: description ? ("right" as const) : undefined,
               category,
               titleWidth: titleWidthFor(description, status),
               footer: <span style={{ fg: theme.error }}>{status}</span>,
