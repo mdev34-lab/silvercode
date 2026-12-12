@@ -379,6 +379,14 @@ function ApiMethod(props: ApiMethodProps) {
               </text>
             </box>
           ),
+          freeai: (
+            <box gap={1}>
+              <text fg={theme.textMuted}>FreeAI routes requests to free models.</text>
+              <text fg={theme.text}>
+                Create an API key at <span style={{ fg: theme.primary }}>https://www.freeai.com/settings/api</span>
+              </text>
+            </box>
+          ),
           "opencode-go": (
             <box gap={1}>
               <text fg={theme.textMuted}>

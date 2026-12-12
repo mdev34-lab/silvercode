@@ -2089,6 +2089,9 @@ export type Model = {
   }
   name: string
   family?: string
+  metadata?: {
+    [key: string]: unknown
+  }
   capabilities: {
     temperature: boolean
     reasoning: boolean

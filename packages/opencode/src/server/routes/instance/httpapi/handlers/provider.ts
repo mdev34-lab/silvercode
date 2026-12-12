@@ -1,3 +1,4 @@
+import { providerInfo as freeAIProviderInfo, FREEAI_PROVIDER_ID } from "@/provider/freeai"
 import { ProviderAuth } from "@/provider/auth"
 import { Config } from "@/config/config"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
@@ -63,6 +64,7 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
         [QWEN_WEB_PROVIDER_ID]: qwenWebProviderInfo,
         [TOKENHARBOR_PROVIDER_ID]: tokenHarborProviderInfo,
         [POLLINATIONS_PROVIDER_ID]: pollinationsProviderInfo,
+        [FREEAI_PROVIDER_ID]: freeAIProviderInfo,
       }
       const allowedBuiltins = Object.fromEntries(
         Object.entries(builtins)
@@ -70,8 +72,8 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
           .map(([id, info]) => [id, info()]),
       )
       const providers = Object.assign(
-        allowedBuiltins,
         mapValues(filtered, (item) => Provider.fromModelsDevProvider(item)),
+        allowedBuiltins,
         connected,
       )
       return {

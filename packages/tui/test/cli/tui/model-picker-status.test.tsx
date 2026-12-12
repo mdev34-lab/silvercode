@@ -17,7 +17,7 @@ import { EditorContextProvider } from "../../../src/context/editor"
 import { EpilogueProvider } from "../../../src/context/epilogue"
 import { ExitProvider } from "../../../src/context/exit"
 import { KVProvider } from "../../../src/context/kv"
-import { LocalProvider } from "../../../src/context/local"
+import { LocalProvider, useLocal } from "../../../src/context/local"
 import { LocationProvider } from "../../../src/context/location"
 import { PermissionProvider } from "../../../src/context/permission"
 import { ProjectProvider } from "../../../src/context/project"
@@ -149,7 +149,26 @@ const providersPayload = {
   default: {},
 }
 
-function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error"> = {}) {
+const freeaiProvider = {
+  id: "freeai",
+  name: "FreeAI",
+  source: "env",
+  env: ["FREEAI_API_KEY"],
+  options: {},
+  models: Object.fromEntries(
+    [
+      ["auto/coding:free", "Auto coding"],
+      ["auto/chat:free", "Auto fast"],
+      ["auto/reasoning:free", "Auto reasoning"],
+      ["namespace/named:free", "Named model"],
+    ].map(([id, name]) => [
+      id,
+      { ...testModel({ id, name, input: 0, output: 0, context: 4096 }), providerID: "freeai" },
+    ]),
+  ),
+}
+
+function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error"> = {}, includeFreeAI = false) {
   const events = createEventSource()
   const calls = createFetch((url, request) => {
     if (url.pathname === "/provider/probe" && request.body) {
@@ -157,8 +176,14 @@ function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error">
       return json({ outcome: probes[body.modelID] ?? "ok" })
     }
     if (url.pathname === "/config") return json({})
-    if (url.pathname === "/config/providers") return json(providersPayload)
-    if (url.pathname === "/agent") return json([])
+    if (url.pathname === "/config/providers")
+      return json(
+        includeFreeAI
+          ? { ...providersPayload, providers: [...providersPayload.providers, freeaiProvider] }
+          : providersPayload,
+      )
+    if (url.pathname === "/agent")
+      return json(includeFreeAI ? [{ name: "build", mode: "primary", permission: {}, options: {} }] : [])
     if (url.pathname === "/api/agent")
       return json({ location: { directory, project: { id: "proj_test", directory } }, data: [] })
     if (url.pathname === "/session") return json([])
@@ -170,6 +195,7 @@ function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error">
 type Harness = {
   app: Setup
   dialog: ReturnType<typeof useDialog>
+  local: ReturnType<typeof useLocal>
   dispose: () => Promise<void>
 }
 
@@ -180,6 +206,7 @@ async function mountModelDialog(
     favorite?: { providerID: string; modelID: string }[]
     recent?: { providerID: string; modelID: string }[]
     probes?: Record<string, "ok" | "transient" | "error">
+    includeFreeAI?: boolean
   } = {},
 ): Promise<Harness> {
   const tmp = await tmpdir()
@@ -197,9 +224,9 @@ async function mountModelDialog(
       coupled: {},
     }),
   )
-  const { events, fetch } = createHarnessFetch(seed.probes)
+  const { events, fetch } = createHarnessFetch(seed.probes, seed.includeFreeAI)
   const config = createTuiResolvedConfig({})
-  let captured: Pick<Harness, "dialog"> | undefined
+  let captured: Pick<Harness, "dialog" | "local"> | undefined
   let done!: () => void
   const ready = new Promise<void>((resolve) => {
     done = resolve
@@ -207,8 +234,9 @@ async function mountModelDialog(
 
   function Capture() {
     const dialog = useDialog()
+    const local = useLocal()
     onMount(() => {
-      captured = { dialog }
+      captured = { dialog, local }
       done()
     })
     return null
@@ -285,6 +313,7 @@ async function mountModelDialog(
   return {
     app,
     dialog: captured.dialog,
+    local: captured.local,
     async dispose() {
       app.renderer.destroy()
       await tmp[Symbol.asyncDispose]()
@@ -413,6 +442,54 @@ describe("model picker status cell", () => {
       await harness?.dispose()
     }
   }, 30_000)
+
+  test("shows Free for each discovered FreeAI route and named model", async () => {
+    const harness = await mountModelDialog(100, 40, { favorite: [], includeFreeAI: true })
+    try {
+      harness.dialog.replace(() => <DialogModel providerID="freeai" />)
+      const frame = await waitFor(harness.app, () => {
+        const text = harness.app.captureCharFrame()
+        return text.includes("Auto reasoning") && text.includes("Named model") ? text : undefined
+      })
+      for (const name of ["Auto coding", "Auto fast", "Auto reasoning", "Named model"]) {
+        expect(rowOf(frame, name).trimEnd()).toMatch(/Free$/)
+      }
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("selects the exact namespaced FreeAI model ID", async () => {
+    const harness = await mountModelDialog(100, 40, { favorite: [], includeFreeAI: true })
+    try {
+      harness.dialog.replace(() => <DialogModel providerID="freeai" />)
+      await waitFor(harness.app, () => (harness.app.captureCharFrame().includes("Named model") ? true : undefined))
+      await harness.app.mockInput.typeText("Named model")
+      await waitFor(harness.app, () => (harness.app.captureCharFrame().includes("Named model") ? true : undefined))
+      harness.app.mockInput.pressEnter()
+      await waitUntil(() => harness.local.model.current()?.modelID === "namespace/named:free")
+      expect(harness.local.model.current()).toEqual({ providerID: "freeai", modelID: "namespace/named:free" })
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("keeps Free visible next to the health status of pinned FreeAI models", async () => {
+    const harness = await mountModelDialog(100, 40, {
+      favorite: [{ providerID: "freeai", modelID: "auto/coding:free" }],
+      includeFreeAI: true,
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(harness.app, () => {
+        const text = harness.app.captureCharFrame()
+        return text.includes("Auto coding") && text.includes("● unknown Free") ? text : undefined
+      })
+      expect(rowOf(frame, "Auto coding").trimEnd()).toMatch(/● unknown Free$/)
+    } finally {
+      await harness.dispose()
+    }
+  })
 
   test("keeps the Pollinations Free tag visible when a long model name is truncated", async () => {
     const harness = await mountModelDialog(56, 40, { favorite: [] })

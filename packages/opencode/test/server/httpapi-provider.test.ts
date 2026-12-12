@@ -21,6 +21,21 @@ const projectOptions = { config: { formatter: false, lsp: false } }
 const providerID = "test-oauth-parity"
 const oauthURL = "https://example.com/oauth"
 const oauthInstructions = "Finish OAuth"
+const freeaiServer = Bun.serve({
+  port: 0,
+  fetch(request) {
+    if (request.method !== "GET" || new URL(request.url).pathname !== "/api/v1/models")
+      return new Response("missing", { status: 404 })
+    if (request.headers.get("authorization") !== "Bearer http-test")
+      return new Response("unauthorized", { status: 401 })
+    return Response.json({
+      data: [
+        { id: "auto/coding:free" },
+        { id: "vendor/named:free", name: "Named", owned_by: "vendor", category: "coding" },
+      ],
+    })
+  },
+})
 
 function providerListHasFetch(list: unknown) {
   if (!Array.isArray(list)) return false
@@ -414,10 +429,43 @@ describe("provider HttpApi", () => {
       expect(isRecord(tokenharbor)).toBe(true)
       expect(isRecord(tokenharbor) && tokenharbor.name).toBe("Token Harbor")
       expect(isRecord(providerByID(body, "all", "qwen-web"))).toBe(true)
+      const freeai = providerByID(body, "all", "freeai")
+      expect(isRecord(freeai) && freeai.name).toBe("FreeAI")
+      expect(isRecord(freeai) && freeai.env).toEqual(["FREEAI_API_KEY"])
       const pollinations = providerByID(body, "all", "pollinations")
       expect(isRecord(pollinations) && pollinations.name).toBe("Pollinations")
     }),
     projectOptions,
+  )
+
+  it.instance(
+    "returns connected FreeAI discovery results over HTTP",
+    Effect.gen(function* () {
+      const directory = (yield* TestInstance).directory
+      const response = yield* request("/provider", { headers: { "x-opencode-directory": directory } })
+      expect(response.status).toBe(200)
+      const body = yield* response.json
+      const freeai = providerByID(body, "all", "freeai")
+      expect(isRecord(freeai)).toBe(true)
+      expect(isRecord(freeai) && isRecord(freeai.models) && Object.keys(freeai.models)).toEqual([
+        "auto/coding:free",
+        "vendor/named:free",
+      ])
+      if (!isRecord(freeai) || !isRecord(freeai.models)) throw new Error("missing FreeAI models")
+      const named = freeai.models["vendor/named:free"]
+      expect(isRecord(named) && isRecord(named.metadata) && named.metadata.owned_by).toBe("vendor")
+      expect(isRecord(named) && isRecord(named.metadata) && named.metadata.category).toBe("coding")
+      expect(isRecord(body) && Array.isArray(body.connected) && body.connected.includes("freeai")).toBe(true)
+    }),
+    {
+      config: () => ({
+        formatter: false,
+        lsp: false,
+        provider: {
+          freeai: { options: { baseURL: `http://localhost:${freeaiServer.port}/api/v1`, apiKey: "http-test" } },
+        },
+      }),
+    },
   )
 
   it.instance(
@@ -430,7 +478,8 @@ describe("provider HttpApi", () => {
       expect(response.status).toBe(200)
       const body = yield* response.json
       expect(providerByID(body, "all", "tokenharbor")).toBeUndefined()
+      expect(providerByID(body, "all", "freeai")).toBeUndefined()
     }),
-    { config: { disabled_providers: ["tokenharbor"], formatter: false, lsp: false } },
+    { config: { disabled_providers: ["tokenharbor", "freeai"], formatter: false, lsp: false } },
   )
 })
