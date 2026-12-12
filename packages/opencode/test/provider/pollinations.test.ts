@@ -301,8 +301,8 @@ describe("pollinations model list", () => {
     expect(await discoverModels(undefined, undefined, ok)).toEqual({})
     const denied = async () => new Response("{}", { status: 401 })
     expect(await discoverModels("bad", undefined, denied)).toBeUndefined()
-    const malformed = (async () => Response.json({ error: "invalid listing" })) as typeof fetch
-    const empty = (async () => Response.json({ data: [] })) as typeof fetch
+    const malformed = async () => Response.json({ error: "invalid listing" })
+    const empty = async () => Response.json({ data: [] })
     expect(await discoverModels("key", undefined, malformed)).toBeUndefined()
     expect(await discoverModels("key", undefined, empty)).toEqual({})
   })

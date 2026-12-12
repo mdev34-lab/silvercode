@@ -112,7 +112,7 @@ export function toModel(entry: ModelEntry): Model {
 export async function discoverModels(
   apiKey: string | undefined,
   baseURL = TOKENHARBOR_BASE_URL,
-  fetcher: typeof fetch = fetch,
+  fetcher: (input: string, init?: RequestInit) => Promise<Response> = fetch,
 ): Promise<Record<string, Model> | undefined> {
   if (!apiKey) return {}
   const response = await fetcher(`${baseURL.replace(/\/+$/, "")}/models`, {

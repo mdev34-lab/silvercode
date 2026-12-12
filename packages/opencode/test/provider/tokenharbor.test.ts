@@ -46,17 +46,17 @@ describe("tokenharbor model list", () => {
 
   test("discovery sends the key and distinguishes a failed lookup from an empty catalog", async () => {
     const calls: { url: string; auth: string | null }[] = []
-    const ok = (async (url: any, init: any) => {
-      calls.push({ url: String(url), auth: new Headers(init.headers).get("authorization") })
+    const ok = async (url: string, init?: RequestInit) => {
+      calls.push({ url: url, auth: new Headers(init?.headers).get("authorization") })
       return Response.json({ data: [{ id: "m1" }] })
-    }) as unknown as typeof fetch
+    }
     expect(Object.keys((await discoverModels("thk_x", "https://tokenharbor.ai/v1/", ok)) ?? {})).toEqual(["m1"])
     expect(calls).toEqual([{ url: "https://tokenharbor.ai/v1/models", auth: "Bearer thk_x" }])
     expect(await discoverModels(undefined, undefined, ok)).toEqual({})
-    const denied = (async () => new Response("{}", { status: 401 })) as unknown as typeof fetch
+    const denied = async () => new Response("{}", { status: 401 })
     expect(await discoverModels("bad", undefined, denied)).toBeUndefined()
-    const malformed = (async () => Response.json({ error: "invalid listing" })) as typeof fetch
-    const empty = (async () => Response.json({ data: [] })) as typeof fetch
+    const malformed = async () => Response.json({ error: "invalid listing" })
+    const empty = async () => Response.json({ data: [] })
     expect(await discoverModels("key", undefined, malformed)).toBeUndefined()
     expect(await discoverModels("key", undefined, empty)).toEqual({})
   })
