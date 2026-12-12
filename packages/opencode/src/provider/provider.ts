@@ -158,7 +158,8 @@ const BUNDLED_PROVIDERS: Record<string, () => Promise<(opts: any) => BundledSDK>
 
 type CustomModelLoader = (sdk: any, modelID: string, options?: Record<string, any>, model?: Model) => Promise<any>
 type CustomVarsLoader = (options: Record<string, any>) => Record<string, string>
-type CustomDiscoverModels = () => Promise<Record<string, Model>>
+// Undefined means discovery did not return a usable listing, not an empty listing.
+type CustomDiscoverModels = () => Promise<Record<string, Model> | undefined>
 type CustomLoader = (provider: Info) => Effect.Effect<{
   autoload: boolean
   getModel?: CustomModelLoader
@@ -696,7 +697,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
             featureFlags,
           })
         },
-        async discoverModels(): Promise<Record<string, Model>> {
+        async discoverModels(): Promise<Record<string, Model> | undefined> {
           if (!apiKey) {
             return {}
           }
@@ -758,8 +759,8 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
             }
 
             return models
-          } catch (e) {
-            return {}
+          } catch {
+            return undefined
           }
         },
       }
@@ -1442,6 +1443,7 @@ export type ListResult = Types.DeepMutable<Schema.Schema.Type<typeof ListResult>
 export const ConfigProvidersResult = Schema.Struct({
   providers: Schema.Array(Info),
   default: DefaultModelIDs,
+  discoveryFailed: optional(Schema.Array(Schema.String)),
 })
 export type ConfigProvidersResult = Types.DeepMutable<Schema.Schema.Type<typeof ConfigProvidersResult>>
 
@@ -1526,6 +1528,7 @@ export type Error = ModelNotFoundError | InitError | NoProvidersError | NoModels
 
 export interface Interface {
   readonly list: () => Effect.Effect<Record<ProviderV2.ID, Info>>
+  readonly configProviders: () => Effect.Effect<ConfigProvidersResult>
   readonly getProvider: (providerID: ProviderV2.ID) => Effect.Effect<Info>
   readonly getModel: (providerID: ProviderV2.ID, modelID: ModelV2.ID) => Effect.Effect<Model, ModelNotFoundError>
   readonly getLanguage: (model: Model) => Effect.Effect<LanguageModelV3, ModelNotFoundError>
@@ -1541,6 +1544,7 @@ interface State {
   models: Map<string, LanguageModelV3>
   providers: Record<ProviderV2.ID, Info>
   catalog: Record<ProviderV2.ID, Info>
+  discoveryFailed: string[]
   sdk: Map<string, BundledSDK>
   modelLoaders: Record<string, CustomModelLoader>
   varsLoaders: Record<string, CustomVarsLoader>
@@ -1987,18 +1991,25 @@ const layer = Layer.effect(
           mergeProvider(providerID, partial)
         }
 
+        const discoveryFailed: string[] = []
         for (const [id, discover] of Object.entries(discoveryLoaders)) {
           const providerID = ProviderV2.ID.make(id)
           if (!providers[providerID] || !isProviderAllowed(providerID)) continue
           yield* Effect.promise(async () => {
             try {
               const discovered = await discover()
+              if (!discovered) {
+                discoveryFailed.push(id)
+                return
+              }
               for (const [modelID, model] of Object.entries(discovered)) {
                 if (!providers[providerID].models[modelID]) {
                   providers[providerID].models[modelID] = model
                 }
               }
-            } catch (e) {}
+            } catch {
+              discoveryFailed.push(id)
+            }
           })
         }
 
@@ -2056,6 +2067,7 @@ const layer = Layer.effect(
           models: languages,
           providers,
           catalog,
+          discoveryFailed,
           sdk,
           modelLoaders,
           varsLoaders,
@@ -2064,6 +2076,13 @@ const layer = Layer.effect(
     )
 
     const list = Effect.fn("Provider.list")(() => InstanceState.use(state, (s) => s.providers))
+    const configProviders = Effect.fn("Provider.configProviders")(() =>
+      InstanceState.use(state, ({ providers, discoveryFailed }) => ({
+        providers: Object.values(providers).map(toPublicInfo),
+        default: defaultModelIDs(providers),
+        ...(discoveryFailed.length ? { discoveryFailed } : {}),
+      })),
+    )
 
     async function resolveSDK(model: Model, s: State, envs: Record<string, string | undefined>) {
       try {
@@ -2374,7 +2393,7 @@ const layer = Layer.effect(
       }
     })
 
-    return Service.of({ list, getProvider, getModel, getLanguage, closest, getSmallModel, defaultModel })
+    return Service.of({ list, configProviders, getProvider, getModel, getLanguage, closest, getSmallModel, defaultModel })
   }),
 )
 

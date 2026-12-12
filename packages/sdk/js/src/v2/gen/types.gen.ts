@@ -7620,6 +7620,7 @@ export type ConfigProvidersResponses = {
     default: {
       [key: string]: string
     }
+    discoveryFailed?: Array<string>
   }
 }
 

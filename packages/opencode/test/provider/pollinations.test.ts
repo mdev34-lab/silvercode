@@ -288,18 +288,22 @@ describe("pollinations model list", () => {
     expect(parseModelList([gpt])).toEqual([])
   })
 
-  test("discovery sends the key to /v1/models and skips without one or on failure", async () => {
+  test("discovery sends the key to /v1/models and distinguishes a failed lookup from an empty catalog", async () => {
     const calls: { url: string; auth: string | null }[] = []
     const ok = async (url: string, init?: RequestInit) => {
       calls.push({ url, auth: new Headers(init?.headers).get("authorization") })
       return Response.json({ object: "list", data: [gpt] })
     }
-    expect(Object.keys(await discoverModels("sk_x", "https://gen.pollinations.ai/v1/", ok))).toEqual([
+    expect(Object.keys((await discoverModels("sk_x", "https://gen.pollinations.ai/v1/", ok)) ?? {})).toEqual([
       "openai/gpt-5.4-nano",
     ])
     expect(calls).toEqual([{ url: "https://gen.pollinations.ai/v1/models", auth: "Bearer sk_x" }])
     expect(await discoverModels(undefined, undefined, ok)).toEqual({})
     const denied = async () => new Response("{}", { status: 401 })
-    expect(await discoverModels("bad", undefined, denied)).toEqual({})
+    expect(await discoverModels("bad", undefined, denied)).toBeUndefined()
+    const malformed = async () => Response.json({ error: "invalid listing" })
+    const empty = async () => Response.json({ data: [] })
+    expect(await discoverModels("key", undefined, malformed)).toBeUndefined()
+    expect(await discoverModels("key", undefined, empty)).toEqual({})
   })
 })

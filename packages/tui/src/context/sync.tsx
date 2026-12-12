@@ -86,6 +86,7 @@ export const {
     const [store, setStore] = createStore<{
       status: "loading" | "partial" | "complete"
       provider: Provider[]
+      provider_discovery_failed: string[]
       provider_default: Record<string, string>
       provider_next: ProviderListResponse
       console_state: ConsoleState
@@ -148,6 +149,7 @@ export const {
       question: {},
       command: [],
       provider: [],
+      provider_discovery_failed: [],
       provider_default: {},
       session: [],
       session_status: {},
@@ -567,6 +569,7 @@ export const {
 
             batch(() => {
               setStore("provider", reconcile(providers.providers))
+              setStore("provider_discovery_failed", reconcile(providers.discoveryFailed ?? []))
               setStore("provider_default", reconcile(providers.default))
               setStore("provider_next", reconcile(providerList))
               setStore("capabilities", "backgroundSubagents", capabilities?.backgroundSubagents === true)
