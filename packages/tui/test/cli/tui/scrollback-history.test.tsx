@@ -329,7 +329,8 @@ describe("bounded mount and on-demand older history (#815)", () => {
             return undefined
           }
           if (!broken) return undefined
-          return fail()
+          if (name === "server error") return json({ message: "unavailable" }, { status: 500 })
+          throw new Error("socket closed")
         },
       })
       await waitFor(app, () => (sync.data.message[SESSION.id]?.length === PAGE ? true : undefined))
@@ -386,13 +387,10 @@ describe("bounded mount and on-demand older history (#815)", () => {
     await painted(app, `${MARKER}001`)
   })
 
-  for (const [name, fail] of Object.entries({
-    "server error": () => json({ message: "unavailable" }, { status: 500 }),
-    "network error": (): Response => {
-      throw new Error("socket closed")
-    },
-  })) {
-    test(`a ${name} on the mount read is reported and the next visit loads the history`, async () => {
+  for (const mode of ["server error", "network error", "new scroll anchor", "new session"] as const) {
+    const name = mode === "server error" ? "server error" : "network error"
+    const suffix = mode === name ? "" : ` (${mode})`
+    test(`a ${name} on the mount read is reported and the next visit loads the history${suffix}`, async () => {
       // The mounted route, not the store alone: the user who opens a session
       // whose read failed must see why the timeline is empty, and coming back
       // to the session must load it (the read is retried because nothing was
@@ -444,10 +442,36 @@ describe("bounded mount and on-demand older history (#815)", () => {
       expect(occurrences(app.captureCharFrame(), "Failed to load messages")).toBeLessThanOrEqual(1)
 
       // And the recovered session still reaches its real oldest message.
+      const box = scrollBoxOf(app)
+      const scrollTo = box.scrollTo.bind(box)
+      let delayedLayout = false
+      if (name === "network error") {
+        box.scrollTo = (position) => {
+          if (position !== 0 || delayedLayout) return scrollTo(position)
+          delayedLayout = true
+          // Hold the old, non-scrollable geometry until the next frame.
+          box.verticalScrollBar.scrollSize = box.viewport.height
+          scrollTo(position)
+          app.renderer.requestAnimationFrame(() => {
+            box.recalculateBarProps()
+            if (mode === "new scroll anchor") keymap().dispatchCommand("session.last")
+            if (mode === "new session") navigate(other.id)
+          })
+        }
+      }
       keymap().dispatchCommand("session.first")
       await waitFor(app, () => (sync.session.hasOlder(SESSION.id) === false ? true : undefined))
       expect(sync.data.message[SESSION.id]?.length).toBe(150)
-      await painted(app, `${MARKER}001`)
+      if (name === "network error") expect(delayedLayout).toBe(true)
+      if (mode === "new scroll anchor" || mode === "new session") {
+        // Let both deferred frames run before checking the newer user action.
+        await settle(app)
+        await settle(app)
+        await painted(app, mode === "new session" ? "OTHER-SESSION" : `${MARKER}150`)
+        expect(app.captureCharFrame()).not.toContain(`${MARKER}001`)
+      } else {
+        await painted(app, `${MARKER}001`)
+      }
     })
   }
 

@@ -474,6 +474,10 @@ export function Session() {
   // schedule time and stop at the first stale frame (same guard as the
   // diff-viewer's scroll restore).
   let anchorGeneration = 0
+  let scrollIntent = 0
+  const cancelDeferredFirst = () => {
+    scrollIntent++
+  }
   onCleanup(() => {
     anchorGeneration++
   })
@@ -606,6 +610,7 @@ export function Session() {
 
   // Helper: Scroll to message in direction or fallback to page scroll
   const scrollToMessage = (direction: "next" | "prev", dialog: ReturnType<typeof useDialog>) => {
+    cancelDeferredFirst()
     const targetID = findNextVisibleMessage(direction)
 
     if (!targetID) {
@@ -984,6 +989,7 @@ export function Session() {
       category: "Session",
       hidden: true,
       run: () => {
+        cancelDeferredFirst()
         scroll.scrollBy(-scroll.height / 2)
         dialog.clear()
       },
@@ -994,6 +1000,7 @@ export function Session() {
       category: "Session",
       hidden: true,
       run: () => {
+        cancelDeferredFirst()
         scroll.scrollBy(scroll.height / 2)
         dialog.clear()
       },
@@ -1004,6 +1011,7 @@ export function Session() {
       category: "Session",
       hidden: true,
       run: () => {
+        cancelDeferredFirst()
         scroll.scrollBy(-1)
         dialog.clear()
       },
@@ -1014,6 +1022,7 @@ export function Session() {
       category: "Session",
       hidden: true,
       run: () => {
+        cancelDeferredFirst()
         scroll.scrollBy(1)
         dialog.clear()
       },
@@ -1024,6 +1033,7 @@ export function Session() {
       category: "Session",
       hidden: true,
       run: () => {
+        cancelDeferredFirst()
         scroll.scrollBy(-scroll.height / 4)
         dialog.clear()
       },
@@ -1034,6 +1044,7 @@ export function Session() {
       category: "Session",
       hidden: true,
       run: () => {
+        cancelDeferredFirst()
         scroll.scrollBy(scroll.height / 4)
         dialog.clear()
       },
@@ -1048,11 +1059,14 @@ export function Session() {
         // one the mount window loaded: drain every remaining page first. A
         // prefetch that is already in flight is awaited through `loadOlder`
         // instead of reading as "nothing older".
+        const intent = ++scrollIntent
+        const sessionID = route.sessionID
         void (async () => {
           let cursor: string | undefined
           try {
             for (;;) {
-              if (!sync.session.hasOlder(route.sessionID)) break
+              if (intent !== scrollIntent || sessionID !== route.sessionID) return
+              if (!sync.session.hasOlder(sessionID)) break
               const page = await loadOlder(false)
               // A page that adds nothing but moves the cursor is still progress:
               // its rows were already loaded or were removed live. Only no rows
@@ -1070,8 +1084,28 @@ export function Session() {
           // An anchor restore scheduled by the page that was in flight would
           // land after this scroll and pull the reader off the first message;
           // an explicit jump to the top wins over pending restores.
-          anchorGeneration++
-          if (scroll && !scroll.isDestroyed) scroll.scrollTo(0)
+          if (intent !== scrollIntent || sessionID !== route.sessionID) return
+          const generation = ++anchorGeneration
+          const box = scroll
+          if (!box || box.isDestroyed) return
+          box.scrollTo(0)
+          // A stale layout can still report no scroll range. In that state
+          // OpenTUI cannot register the explicit jump as manual scrolling.
+          if (box.scrollHeight <= box.viewport.height + 1) {
+            renderer.requestAnimationFrame(() => {
+              renderer.requestAnimationFrame(() => {
+                if (
+                  intent !== scrollIntent ||
+                  sessionID !== route.sessionID ||
+                  generation !== anchorGeneration ||
+                  scroll !== box ||
+                  box.isDestroyed
+                )
+                  return
+                box.scrollTo(0)
+              })
+            })
+          }
         })()
         dialog.clear()
       },
@@ -1082,6 +1116,7 @@ export function Session() {
       category: "Session",
       hidden: true,
       run: () => {
+        cancelDeferredFirst()
         scroll.scrollTo(scroll.scrollHeight)
         dialog.clear()
       },
@@ -1092,6 +1127,7 @@ export function Session() {
       category: "Session",
       hidden: true,
       run: () => {
+        cancelDeferredFirst()
         const messages = sync.data.message[route.sessionID]
         if (!messages || !messages.length) return
 
@@ -1491,6 +1527,8 @@ export function Session() {
                     foregroundColor: theme.border,
                   },
                 }}
+                onMouseScroll={cancelDeferredFirst}
+                onMouseDown={cancelDeferredFirst}
                 stickyScroll={true}
                 stickyStart="bottom"
                 flexGrow={1}
@@ -1605,7 +1643,10 @@ export function Session() {
                     paddingLeft={1}
                     paddingRight={1}
                     backgroundColor={theme.backgroundElement}
-                    onMouseUp={() => scroll.scrollTo(scroll.scrollHeight)}
+                    onMouseUp={() => {
+                      cancelDeferredFirst()
+                      scroll.scrollTo(scroll.scrollHeight)
+                    }}
                   >
                     <text fg={theme.text} wrapMode="none">
                       ↓ Jump to latest
