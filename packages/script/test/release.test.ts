@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { pathToFileURL } from "node:url"
 import path from "node:path"
 import { describe, expect, test } from "bun:test"
 import {
@@ -240,14 +243,17 @@ describe("release vs development versions", () => {
   })
 })
 
-const probe = async (extra: Record<string, string> = {}) => {
+const probe = async (extra: Record<string, string> = {}, cwd = repoRoot) => {
+  // Resolve the production module independently of the Git checkout it inspects.
+  const moduleSpecifier =
+    cwd === repoRoot ? "@opencode-ai/script" : pathToFileURL(path.join(import.meta.dir, "../src/index.ts")).href
   const proc = Bun.spawn(
     [
       "bun",
       "-e",
-      'const { Script } = await import("@opencode-ai/script"); console.log("PROBE " + JSON.stringify({ channel: Script.channel, version: Script.version, packageVersion: Script.packageVersion, preview: Script.preview, release: Script.release }))',
+      `const { Script } = await import(${JSON.stringify(moduleSpecifier)}); console.log("PROBE " + JSON.stringify({ channel: Script.channel, version: Script.version, packageVersion: Script.packageVersion, preview: Script.preview, release: Script.release }))`,
     ],
-    { cwd: repoRoot, stdout: "pipe", stderr: "pipe", env: cleanEnv(extra) },
+    { cwd, stdout: "pipe", stderr: "pipe", env: cleanEnv(extra) },
   )
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -415,24 +421,39 @@ describe("release scripts", () => {
 
 })
 
-describe("implicit release builds from a tag checkout", () => {
-  // Tag setup/teardown on the real checkout goes through the shared diagnostic
-  // runner, so a git fault here names its exit code, signal, spawn error and
-  // stderr instead of throwing a bare `... failed:` with empty stderr (#286).
-  const gitRoot = (...args: string[]) => git(repoRoot, ...args)
-  // The clean-tree assertions only hold in a clean checkout (CI); a developer
-  // with uncommitted changes exercises the dirty-marking test instead.
-  const rootDirty =
-    Bun.spawnSync(["git", "status", "--porcelain", "--untracked-files=no"], {
-      cwd: repoRoot,
-      stdout: "pipe",
-    }).stdout.toString().trim() !== ""
+// Give each tag scenario its own Git state. Other Turbo tasks can rewrite
+// tracked generated files in the CI checkout while the release probe runs.
+async function withTagCheckout(tag: string, run: (cwd: string, trackedFile: string) => Promise<void>) {
+  const cwd = await mkdtemp(path.join(tmpdir(), "silvercode-release-tag-"))
+  try {
+    const trackedFile = path.join(cwd, "tracked.txt")
+    await Bun.write(trackedFile, "clean\n")
+    git(cwd, "init", "--quiet")
+    git(cwd, "add", "tracked.txt")
+    git(
+      cwd,
+      "-c",
+      "user.name=Release Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--quiet",
+      "-m",
+      "Fixture",
+    )
+    git(cwd, "-c", "tag.gpgSign=false", "tag", tag, "HEAD")
+    await run(cwd, trackedFile)
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
+}
 
-  test.skipIf(rootDirty)("a matching tag at HEAD is a release build reporting the package version", async () => {
-    const tag = tagForVersion(packageVersion)
-    gitRoot("tag", tag, "HEAD")
-    try {
-      const { exitCode, result } = await probe({})
+describe("implicit release builds from a tag checkout", () => {
+  test("a matching tag at HEAD is a release build reporting the package version", async () => {
+    await withTagCheckout(tagForVersion(packageVersion), async (cwd) => {
+      const { exitCode, result } = await probe({}, cwd)
       expect(exitCode).toBe(0)
       expect(result).toEqual({
         channel: "latest",
@@ -441,20 +462,14 @@ describe("implicit release builds from a tag checkout", () => {
         preview: false,
         release: false,
       })
-    } finally {
-      gitRoot("tag", "-d", tag)
-    }
+    })
   }, 120_000)
 
   test("a dirty checkout of a tag is marked as modified and can never publish", async () => {
-    const tag = tagForVersion(packageVersion)
-    gitRoot("tag", tag, "HEAD")
-    const docFile = path.join(repoRoot, "docs", "releasing.md")
-    const before = await Bun.file(docFile).text()
-    try {
-      await Bun.write(docFile, `${before}\n`)
+    await withTagCheckout(tagForVersion(packageVersion), async (cwd, trackedFile) => {
+      await Bun.write(trackedFile, "modified\n")
 
-      const dirty = await probe({})
+      const dirty = await probe({}, cwd)
       expect(dirty.exitCode).toBe(0)
       expect(dirty.result?.channel).toBe("latest")
       expect(dirty.result?.release).toBe(false)
@@ -462,43 +477,29 @@ describe("implicit release builds from a tag checkout", () => {
       expect(String(dirty.result?.version)).toMatch(new RegExp(`^${escaped}\\+[0-9a-f]{7}\\.dirty$`))
 
       // The release guard still refuses to publish the marked build.
-      const publish = await probe({ ALPHACODE_RELEASE: "1" })
+      const publish = await probe({ ALPHACODE_RELEASE: "1" }, cwd)
       expect(publish.exitCode).not.toBe(0)
       expect(publish.stderr).toContain("Release version validation failed")
-    } finally {
-      await Bun.write(docFile, before)
-      gitRoot("tag", "-d", tag)
-    }
+    })
   }, 120_000)
 
   test("a mismatched tag at HEAD fails instead of silently adopting release semantics", async () => {
-    const tag = tagForVersion(otherVersion)
-    gitRoot("tag", tag, "HEAD")
-    try {
-      const { exitCode, stderr } = await probe({})
+    await withTagCheckout(tagForVersion(otherVersion), async (cwd) => {
+      const { exitCode, stderr } = await probe({}, cwd)
       expect(exitCode).not.toBe(0)
       expect(stderr).toContain("Release version validation failed")
       expect(stderr).toContain("does not match root package.json version")
-    } finally {
-      gitRoot("tag", "-d", tag)
-    }
+    })
   }, 120_000)
 
   test("an explicit channel keeps its semantics on a dirty tag checkout", async () => {
-    const tag = tagForVersion(packageVersion)
-    gitRoot("tag", tag, "HEAD")
-    const docFile = path.join(repoRoot, "docs", "releasing.md")
-    const before = await Bun.file(docFile).text()
-    try {
-      await Bun.write(docFile, `${before}\n`)
-      const explicit = await probe({ ALPHACODE_CHANNEL: "latest" })
+    await withTagCheckout(tagForVersion(packageVersion), async (cwd, trackedFile) => {
+      await Bun.write(trackedFile, "modified\n")
+      const explicit = await probe({ ALPHACODE_CHANNEL: "latest" }, cwd)
       expect(explicit.exitCode).toBe(0)
       expect(explicit.result?.version).toBe(packageVersion)
       expect(explicit.result?.channel).toBe("latest")
-    } finally {
-      await Bun.write(docFile, before)
-      gitRoot("tag", "-d", tag)
-    }
+    })
   }, 120_000)
 })
 
