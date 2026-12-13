@@ -1,4 +1,4 @@
-import { afterAll, describe, expect } from "bun:test"
+import { describe, expect } from "bun:test"
 import { $ } from "bun"
 import fs from "fs/promises"
 import path from "path"
@@ -28,35 +28,14 @@ function abs(input: string) {
 
 const gitWorktree = ProjectCopy.StrategyID.make("git_worktree")
 
-let templateRepo: Awaited<ReturnType<typeof tmpdir>> | undefined
-
-afterAll(async () => {
-  const repo = templateRepo
-  templateRepo = undefined
-  if (repo) await repo[Symbol.asyncDispose]()
-})
-
-async function ensureTemplateGitDir() {
-  if (!templateRepo) {
-    const repo = await tmpdir()
-    try {
-      await $`git -c core.fsmonitor=false init --quiet`.cwd(repo.path).quiet()
-      await fs.appendFile(path.join(repo.path, ".git", "config"), TEST_GIT_CONFIG)
-      await $`git -c core.fsmonitor=false -c commit.gpgsign=false commit --quiet --allow-empty -m root`
-        .cwd(repo.path)
-        .quiet()
-    } catch (error) {
-      await repo[Symbol.asyncDispose]()
-      throw error
-    }
-    templateRepo = repo
-  }
-  return path.join(templateRepo.path, ".git")
-}
-
 async function initRepo(directory: string) {
-  const sourceGitDir = await ensureTemplateGitDir()
-  await fs.cp(sourceGitDir, path.join(directory, ".git"), { recursive: true })
+  // Initialize the repository inside this test's temp directory. Copying a
+  // shared .git tree can fail with ENOENT while walking its internal files.
+  await $`git -c core.fsmonitor=false init --quiet`.cwd(directory).quiet()
+  await fs.appendFile(path.join(directory, ".git", "config"), TEST_GIT_CONFIG)
+  await $`git -c core.fsmonitor=false -c commit.gpgsign=false commit --quiet --allow-empty -m root`
+    .cwd(directory)
+    .quiet()
 }
 
 function setup() {
