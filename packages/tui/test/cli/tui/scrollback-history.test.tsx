@@ -329,8 +329,7 @@ describe("bounded mount and on-demand older history (#815)", () => {
             return undefined
           }
           if (!broken) return undefined
-          if (name === "server error") return json({ message: "unavailable" }, { status: 500 })
-          throw new Error("socket closed")
+          return fail()
         },
       })
       await waitFor(app, () => (sync.data.message[SESSION.id]?.length === PAGE ? true : undefined))
@@ -412,7 +411,8 @@ describe("bounded mount and on-demand older history (#815)", () => {
           if (request.method !== "GET" || request.pathname !== `/session/${SESSION.id}/message`) return undefined
           reads++
           if (!broken) return undefined
-          return fail()
+          if (name === "server error") return json({ message: "unavailable" }, { status: 500 })
+          throw new Error("socket closed")
         },
       })
 
@@ -453,7 +453,7 @@ describe("bounded mount and on-demand older history (#815)", () => {
           box.verticalScrollBar.scrollSize = box.viewport.height
           scrollTo(position)
           app.renderer.requestAnimationFrame(() => {
-            box.recalculateBarProps()
+            box.verticalScrollBar.scrollSize = box.content.height
             if (mode === "new scroll anchor") keymap().dispatchCommand("session.last")
             if (mode === "new session") navigate(other.id)
           })
