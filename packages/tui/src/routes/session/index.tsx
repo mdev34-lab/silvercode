@@ -625,9 +625,12 @@ export function Session() {
   }
 
   function toBottom() {
+    cancelDeferredFirst()
+    const intent = scrollIntent
+    const box = scroll
     setTimeout(() => {
-      if (!scroll || scroll.isDestroyed) return
-      scroll.scrollTo(scroll.scrollHeight)
+      if (intent !== scrollIntent || !box || box !== scroll || box.isDestroyed) return
+      box.scrollTo(box.scrollHeight)
     }, 50)
   }
 
@@ -742,7 +745,10 @@ export function Session() {
               const child = scroll.getChildren().find((child) => {
                 return child.id === messageID
               })
-              if (child) scroll.scrollBy(child.y - scroll.y - 1)
+              if (child) {
+                cancelDeferredFirst()
+                scroll.scrollBy(child.y - scroll.y - 1)
+              }
             }}
             sessionID={route.sessionID}
             setPrompt={(promptInfo) => prompt?.set(promptInfo)}
@@ -765,7 +771,10 @@ export function Session() {
               const child = scroll.getChildren().find((child) => {
                 return child.id === messageID
               })
-              if (child) scroll.scrollBy(child.y - scroll.y - 1)
+              if (child) {
+                cancelDeferredFirst()
+                scroll.scrollBy(child.y - scroll.y - 1)
+              }
             }}
             sessionID={route.sessionID}
           />
@@ -1092,19 +1101,25 @@ export function Session() {
           // A stale layout can still report no scroll range. In that state
           // OpenTUI cannot register the explicit jump as manual scrolling.
           if (box.scrollHeight <= box.viewport.height + 1) {
-            renderer.requestAnimationFrame(() => {
-              renderer.requestAnimationFrame(() => {
-                if (
-                  intent !== scrollIntent ||
-                  sessionID !== route.sessionID ||
-                  generation !== anchorGeneration ||
-                  scroll !== box ||
-                  box.isDestroyed
-                )
-                  return
+            // Wait for usable geometry rather than assuming it settles in two
+            // frames. Bound the work for a transcript that never overflows.
+            let remainingFrames = 8
+            const retry = () => {
+              if (
+                intent !== scrollIntent ||
+                sessionID !== route.sessionID ||
+                generation !== anchorGeneration ||
+                scroll !== box ||
+                box.isDestroyed
+              )
+                return
+              if (box.scrollHeight > box.viewport.height + 1) {
                 box.scrollTo(0)
-              })
-            })
+              } else if (--remainingFrames > 0) {
+                renderer.requestAnimationFrame(retry)
+              }
+            }
+            renderer.requestAnimationFrame(retry)
           }
         })()
         dialog.clear()
