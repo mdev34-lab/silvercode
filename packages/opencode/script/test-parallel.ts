@@ -1,5 +1,6 @@
 // Split only the Linux CI application suite. Preserve the ordinary invocation
 // (including its filters, reporter and timeout) everywhere else.
+import { readFileSync } from "node:fs"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -11,20 +12,44 @@ const args = process.argv.slice(2)
 const base = ["bun", "test", "--timeout", "30000", "--only-failures", "--reporter=junit"]
 
 // Keep heartbeats outside the observed processes, including focused local runs.
-function observe<T>(pid: number, prefix: string, wait: () => Promise<T>): Promise<T> {
+function observe<T>(pid: number, prefix: string, wait: () => Promise<T>, sidecar?: string): Promise<T> {
   if (!enabled || process.platform !== "linux") return wait()
   const snapshot = heartbeat(pid)
-  const sample = () => process.stderr.write(snapshot().map((line) => prefix + line + "\n").join(""))
+  let drained = 0
+  const drain = () => {
+    if (!sidecar) return
+    try {
+      const lines = readFileSync(sidecar, "utf8").split("\n").slice(0, -1)
+      for (const line of lines.slice(drained)) process.stderr.write(`${prefix}${line}\n`)
+      drained = lines.length
+    } catch {}
+  }
+  const sample = () => {
+    drain()
+    process.stderr.write(snapshot().map((line) => prefix + line + "\n").join(""))
+  }
   sample()
   const timer = setInterval(sample, 5000)
-  return wait().finally(() => clearInterval(timer))
+  return wait().finally(() => {
+    clearInterval(timer)
+    drain()
+  })
 }
 
 if (process.platform !== "linux" || Bun.env.CI !== "true" || args.length > 0) {
-  const proc = Bun.spawn([...base, "--reporter-outfile=junit.xml", ...args], {
-    stdio: ["inherit", "inherit", "inherit"],
-  })
-  process.exit(await observe(proc.pid, "", () => proc.exited))
+  const probeDir = enabled && process.platform === "linux" ? await mkdtemp(path.join(tmpdir(), "silvercode-acp-probe-")) : undefined
+  const sidecar = probeDir ? path.join(probeDir, "child-phases.log") : undefined
+  let status: number
+  try {
+    const proc = Bun.spawn([...base, "--reporter-outfile=junit.xml", ...args], {
+      stdio: ["inherit", "inherit", "inherit"],
+      ...(sidecar ? { env: { ...process.env, SILVERCODE_ACP_PROBE_FILE: sidecar } } : {}),
+    })
+    status = await observe(proc.pid, "", () => proc.exited, sidecar)
+  } finally {
+    if (probeDir) await rm(probeDir, { recursive: true, force: true })
+  }
+  process.exit(status)
 }
 
 // Never publish a previous run's artifact. Isolate shard output in a new temp
@@ -54,8 +79,10 @@ try {
   // would lose everything if the step hits its timeout.
   const runShard = async (i: number) => {
     const prefix = `[shard ${i + 1}] `
+    const sidecar = enabled ? path.join(directory, `acp-child-phases-${i + 1}.log`) : undefined
     const proc = Bun.spawn([...base, `--shard=${i + 1}/${shards}`, `--reporter-outfile=${reportPath(i)}`], {
       stdio: ["ignore", "pipe", "pipe"],
+      ...(sidecar ? { env: { ...process.env, SILVERCODE_ACP_PROBE_FILE: sidecar } } : {}),
     })
     return observe(proc.pid, prefix, async () => {
       const [, , exit] = await Promise.all([
@@ -64,7 +91,7 @@ try {
         proc.exited,
       ])
       return exit
-    })
+    }, sidecar)
   }
   const exits: number[] = []
   // Let either lane take the next shard. A nonzero test exit does not skip it.
