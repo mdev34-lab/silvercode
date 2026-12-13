@@ -60,6 +60,7 @@ type DefectBox = {
 type OwnedRun = {
   readonly key: symbol
   readonly controller: AbortController
+  readonly probe?: (phase: string) => void
   timer: ReturnType<typeof setTimeout> | undefined
   exit: Promise<Exit.Exit<unknown, unknown>>
   settled: boolean
@@ -159,9 +160,11 @@ async function settleAbandonedRun(entry: OwnedRun, scope: OwnedTestScope): Promi
     runs.delete(entry.key)
     return
   }
+  entry.probe?.("abandon:join:start")
   entry.abandoned = true
   entry.controller.abort()
   const exit = await entry.exit
+  entry.probe?.(`abandon:join:end:${exit._tag}`)
   runs.delete(entry.key)
   if (Exit.isFailure(exit)) {
     const boxed = reportAbandonedCause(exit.cause)
@@ -181,6 +184,7 @@ function performReleaseScope(scope: OwnedTestScope): Promise<void> {
   for (const entry of pending) {
     clearRunTimer(entry)
     if (!entry.settled) {
+      entry.probe?.("abandon:abort:callback")
       entry.abandoned = true
       entry.controller.abort()
     }
@@ -288,7 +292,7 @@ export function runScopedEffect<A, E>(scoped: Effect.Effect<A, E>): {
  *   defects via an explicit `hasDefect` / boxed channel (`undefined`-safe), and combines defects
  *   across overlapping runs in `onTestFinished`.
  */
-export function runOwned<A, E>(execution: Effect.Effect<A, E>, deadline?: OwnedDeadline): Promise<A> {
+export function runOwned<A, E>(execution: Effect.Effect<A, E>, deadline?: OwnedDeadline, probe?: (phase: string) => void): Promise<A> {
   if (deadline) validateOwnedDeadline(deadline)
   const scope = activeScope && !activeScope.closed ? activeScope : createScope()
   onTestFinished(() => reportScope(scope))
@@ -299,6 +303,7 @@ export function runOwned<A, E>(execution: Effect.Effect<A, E>, deadline?: OwnedD
   const entry: OwnedRun = {
     key,
     controller,
+    probe,
     timer: undefined,
     exit: Promise.resolve(Exit.void),
     settled: false,
@@ -322,7 +327,12 @@ export function runOwned<A, E>(execution: Effect.Effect<A, E>, deadline?: OwnedD
   entry.exit = exitPromise
   afterEach(() => releaseScope(scope))
 
-  entry.timer = deadline ? setTimeout(() => controller.abort(), deadline.deadlineMs) : undefined
+  entry.timer = deadline
+    ? setTimeout(() => {
+        probe?.("deadline:callback")
+        controller.abort()
+      }, deadline.deadlineMs)
+    : undefined
 
   const result = exitPromise.then((exit) => {
     clearRunTimer(entry)

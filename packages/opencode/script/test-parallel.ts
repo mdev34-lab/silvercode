@@ -12,7 +12,8 @@ const base = ["bun", "test", "--timeout", "30000", "--only-failures", "--reporte
 // Keep heartbeats outside the observed processes, including focused local runs.
 function observe<T>(pid: number, prefix: string, wait: () => Promise<T>): Promise<T> {
   if (!enabled || process.platform !== "linux") return wait()
-  const sample = () => process.stderr.write(prefix + heartbeat(pid) + "\n")
+  const snapshot = heartbeat(pid)
+  const sample = () => process.stderr.write(snapshot().map((line) => prefix + line + "\n").join(""))
   sample()
   const timer = setInterval(sample, 5000)
   return wait().finally(() => clearInterval(timer))

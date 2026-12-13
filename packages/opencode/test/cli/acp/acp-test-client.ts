@@ -1,6 +1,7 @@
 import { expect } from "bun:test"
 import type { SessionConfigOption, SessionConfigSelectOption } from "@agentclientprotocol/sdk"
 import { Duration, Effect } from "effect"
+import { mark } from "../../lib/ci-timeout-probe"
 import type { AcpHandle } from "../../lib/cli-process"
 
 type JsonRpcRequest = {
@@ -33,7 +34,7 @@ export type AcpClient = {
   ) => Effect.Effect<JsonRpcNotification<T>, unknown>
 }
 
-export function createAcpClient(acp: AcpHandle): AcpClient {
+export function createAcpClient(acp: AcpHandle, probeLabel?: string): AcpClient {
   const state = { nextId: 1 }
 
   const request = <T>(method: string, params?: unknown) =>
@@ -41,11 +42,16 @@ export function createAcpClient(acp: AcpHandle): AcpClient {
       const id = state.nextId++
       const message: JsonRpcRequest =
         params === undefined ? { jsonrpc: "2.0", id, method } : { jsonrpc: "2.0", id, method, params }
+      const label = method === "initialize" ? probeLabel : undefined
       yield* acp.send(message)
+      if (label) mark(label, "rpc.initialize:sent")
 
       while (true) {
         const received = yield* acp.receive.pipe(Effect.timeout(Duration.seconds(15)))
-        if (isJsonRpcResponse<T>(received) && received.id === id) return received
+        if (isJsonRpcResponse<T>(received) && received.id === id) {
+          if (label) mark(label, "rpc.initialize:matching-response")
+          return received
+        }
       }
     })
 

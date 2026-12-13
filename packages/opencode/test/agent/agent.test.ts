@@ -674,7 +674,7 @@ it.instance("global tmp directory children are allowed for external_directory", 
       Permission.evaluate("external_directory", path.join(Global.Path.tmp, "scratch"), work!.permission).action,
     ).toBe("allow")
     expect(Permission.evaluate("external_directory", "/some/other/path", work!.permission).action).toBe("ask")
-  }),
+  }).pipe(probeAgent("agent-global-tmp")),
 )
 
 it.instance(

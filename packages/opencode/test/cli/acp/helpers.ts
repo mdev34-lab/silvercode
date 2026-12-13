@@ -13,7 +13,7 @@ import {
 
 export function createAcpClient(input: Pick<CliFixture, "opencode">, env?: Record<string, string>, probeLabel?: string) {
   return Effect.gen(function* () {
-    return createJsonRpcAcpClient(yield* input.opencode.acp(env || probeLabel ? { env, probeLabel } : undefined))
+    return createJsonRpcAcpClient(yield* input.opencode.acp(env || probeLabel ? { env, probeLabel } : undefined), probeLabel)
   })
 }
 
