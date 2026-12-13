@@ -115,11 +115,14 @@ it.effect("discovery refreshes without a hardcoded model", () =>
     expect(first["org/model-v1:free"]).toBeDefined()
     const removed = catalog.pop()!
     catalog.push({ id: "new/model:free", name: "New" })
-    const second = yield* Effect.promise(() => discoverModels("test-key", baseURL))
-    expect(second[removed.id]).toBeUndefined()
-    expect(second["new/model:free"]).toBeDefined()
-    catalog.pop()
-    catalog.push(removed)
+    try {
+      const second = yield* Effect.promise(() => discoverModels("test-key", baseURL))
+      expect(second[removed.id]).toBeUndefined()
+      expect(second["new/model:free"]).toBeDefined()
+    } finally {
+      catalog.pop()
+      catalog.push(removed)
+    }
     expect(yield* Effect.promise(() => discoverModels("wrong", baseURL))).toEqual({})
   }),
 )
@@ -140,7 +143,8 @@ function withEnv<A, E, R>(key: string, value: string, effect: Effect.Effect<A, E
   )
 }
 
-const baseConfig = { provider: { freeai: { options: { baseURL } } } }
+// A blank config key must not override environment or stored auth on either request.
+const baseConfig = { provider: { freeai: { options: { baseURL: ` ${baseURL} `, apiKey: "  " } } } }
 
 it.instance(
   "loads the environment key for discovery and chat",
@@ -230,7 +234,9 @@ it.effect("keeps exact IDs and raw metadata without guessing capabilities or tok
       category: "fast",
       custom: { tier: "free" },
     }
-    const models = parseModelList({ data: [item, item, { id: "" }, null] })
+    const models = parseModelList({
+      data: [item, item, { id: "" }, { id: "   " }, { id: "vendor/non-chat", type: "embedding" }, null],
+    })
     expect(Object.keys(models)).toEqual([item.id])
     const model = models[item.id]
     expect(model.api.id).toBe(item.id)
@@ -239,7 +245,31 @@ it.effect("keeps exact IDs and raw metadata without guessing capabilities or tok
     expect(model.limit).toEqual({ context: 0, output: 0 })
     expect(model.capabilities.reasoning).toBe(false)
     expect(model.capabilities.toolcall).toBe(false)
+    expect(model.capabilities.input.text).toBe(false)
+    expect(model.capabilities.output.text).toBe(false)
     expect(model.capabilities.input.image).toBe(false)
     expect(Object.keys(parseModelList({ bad: [] }))).toEqual([])
+  }),
+)
+
+it.effect("maps explicit capability signals while respecting explicit false values", () =>
+  Effect.sync(() => {
+    const models = parseModelList({
+      data: [
+        { id: "tools", tools: true, input_modalities: ["text", "image"], output_modalities: ["text"] },
+        { id: "flags", capabilities: ["tool_calling", "reasoning"], supported_parameters: ["temperature"] },
+        { id: "params", supported_parameters: ["tools"], reasoning: false },
+        { id: "disabled", tool_call: false, supported_parameters: ["tools"] },
+      ],
+    })
+    expect(models.tools.capabilities).toMatchObject({
+      toolcall: true,
+      attachment: true,
+      input: { text: true, image: true },
+      output: { text: true },
+    })
+    expect(models.flags.capabilities).toMatchObject({ toolcall: true, temperature: true, reasoning: true })
+    expect(models.params.capabilities).toMatchObject({ toolcall: true, reasoning: false })
+    expect(models.disabled.capabilities.toolcall).toBe(false)
   }),
 )

@@ -50,6 +50,7 @@ import {
   discoverModels as discoverFreeAIModels,
   FREEAI_BASE_URL,
   FREEAI_PROVIDER_ID,
+  normalizeOptions as normalizeFreeAIOptions,
   providerInfo as freeAIProviderInfo,
 } from "./freeai"
 import { pollinationsProtocolMiddleware } from "./pollinations-protocol"
@@ -1018,14 +1019,11 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
     freeai: Effect.fnUntraced(function* (input: Info) {
       const auth = yield* dep.auth(input.id)
       const configured = (yield* dep.config()).provider?.[FREEAI_PROVIDER_ID]
+      const options = normalizeFreeAIOptions(configured?.options)
       const envs = yield* dep.env()
       const apiKey =
-        typeof configured?.options?.apiKey === "string"
-          ? configured.options.apiKey
-          : auth?.type === "api"
-            ? auth.key
-            : input.env.map((key) => envs[key]).find(Boolean)
-      const baseURL = typeof configured?.options?.baseURL === "string" ? configured.options.baseURL : FREEAI_BASE_URL
+        options?.apiKey ?? (auth?.type === "api" ? auth.key : undefined) ?? input.env.map((key) => envs[key]).find(Boolean)
+      const baseURL = options?.baseURL ?? FREEAI_BASE_URL
       return {
         autoload: !!configured,
         options: { baseURL },
@@ -1845,11 +1843,12 @@ const layer = Layer.effect(
         // extend database from config
         for (const [providerID, provider] of configProviders) {
           const existing = database[providerID]
+          const options = providerID === FREEAI_PROVIDER_ID ? normalizeFreeAIOptions(provider.options) : provider.options
           const parsed: Info = {
             id: ProviderV2.ID.make(providerID),
             name: provider.name ?? existing?.name ?? providerID,
             env: provider.env ?? existing?.env ?? [],
-            options: mergeDeep(existing?.options ?? {}, provider.options ?? {}),
+            options: mergeDeep(existing?.options ?? {}, options ?? {}),
             source: "config",
             models: existing?.models ?? {},
           }
@@ -2008,7 +2007,8 @@ const layer = Layer.effect(
           const partial: Partial<Info> = { source: "config" }
           if (provider.env) partial.env = provider.env
           if (provider.name) partial.name = provider.name
-          if (provider.options) partial.options = provider.options
+          const options = id === FREEAI_PROVIDER_ID ? normalizeFreeAIOptions(provider.options) : provider.options
+          if (options) partial.options = options
           mergeProvider(providerID, partial)
         }
 

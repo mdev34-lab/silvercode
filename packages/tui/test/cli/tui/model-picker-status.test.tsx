@@ -149,6 +149,7 @@ const providersPayload = {
   default: {},
 }
 
+const LONG_FREEAI_NAME = "FreeAI Coding Assistant with a Deliberately Long Catalog Name"
 const freeaiProvider = {
   id: "freeai",
   name: "FreeAI",
@@ -161,6 +162,7 @@ const freeaiProvider = {
       ["auto/chat:free", "Auto fast"],
       ["auto/reasoning:free", "Auto reasoning"],
       ["namespace/named:free", "Named model"],
+      ["namespace/long:free", LONG_FREEAI_NAME],
     ].map(([id, name]) => [
       id,
       { ...testModel({ id, name, input: 0, output: 0, context: 4096 }), providerID: "freeai" },
@@ -474,18 +476,21 @@ describe("model picker status cell", () => {
     }
   })
 
-  test("keeps Free visible next to the health status of pinned FreeAI models", async () => {
-    const harness = await mountModelDialog(100, 40, {
-      favorite: [{ providerID: "freeai", modelID: "auto/coding:free" }],
+  test("keeps Free visible next to health when truncating a pinned FreeAI model", async () => {
+    const harness = await mountModelDialog(56, 40, {
+      favorite: [{ providerID: "freeai", modelID: "namespace/long:free" }],
       includeFreeAI: true,
     })
     try {
       harness.dialog.replace(() => <DialogModel />)
       const frame = await waitFor(harness.app, () => {
         const text = harness.app.captureCharFrame()
-        return text.includes("Auto coding") && text.includes("● unknown Free") ? text : undefined
+        return text.includes("FreeAI Coding") && text.includes("● unknown Free") ? text : undefined
       })
-      expect(rowOf(frame, "Auto coding").trimEnd()).toMatch(/● unknown Free$/)
+      const row = rowOf(frame, "FreeAI Coding")
+      expect(row.trimEnd()).toMatch(/● unknown Free$/)
+      expect(row).toContain("…")
+      expect(row).not.toContain(LONG_FREEAI_NAME)
     } finally {
       await harness.dispose()
     }
