@@ -3,16 +3,26 @@
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { enabled, heartbeat } from "../test/lib/ci-timeout-probe"
 
 const shards = 3
 const args = process.argv.slice(2)
 const base = ["bun", "test", "--timeout", "30000", "--only-failures", "--reporter=junit"]
 
+// Keep heartbeats outside the observed processes, including focused local runs.
+function observe<T>(pid: number, prefix: string, wait: () => Promise<T>): Promise<T> {
+  if (!enabled || process.platform !== "linux") return wait()
+  const sample = () => process.stderr.write(prefix + heartbeat(pid) + "\n")
+  sample()
+  const timer = setInterval(sample, 5000)
+  return wait().finally(() => clearInterval(timer))
+}
+
 if (process.platform !== "linux" || Bun.env.CI !== "true" || args.length > 0) {
   const proc = Bun.spawn([...base, "--reporter-outfile=junit.xml", ...args], {
     stdio: ["inherit", "inherit", "inherit"],
   })
-  process.exit(await proc.exited)
+  process.exit(await observe(proc.pid, "", () => proc.exited))
 }
 
 // Never publish a previous run's artifact. Isolate shard output in a new temp
@@ -45,12 +55,14 @@ try {
     const proc = Bun.spawn([...base, `--shard=${i + 1}/${shards}`, `--reporter-outfile=${reportPath(i)}`], {
       stdio: ["ignore", "pipe", "pipe"],
     })
-    const [, , exit] = await Promise.all([
-      pump(proc.stdout, prefix, process.stdout),
-      pump(proc.stderr, prefix, process.stderr),
-      proc.exited,
-    ])
-    return exit
+    return observe(proc.pid, prefix, async () => {
+      const [, , exit] = await Promise.all([
+        pump(proc.stdout, prefix, process.stdout),
+        pump(proc.stderr, prefix, process.stderr),
+        proc.exited,
+      ])
+      return exit
+    })
   })
   const exits = await Promise.all(running)
 

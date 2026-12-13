@@ -29,6 +29,7 @@ import path from "node:path"
 import { TestLLMServer } from "./llm-server"
 import { testProviderConfig } from "./test-provider"
 import { it } from "./effect"
+import { mark } from "./ci-timeout-probe"
 
 const opencodeRoot = path.resolve(import.meta.dir, "../../")
 const cliEntry = path.join(opencodeRoot, "src/index.ts")
@@ -183,6 +184,7 @@ export type ServeHandle = {
 // duplex stream as send/receive rather than raw pipes so tests don't have to
 // reimplement framing on every call site.
 export type AcpOpts = SpawnOpts & {
+  readonly probeLabel?: string
   readonly cwd?: string
   readonly extraArgs?: string[]
 }
@@ -440,6 +442,8 @@ export function withCliFixture<A, E>(
     })
 
     const acp = Effect.fn("opencode.acp")(function* (opts?: AcpOpts) {
+      const label = opts?.probeLabel
+      const probe = (phase: string) => { if (label) mark(label, phase) }
       const argv = ["acp"]
       if (opts?.cwd) argv.push("--cwd", opts.cwd)
       if (opts?.extraArgs) argv.push(...opts.extraArgs)
@@ -463,20 +467,27 @@ export function withCliFixture<A, E>(
           // window to exit, then SIGTERM. The Effect.timeoutOrElse expresses
           // exactly that race without raw setTimeout or Promise.race.
           Effect.gen(function* () {
-            yield* Effect.sync(() => p.stdin.end())
+            yield* Effect.sync(() => {
+              probe("child:eof:start")
+              p.stdin.end()
+              probe("child:eof:end")
+            })
             yield* Effect.promise(() => p.exited).pipe(
               Effect.timeoutOrElse({
                 duration: Duration.seconds(2),
                 orElse: () =>
                   Effect.sync(() => {
+                    probe("child:sigterm")
                     p.kill()
                   }),
               }),
             )
             yield* Effect.promise(() => p.exited)
+            yield* Effect.sync(() => probe("child:exit"))
           }).pipe(Effect.ignore),
       )
 
+      probe(`child:spawn pid=${proc.pid}`)
       const stderrChunks: string[] = []
       yield* forkStderrDrain(proc.stderr, stderrChunks)
 
