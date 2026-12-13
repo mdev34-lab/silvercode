@@ -6,6 +6,7 @@ import path from "node:path"
 import { enabled, heartbeat } from "../test/lib/ci-timeout-probe"
 
 const shards = 3
+const maxConcurrentShards = 2 // Temporary load comparison: keep the same three partitions.
 const args = process.argv.slice(2)
 const base = ["bun", "test", "--timeout", "30000", "--only-failures", "--reporter=junit"]
 
@@ -51,7 +52,7 @@ try {
   // Prefix each shard's streamed output so failures stay attributable when shards
   // interleave on the shared CI log. Streaming stays live: buffering until exit
   // would lose everything if the step hits its timeout.
-  const running = Array.from({ length: shards }, async (_, i) => {
+  const runShard = async (i: number) => {
     const prefix = `[shard ${i + 1}] `
     const proc = Bun.spawn([...base, `--shard=${i + 1}/${shards}`, `--reporter-outfile=${reportPath(i)}`], {
       stdio: ["ignore", "pipe", "pipe"],
@@ -64,8 +65,18 @@ try {
       ])
       return exit
     })
-  })
-  const exits = await Promise.all(running)
+  }
+  const exits: number[] = []
+  // Let either lane take the next shard. A nonzero test exit does not skip it.
+  let nextShard = 0
+  await Promise.all(
+    Array.from({ length: maxConcurrentShards }, async () => {
+      while (nextShard < shards) {
+        const i = nextShard++
+        exits[i] = await runShard(i)
+      }
+    }),
+  )
 
   const reports = await Promise.all(
     exits.map(async (_, i) => {
