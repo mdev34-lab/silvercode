@@ -73,10 +73,10 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
       )
       // Do not replace existing catalog rows with empty builtin stubs. FreeAI
       // is the exception: only authenticated discovery defines its live catalog.
-      const catalog = mapValues(filtered, (item) => Provider.fromModelsDevProvider(item))
+      const catalog: Record<string, Provider.Info> = mapValues(filtered, (item) => Provider.fromModelsDevProvider(item))
       const freeAI = allowedBuiltins[FREEAI_PROVIDER_ID]
       if (freeAI) catalog[FREEAI_PROVIDER_ID] = freeAI
-      const providers = { ...allowedBuiltins, ...catalog, ...connected }
+      const providers: Record<string, Provider.Info> = { ...allowedBuiltins, ...catalog, ...connected }
       return {
         all: Object.values(providers).map(Provider.toPublicInfo),
         default: Provider.defaultModelIDs(providers),

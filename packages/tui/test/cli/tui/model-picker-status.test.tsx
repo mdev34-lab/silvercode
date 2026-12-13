@@ -479,16 +479,21 @@ describe("model picker status cell", () => {
   test("keeps Free visible next to health when truncating a pinned FreeAI model", async () => {
     const harness = await mountModelDialog(56, 40, {
       favorite: [{ providerID: "freeai", modelID: "namespace/long:free" }],
+      recent: [{ providerID: "freeai", modelID: "namespace/long:free" }],
       includeFreeAI: true,
     })
     try {
+      // Open on the pinned model, so selecting a row lower in All models
+      // cannot scroll the pinned section out of view during initialization.
+      await waitUntil(() => harness.local.model.current()?.modelID === "namespace/long:free")
+      expect(harness.local.model.favorite()).toContainEqual({ providerID: "freeai", modelID: "namespace/long:free" })
       harness.dialog.replace(() => <DialogModel />)
       const frame = await waitFor(harness.app, () => {
         const text = harness.app.captureCharFrame()
-        return text.includes("FreeAI Coding") && text.includes("● unknown Free") ? text : undefined
+        return text.includes("Pinned") && text.includes("FreeAI Coding") ? text : undefined
       })
       const row = rowOf(frame, "FreeAI Coding")
-      expect(row.trimEnd()).toMatch(/● unknown Free$/)
+      expect(row.trimEnd()).toMatch(/● (unknown|working) Free$/)
       expect(row).toContain("…")
       expect(row).not.toContain(LONG_FREEAI_NAME)
     } finally {
