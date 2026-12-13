@@ -14,6 +14,7 @@ import {
   scrollBox,
   sessionInfo,
   settle,
+  snapshot,
   textPart,
   userMessage,
 } from "../../fixture/session-route"
@@ -386,13 +387,19 @@ describe("bounded mount and on-demand older history (#815)", () => {
     await painted(app, `${MARKER}001`)
   })
 
-  for (const [name, fail] of Object.entries({
-    "server error": () => json({ message: "unavailable" }, { status: 500 }),
-    "network error": (): Response => {
-      throw new Error("socket closed")
-    },
-  })) {
-    test(`a ${name} on the mount read is reported and the next visit loads the history`, async () => {
+  for (const mode of [
+    "server error",
+    "network error",
+    "new scroll anchor",
+    "new session",
+    "timeline preview",
+    "fork preview",
+    "third frame layout",
+    "layout never becomes scrollable",
+  ] as const) {
+    const name = mode === "server error" ? "server error" : "network error"
+    const suffix = mode === name ? "" : ` (${mode})`
+    test(`a ${name} on the mount read is reported and the next visit loads the history${suffix}`, async () => {
       // The mounted route, not the store alone: the user who opens a session
       // whose read failed must see why the timeline is empty, and coming back
       // to the session must load it (the read is retried because nothing was
@@ -414,7 +421,8 @@ describe("bounded mount and on-demand older history (#815)", () => {
           if (request.method !== "GET" || request.pathname !== `/session/${SESSION.id}/message`) return undefined
           reads++
           if (!broken) return undefined
-          return fail()
+          if (name === "server error") return json({ message: "unavailable" }, { status: 500 })
+          throw new Error("socket closed")
         },
       })
 
@@ -444,10 +452,119 @@ describe("bounded mount and on-demand older history (#815)", () => {
       expect(occurrences(app.captureCharFrame(), "Failed to load messages")).toBeLessThanOrEqual(1)
 
       // And the recovered session still reaches its real oldest message.
+      const box = scrollBoxOf(app)
+      const scrollTo = box.scrollTo.bind(box)
+      let delayedLayout = false
+      const deferredFrames: (() => void)[] = []
+      const raf = app.renderer.requestAnimationFrame.bind(app.renderer)
+      let restoredLayout = false
+      let jumpedBeforeRange = false
+      let jumpedAfterRange = false
+      const interceptNextFrame = () => {
+        app.renderer.requestAnimationFrame = (callback) => {
+          app.renderer.requestAnimationFrame = raf
+          deferredFrames.push(() => callback(0))
+          return 0
+        }
+      }
+      let obsoleteJump = false
+      let previewMoved = false
+      const preview = mode === "timeline preview" || mode === "fork preview"
+      if (preview) {
+        const scrollBy = box.scrollBy.bind(box)
+        box.scrollBy = (...args) => {
+          previewMoved = true
+          return scrollBy(...args)
+        }
+      }
+      if (name === "network error") {
+        box.scrollTo = (position) => {
+          if (position !== 0) return scrollTo(position)
+          if (delayedLayout) {
+            if (preview && previewMoved) obsoleteJump = true
+            if (mode === "third frame layout") {
+              if (restoredLayout) jumpedAfterRange = box.scrollHeight > box.viewport.height + 1
+              else jumpedBeforeRange = true
+            }
+            return scrollTo(position)
+          }
+          delayedLayout = true
+          // Present the old, non-scrollable geometry at the initial jump.
+          box.verticalScrollBar.scrollSize = box.viewport.height
+          scrollTo(position)
+          if (mode === "third frame layout" || mode === "layout never becomes scrollable") {
+            interceptNextFrame()
+            return
+          }
+          app.renderer.requestAnimationFrame(() => {
+            box.verticalScrollBar.scrollSize = box.content.height
+            if (mode === "new scroll anchor") keymap().dispatchCommand("session.last")
+            if (mode === "new session") navigate(other.id)
+            if (preview) {
+              keymap().dispatchCommand(mode === "timeline preview" ? "session.timeline" : "session.fork")
+              app.mockInput.pressArrow("down")
+              app.mockInput.pressArrow("down")
+            }
+          })
+        }
+      }
       keymap().dispatchCommand("session.first")
       await waitFor(app, () => (sync.session.hasOlder(SESSION.id) === false ? true : undefined))
       expect(sync.data.message[SESSION.id]?.length).toBe(150)
-      await painted(app, `${MARKER}001`)
+      if (name === "network error") expect(delayedLayout).toBe(true)
+      if (mode === "third frame layout") {
+        expect(deferredFrames.length).toBe(1)
+        for (let frame = 1; frame <= 3; frame++) {
+          box.verticalScrollBar.scrollSize = frame < 3 ? box.viewport.height : box.content.height
+          restoredLayout = frame === 3
+          if (restoredLayout) {
+            expect(box.scrollHeight).toBeGreaterThan(box.viewport.height + 1)
+            box.scrollTo(box.scrollHeight)
+          }
+          const next = deferredFrames.shift()
+          if (!next) continue
+          interceptNextFrame()
+          try {
+            next()
+          } finally {
+            app.renderer.requestAnimationFrame = raf
+          }
+        }
+        expect(jumpedAfterRange).toBe(true)
+        expect(jumpedBeforeRange).toBe(false)
+        await painted(app, `${MARKER}001`)
+        await snapshot(app, "first-message-third-frame")
+      } else if (mode === "layout never becomes scrollable") {
+        // A short transcript cannot acquire a scroll range. Drain the bounded
+        // callbacks with the real scrollbox still reporting no overflow.
+        for (let frame = 0; frame < 8; frame++) {
+          expect(deferredFrames.length).toBe(1)
+          const next = deferredFrames.shift()!
+          box.verticalScrollBar.scrollSize = box.viewport.height
+          interceptNextFrame()
+          try {
+            next()
+          } finally {
+            app.renderer.requestAnimationFrame = raf
+          }
+        }
+        expect(deferredFrames).toHaveLength(0)
+        expect(box.scrollTop).toBe(0)
+      } else if (preview) {
+        await settle(app)
+        await settle(app)
+        expect(previewMoved).toBe(true)
+        expect(obsoleteJump).toBe(false)
+      } else if (mode === "new scroll anchor" || mode === "new session") {
+        // Let the deferred frame(s) run before checking the newer user action.
+        await settle(app)
+        await settle(app)
+        await painted(app, mode === "new session" ? "OTHER-SESSION" : `${MARKER}150`)
+        expect(app.captureCharFrame()).not.toContain(`${MARKER}001`)
+      } else {
+        await painted(app, `${MARKER}001`)
+        if (mode === "network error") await snapshot(app, "first-message-after-mount-recovery")
+      }
     })
   }
 
