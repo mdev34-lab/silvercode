@@ -1822,8 +1822,14 @@ const layer = Layer.effect(
         let ending: MessageID | undefined
         // Stream-interruption auto-resume is bounded per runLoop invocation.
         let resumeAttempts = 0
-        // Exhausted prepared context gets one automatic summary attempt per caller lineage.
-        // If compaction does not make the projection fit, dispatch once rather than looping.
+        // Automatic compaction gets one attempt per caller lineage per run, however
+        // it was triggered (exhausted prepared context or reported usage overflow).
+        // If the attempt does not make the next generation fit, surface the overflow
+        // once instead of stacking silent back-to-back compaction passes.
+        const autoCompactionAttempts = new Set<string>()
+        // Exhausted prepared context also marks the lineage for replay: only the
+        // escalation below adds here, so usage-triggered and manual compaction keep
+        // their existing non-replay behavior.
         const exhaustedCompactionAttempts = new Set<string>()
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
@@ -2267,8 +2273,10 @@ const layer = Layer.effect(
           if (
             lastFinished &&
             lastFinished.summary !== true &&
+            !autoCompactionAttempts.has(root) &&
             (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model }))
           ) {
+            autoCompactionAttempts.add(root)
             yield* compaction.create({ sessionID, agent: lastUser.agent, model: selection, auto: true })
             continue
           }
@@ -2458,8 +2466,9 @@ const layer = Layer.effect(
               !view.some(
                 (message) => isCompactionTask(message) && compactionPromptID(view, message.info.id) === root,
               ) &&
-              !exhaustedCompactionAttempts.has(root)
+              !autoCompactionAttempts.has(root)
             ) {
+              autoCompactionAttempts.add(root)
               exhaustedCompactionAttempts.add(root)
               yield* compaction.create({
                 sessionID,
@@ -2625,6 +2634,39 @@ const layer = Layer.effect(
               return "break" as const
             }
             if (result === "compact") {
+              // This lineage already spent its one automatic compaction (above or
+              // at the loop top). A second pass re-summarizes the same history and,
+              // in replay, brings the same oversized request back, so the passes
+              // stack back-to-back without converging.
+              if (autoCompactionAttempts.has(root)) {
+                if (handle.message.finish) {
+                  // The provider still answered the post-compaction generation;
+                  // only the local usage threshold tripped again. Keep the turn
+                  // working instead of compacting the same history twice.
+                  yield* Effect.logWarning("skipping repeated automatic compaction for an answered prompt", {
+                    "session.id": sessionID,
+                    messageID: handle.message.id,
+                    promptID: root,
+                  })
+                  return "continue" as const
+                }
+                // The provider rejected the request outright after a fresh
+                // compaction: this is a real dead end, not a threshold nudge.
+                // Surface the overflow once instead of looping compaction.
+                const error = new SessionV1.ContextOverflowError({
+                  message:
+                    "Context still exceeds the model limit after automatic compaction. Start a new session or reduce the request.",
+                }).toObject()
+                // The processor already published Session.Event.Error for this
+                // overflow in halt; persist the terminal state without emitting
+                // a second notification for the same episode.
+                handle.message.error = error
+                handle.message.finish = "error"
+                handle.message.time.completed = Date.now()
+                yield* sessions.updateMessage(handle.message)
+                return "break" as const
+              }
+              autoCompactionAttempts.add(root)
               // Compaction runs as the next provider task, so it samples the
               // selection now instead of using this turn's snapshot: a change
               // that landed while this turn was streaming is already active.
