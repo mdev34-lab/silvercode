@@ -18,7 +18,9 @@ function isFreeModel(providerID: string, model: { cost?: { input?: number }; nam
   if (providerID === "opencode") return model.cost?.input === 0
   // Pollinations' /v1/models parser appends `(free)` or `(community, free)` to the name
   // when the catalog declares the model free; zero input cost alone is not sufficient.
-  return providerID === "pollinations" && /\((?:community, )?free\)$/i.test(model.name ?? "")
+  return (
+    providerID === "freeai" || (providerID === "pollinations" && /\((?:community, )?free\)$/i.test(model.name ?? ""))
+  )
 }
 
 export function DialogModel(props: { providerID?: string }) {
@@ -79,8 +81,9 @@ export function DialogModel(props: { providerID?: string }) {
         const state = category === "Pinned" ? health({ providerID: provider.id, modelID: model.id }) : undefined
         const status = state ? `● ${state.status}` : undefined
         const description = category === "Pinned" ? undefined : provider.name
-        // Health status shares this footer cell and takes precedence when available.
-        const free = !state && isFreeModel(provider.id, model) ? "Free" : undefined
+        // Keep FreeAI's free designation visible even on pinned models with health status.
+        const free = (!state || provider.id === "freeai") && isFreeModel(provider.id, model) ? "Free" : undefined
+        const footerText = [status, free].filter(Boolean).join(" ")
         return [
           {
             key: item,
@@ -90,8 +93,8 @@ export function DialogModel(props: { providerID?: string }) {
             descriptionAlign: description ? ("right" as const) : undefined,
             category,
             disabled: provider.id === "opencode" && model.id.includes("-nano"),
-            titleWidth: titleWidthFor(description, (status ?? free) || undefined),
-            footer: state ? <span style={{ fg: state.color }}>{status}</span> : free,
+            titleWidth: titleWidthFor(description, footerText || undefined),
+            footer: state ? <span style={{ fg: state.color }}>{footerText}</span> : free,
             healthStatus: state?.status ?? "unknown",
             onSelect: () => {
               onSelect(provider.id, model.id)

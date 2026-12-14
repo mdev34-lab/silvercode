@@ -46,6 +46,13 @@ import {
   POLLINATIONS_PROVIDER_ID,
   providerInfo as pollinationsProviderInfo,
 } from "./pollinations"
+import {
+  discoverModels as discoverFreeAIModels,
+  FREEAI_BASE_URL,
+  FREEAI_PROVIDER_ID,
+  normalizeOptions as normalizeFreeAIOptions,
+  providerInfo as freeAIProviderInfo,
+} from "./freeai"
 import { pollinationsProtocolMiddleware } from "./pollinations-protocol"
 import {
   createQwenWebModel,
@@ -1009,6 +1016,20 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         options,
       }
     }),
+    freeai: Effect.fnUntraced(function* (input: Info) {
+      const auth = yield* dep.auth(input.id)
+      const configured = (yield* dep.config()).provider?.[FREEAI_PROVIDER_ID]
+      const options = normalizeFreeAIOptions(configured?.options)
+      const envs = yield* dep.env()
+      const apiKey =
+        options?.apiKey ?? (auth?.type === "api" ? auth.key : undefined) ?? input.env.map((key) => envs[key]).find(Boolean)
+      const baseURL = options?.baseURL ?? FREEAI_BASE_URL
+      return {
+        autoload: !!configured,
+        options: { baseURL },
+        discoverModels: () => discoverFreeAIModels(apiKey, baseURL),
+      }
+    }),
     tokenharbor: Effect.fnUntraced(function* (input: Info) {
       const auth = yield* dep.auth(input.id)
       const apiKey = auth?.type === "api" ? auth.key : yield* dep.get(TOKENHARBOR_ENV)
@@ -1408,6 +1429,7 @@ export const Model = Schema.Struct({
   api: ProviderApiInfo,
   name: Schema.String,
   family: optional(Schema.String),
+  metadata: optional(Schema.Record(Schema.String, Schema.Any)),
   capabilities: ProviderCapabilities,
   cost: ProviderCost,
   limit: ProviderLimit,
@@ -1742,6 +1764,7 @@ const layer = Layer.effect(
         catalog[ProviderV2.ID.make(QWEN_WEB_PROVIDER_ID)] = qwenWebProviderInfo()
         catalog[ProviderV2.ID.make(TOKENHARBOR_PROVIDER_ID)] = tokenHarborProviderInfo()
         catalog[ProviderV2.ID.make(POLLINATIONS_PROVIDER_ID)] = pollinationsProviderInfo()
+        catalog[ProviderV2.ID.make(FREEAI_PROVIDER_ID)] = freeAIProviderInfo()
         const database = mapValues(catalog, toPublicInfo)
 
         const providers: Record<ProviderV2.ID, Info> = {} as Record<ProviderV2.ID, Info>
@@ -1820,11 +1843,12 @@ const layer = Layer.effect(
         // extend database from config
         for (const [providerID, provider] of configProviders) {
           const existing = database[providerID]
+          const options = providerID === FREEAI_PROVIDER_ID ? normalizeFreeAIOptions(provider.options) : provider.options
           const parsed: Info = {
             id: ProviderV2.ID.make(providerID),
             name: provider.name ?? existing?.name ?? providerID,
             env: provider.env ?? existing?.env ?? [],
-            options: mergeDeep(existing?.options ?? {}, provider.options ?? {}),
+            options: mergeDeep(existing?.options ?? {}, options ?? {}),
             source: "config",
             models: existing?.models ?? {},
           }
@@ -1983,7 +2007,8 @@ const layer = Layer.effect(
           const partial: Partial<Info> = { source: "config" }
           if (provider.env) partial.env = provider.env
           if (provider.name) partial.name = provider.name
-          if (provider.options) partial.options = provider.options
+          const options = id === FREEAI_PROVIDER_ID ? normalizeFreeAIOptions(provider.options) : provider.options
+          if (options) partial.options = options
           mergeProvider(providerID, partial)
         }
 

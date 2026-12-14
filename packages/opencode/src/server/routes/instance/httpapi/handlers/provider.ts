@@ -1,3 +1,4 @@
+import { providerInfo as freeAIProviderInfo, FREEAI_PROVIDER_ID } from "@/provider/freeai"
 import { ProviderAuth } from "@/provider/auth"
 import { Config } from "@/config/config"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
@@ -63,17 +64,19 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
         [QWEN_WEB_PROVIDER_ID]: qwenWebProviderInfo,
         [TOKENHARBOR_PROVIDER_ID]: tokenHarborProviderInfo,
         [POLLINATIONS_PROVIDER_ID]: pollinationsProviderInfo,
+        [FREEAI_PROVIDER_ID]: freeAIProviderInfo,
       }
       const allowedBuiltins = Object.fromEntries(
         Object.entries(builtins)
           .filter(([id]) => (enabled ? enabled.has(id) : true) && !disabled.has(id))
           .map(([id, info]) => [id, info()]),
       )
-      const providers = Object.assign(
-        allowedBuiltins,
-        mapValues(filtered, (item) => Provider.fromModelsDevProvider(item)),
-        connected,
-      )
+      // Do not replace existing catalog rows with empty builtin stubs. FreeAI
+      // is the exception: only authenticated discovery defines its live catalog.
+      const catalog: Record<string, Provider.Info> = mapValues(filtered, (item) => Provider.fromModelsDevProvider(item))
+      const freeAI = allowedBuiltins[FREEAI_PROVIDER_ID]
+      if (freeAI) catalog[FREEAI_PROVIDER_ID] = freeAI
+      const providers: Record<string, Provider.Info> = { ...allowedBuiltins, ...catalog, ...connected }
       return {
         all: Object.values(providers).map(Provider.toPublicInfo),
         default: Provider.defaultModelIDs(providers),
