@@ -3,6 +3,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Effect, Exit, Layer } from "effect"
 import path from "path"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
+import { enabled, mark, phases } from "../lib/ci-timeout-probe"
 import { testEffect } from "../lib/effect"
 import { Agent } from "../../src/agent/agent"
 import { Auth } from "../../src/auth"
@@ -40,9 +41,30 @@ const expectDefaultAgentError = Effect.fn("AgentTest.expectDefaultAgentError")(f
   if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain(message)
 })
 
+// Hand off the label to the existing afterEach without adding another hook.
+let pendingProbe: string | undefined
 afterEach(async () => {
-  await disposeAllInstances()
+  const label = pendingProbe
+  pendingProbe = undefined
+  if (label) mark(label, "afterEach:dispose:start")
+  try {
+    await disposeAllInstances()
+  } finally {
+    if (label) mark(label, "afterEach:dispose:end")
+  }
 })
+
+const probeAgent = (label: string) => <A, E, R>(body: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => {
+  if (!enabled) return body
+  return Effect.suspend(() => {
+    pendingProbe = label
+    mark(label, "body:start")
+    return body.pipe(
+      phases(label, ["Agent.state", "Agent.get", "Agent.defaultAgent", "Agent.defaultInfo", "Config.get", "Skill.dirs"]),
+      Effect.onExit((exit) => Effect.sync(() => mark(label, `body:end:${exit._tag}`))),
+    )
+  })
+}
 
 it.instance("returns default native agents when no config", () =>
   Effect.gen(function* () {
@@ -652,7 +674,7 @@ it.instance("global tmp directory children are allowed for external_directory", 
       Permission.evaluate("external_directory", path.join(Global.Path.tmp, "scratch"), work!.permission).action,
     ).toBe("allow")
     expect(Permission.evaluate("external_directory", "/some/other/path", work!.permission).action).toBe("ask")
-  }),
+  }).pipe(probeAgent("agent-global-tmp")),
 )
 
 it.instance(
@@ -739,7 +761,7 @@ it.instance(
       const work = yield* load((svc) => svc.get("work"))
       const target = path.resolve(test.directory, "../docs/reference/notes.md")
       expect(Permission.evaluate("external_directory", target, work!.permission).action).toBe("allow")
-    }),
+    }).pipe(probeAgent("agent-reference-control")),
   {
     git: true,
     config: {
@@ -754,7 +776,7 @@ it.instance("defaultAgent returns work when no default_agent config", () =>
   Effect.gen(function* () {
     const agent = yield* load((svc) => svc.defaultAgent())
     expect(agent).toBe("work")
-  }),
+  }).pipe(probeAgent("agent-default")),
 )
 
 it.instance("defaultInfo returns resolved work agent when no default_agent config", () =>
@@ -762,7 +784,7 @@ it.instance("defaultInfo returns resolved work agent when no default_agent confi
     const agent = yield* load((svc) => svc.defaultInfo())
     expect(agent.name).toBe("work")
     expect(agent.mode).toBe("primary")
-  }),
+  }).pipe(probeAgent("agent-info-control")),
 )
 
 it.instance(

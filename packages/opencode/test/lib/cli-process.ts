@@ -29,6 +29,7 @@ import path from "node:path"
 import { TestLLMServer } from "./llm-server"
 import { testProviderConfig } from "./test-provider"
 import { it } from "./effect"
+import { enabled, mark } from "./ci-timeout-probe"
 
 const opencodeRoot = path.resolve(import.meta.dir, "../../")
 const cliEntry = path.join(opencodeRoot, "src/index.ts")
@@ -183,6 +184,7 @@ export type ServeHandle = {
 // duplex stream as send/receive rather than raw pipes so tests don't have to
 // reimplement framing on every call site.
 export type AcpOpts = SpawnOpts & {
+  readonly probeLabel?: string
   readonly cwd?: string
   readonly extraArgs?: string[]
 }
@@ -440,6 +442,11 @@ export function withCliFixture<A, E>(
     })
 
     const acp = Effect.fn("opencode.acp")(function* (opts?: AcpOpts) {
+      const label = opts?.probeLabel
+      const sidecar = enabled && label ? process.env.SILVERCODE_ACP_PROBE_FILE : undefined
+      const spawnOpts = sidecar ? { ...opts, preload: path.join(import.meta.dir, "acp-timeout-probe.preload.ts") } : opts
+      let initializeId: unknown
+      const probe = (phase: string) => { if (label) mark(label, phase) }
       const argv = ["acp"]
       if (opts?.cwd) argv.push("--cwd", opts.cwd)
       if (opts?.extraArgs) argv.push(...opts.extraArgs)
@@ -449,10 +456,13 @@ export function withCliFixture<A, E>(
       // Either way we await proc.exited so the test scope doesn't leak.
       const proc = yield* Effect.acquireRelease(
         Effect.sync(() =>
-          Bun.spawn(["bun", ...bunArgv(argv, opts)], {
+          Bun.spawn(["bun", ...bunArgv(argv, spawnOpts)], {
             cwd: opts?.cwd ?? home,
             // PWD resolved absolute (matches Bun.spawn cwd resolution); opts.env.PWD wins.
-            env: { ...process.env, ...env, PWD: path.resolve(opts?.cwd ?? home), ...clockScaleEnv(opts), ...opts?.env },
+            env: {
+              ...process.env, ...env, PWD: path.resolve(opts?.cwd ?? home), ...clockScaleEnv(opts), ...opts?.env,
+              ...(sidecar ? { SILVERCODE_ACP_PROBE_FILE: sidecar, SILVERCODE_ACP_PROBE_LABEL: label } : {}),
+            },
             stdin: "pipe",
             stdout: "pipe",
             stderr: "pipe",
@@ -463,20 +473,27 @@ export function withCliFixture<A, E>(
           // window to exit, then SIGTERM. The Effect.timeoutOrElse expresses
           // exactly that race without raw setTimeout or Promise.race.
           Effect.gen(function* () {
-            yield* Effect.sync(() => p.stdin.end())
+            yield* Effect.sync(() => {
+              probe("child:eof:start")
+              p.stdin.end()
+              probe("child:eof:end")
+            })
             yield* Effect.promise(() => p.exited).pipe(
               Effect.timeoutOrElse({
                 duration: Duration.seconds(2),
                 orElse: () =>
                   Effect.sync(() => {
+                    probe("child:sigterm")
                     p.kill()
                   }),
               }),
             )
             yield* Effect.promise(() => p.exited)
+            yield* Effect.sync(() => probe("child:exit"))
           }).pipe(Effect.ignore),
       )
 
+      probe(`child:spawn pid=${proc.pid}`)
       const stderrChunks: string[] = []
       yield* forkStderrDrain(proc.stderr, stderrChunks)
 
@@ -496,6 +513,12 @@ export function withCliFixture<A, E>(
             } catch {
               parsed = { _rawLine: line }
             }
+            if (initializeId !== undefined && parsed && typeof parsed === "object" &&
+                "id" in parsed && parsed.id === initializeId && !("method" in parsed) &&
+                ("result" in parsed || "error" in parsed)) {
+              initializeId = undefined
+              probe("rpc.initialize:reader-before-enqueue")
+            }
             return Queue.offer(responses, parsed)
           }),
           Effect.ignore({ log: true }),
@@ -509,6 +532,9 @@ export function withCliFixture<A, E>(
         // and corrupt the ndjson framing.
         send: (msg: object) =>
           Effect.promise(async () => {
+            if (enabled && label && "method" in msg && msg.method === "initialize" && "id" in msg) {
+              initializeId = msg.id
+            }
             const ret = proc.stdin.write(JSON.stringify(msg) + "\n")
             if (typeof ret !== "number") await ret
           }),
