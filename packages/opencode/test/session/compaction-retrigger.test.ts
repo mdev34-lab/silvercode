@@ -1,14 +1,12 @@
 import { expect } from "bun:test"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Database } from "@opencode-ai/core/database/database"
-import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { SessionEvent } from "@opencode-ai/core/session/event"
-import { Effect, Fiber, Layer, Schema } from "effect"
+import { Effect, Layer } from "effect"
 import { ToolCatalog } from "@/tool/catalog"
 import { BackgroundJob } from "@/background/job"
 import { Command } from "@/command"
@@ -33,8 +31,6 @@ import { SessionCompaction } from "@/session/compaction"
 import { MessageV2 } from "@/session/message-v2"
 import { MessageID, PartID } from "@/session/schema"
 import { Provider } from "@/provider/provider"
-import { ProviderTest } from "../fake/provider"
-import { TestConfig } from "../fixture/config"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { SessionRevert } from "@/session/revert"
 import { SessionRunState } from "@/session/run-state"
@@ -204,6 +200,8 @@ const summaryRequests = (inputs: Record<string, unknown>[]) =>
     return serialized.includes("Create a new anchored summary") || serialized.includes("<prior-summary>")
   })
 
+const overflowUsage = { input: 11_500, output: 100 }
+
 it.instance(
   "overflow at step-finish runs exactly one automatic compaction before resuming work",
   () =>
@@ -214,32 +212,21 @@ it.instance(
       const prompt = yield* SessionPrompt.Service
       const sessions = yield* Session.Service
       const chat = yield* sessions.create({ title: "single compaction" })
-      // Main generation: finishes normally but reports usage above the usable
-      // limit (12_000 context - 1_000 output reserve = 11_000 usable).
-      yield* llm.push(reply().text("working on it").usage({ input: 11_500, output: 100 }).stop())
-      // Compaction summary request.
-      yield* llm.pushMatch(
-        ({ body }) => JSON.stringify(body).includes("Create a new anchored summary"),
-        reply().text("A concise summary of the work so far").stop(),
+      // Reported usage is above the usable limit (12_000 context - 1_000 output = 11_000).
+      yield* llm.push(reply().text("working on it").usage(overflowUsage).stop())
+      yield* llm.pushMatch(({ body }) => summaryRequests([body]).length > 0, reply().text("summary").stop())
+      yield* llm.push(reply().text("final answer").tool("finish", { reason: "success", result: "done" }).stop())
+      const result = yield* awaitWithTimeout(
+        prompt.prompt({ sessionID: chat.id, agent: "work", model, parts: [{ type: "text", text: "do the work" }] }),
+        "caller did not finish",
+        "15 seconds",
       )
-      // Post-compaction generation comes back under the limit.
-      yield* llm.push(reply().text("final answer").stop())
-      const fiber = yield* prompt
-        .prompt({
-          sessionID: chat.id,
-          agent: "work",
-          model,
-          parts: [{ type: "text", text: "do the work" }],
-        })
-        .pipe(Effect.forkChild)
-      yield* awaitWithTimeout(llm.wait(3), "overflow did not compact and resume", "15 seconds")
-      yield* Effect.sleep("2 seconds")
-      const inputs = yield* llm.inputs
+      expect(result.info.role).toBe("assistant")
+      if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
       const stored = yield* sessions.messages({ sessionID: chat.id })
       const compactionParts = stored.flatMap((message) => message.parts.filter((part) => part.type === "compaction"))
-      expect(summaryRequests(inputs)).toHaveLength(1)
+      expect(summaryRequests(yield* llm.inputs)).toHaveLength(1)
       expect(compactionParts).toHaveLength(1)
-      yield* Fiber.interrupt(fiber)
     }),
   30_000,
 )
@@ -254,48 +241,36 @@ it.instance(
       const prompt = yield* SessionPrompt.Service
       const sessions = yield* Session.Service
       const chat = yield* sessions.create({ title: "repeated compaction guard" })
-      // Every generation reports overflow usage. Before the per-lineage bound
-      // each one scheduled another compaction pass (observed: 11 passes in 12s).
+      // Summaries are always answerable; extra ones would be consumed if the loop stacked passes.
       yield* llm.pushMatchRepeat(
-        ({ body }) => {
-          const serialized = JSON.stringify(body)
-          return serialized.includes("Create a new anchored summary") || serialized.includes("<prior-summary>")
-        },
+        ({ body }) => summaryRequests([body]).length > 0,
         reply().text("A concise summary").stop().item(),
-        20,
+        5,
       )
-      yield* llm.pushMatchRepeat(
-        ({ body }) => {
-          const serialized = JSON.stringify(body)
-          return !serialized.includes("Create a new anchored summary") && !serialized.includes("<prior-summary>")
-        },
-        reply().text("working").usage({ input: 11_500, output: 100 }).stop().item(),
-        20,
+      // Three overflowing generations the provider still answers, then an explicit finish.
+      // Before the per-lineage bound each overflow scheduled another pass.
+      for (const n of [1, 2, 3]) yield* llm.push(reply().text(`working-${n}`).usage(overflowUsage).stop())
+      yield* llm.push(reply().text("done").tool("finish", { reason: "success", result: "done" }).stop())
+      const result = yield* awaitWithTimeout(
+        prompt.prompt({ sessionID: chat.id, agent: "work", model, parts: [{ type: "text", text: "do the work" }] }),
+        "caller did not finish",
+        "20 seconds",
       )
-      const fiber = yield* prompt
-        .prompt({
-          sessionID: chat.id,
-          agent: "work",
-          model,
-          parts: [{ type: "text", text: "do the work" }],
-        })
-        .pipe(Effect.forkChild)
-      yield* awaitWithTimeout(llm.wait(3), "overflow did not compact and resume", "15 seconds")
-      yield* Effect.sleep("3 seconds")
+      expect(result.info.role).toBe("assistant")
+      if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
       const inputs = yield* llm.inputs
       const stored = yield* sessions.messages({ sessionID: chat.id })
       const compactionParts = stored.flatMap((message) => message.parts.filter((part) => part.type === "compaction"))
-      const overflowed = stored.filter(
-        (message) =>
-          message.info.role === "assistant" && message.info.error?.name === SessionV1.ContextOverflowError.name,
-      )
-      // One compaction for the lineage; later generations that the provider
-      // still answers keep working without compacting the same history again
-      // or failing the turn.
       expect(summaryRequests(inputs)).toHaveLength(1)
       expect(compactionParts).toHaveLength(1)
-      expect(overflowed).toHaveLength(0)
-      yield* Fiber.interrupt(fiber)
+      // All four work generations ran: the turn kept making progress after the one compaction.
+      expect(inputs.length - summaryRequests(inputs).length).toBeGreaterThanOrEqual(3)
+      // The scripted finish tool actually completed, and no request went unmatched.
+      const finished = stored
+        .flatMap((message) => message.parts)
+        .some((part) => part.type === "tool" && part.tool === "finish" && part.state.status === "completed")
+      expect(finished).toBe(true)
+      expect(yield* llm.misses).toEqual([])
     }),
   30_000,
 )
@@ -363,6 +338,10 @@ it.instance("review: hard overflow after compaction emits one terminal notificat
     }
     expect(summaryRequests(yield* llm.inputs)).toHaveLength(1)
     expect(errors.map((x) => x.name)).toEqual(["ContextOverflowError"])
+    // The saved error is the same typed payload the processor emitted.
+    if (result.info.role === "assistant") expect(result.info.error).toEqual(errors[0])
+    const messageText = errors[0]?.data && "message" in errors[0].data ? String(errors[0].data.message) : ""
+    expect(messageText).not.toContain("after automatic compaction")
   }),
   18_000,
 )

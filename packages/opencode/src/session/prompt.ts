@@ -2639,10 +2639,11 @@ const layer = Layer.effect(
               // in replay, brings the same oversized request back, so the passes
               // stack back-to-back without converging.
               if (autoCompactionAttempts.has(root)) {
-                if (handle.message.finish) {
-                  // The provider still answered the post-compaction generation;
-                  // only the local usage threshold tripped again. Keep the turn
-                  // working instead of compacting the same history twice.
+                const overflow = handle.overflowError
+                if (!overflow) {
+                  // No provider rejection: only the local usage threshold tripped
+                  // again on an answered generation. Keep the turn working instead
+                  // of compacting the same history twice.
                   yield* Effect.logWarning("skipping repeated automatic compaction for an answered prompt", {
                     "session.id": sessionID,
                     messageID: handle.message.id,
@@ -2651,16 +2652,9 @@ const layer = Layer.effect(
                   return "continue" as const
                 }
                 // The provider rejected the request outright after a fresh
-                // compaction: this is a real dead end, not a threshold nudge.
-                // Surface the overflow once instead of looping compaction.
-                const error = new SessionV1.ContextOverflowError({
-                  message:
-                    "Context still exceeds the model limit after automatic compaction. Start a new session or reduce the request.",
-                }).toObject()
-                // The processor already published Session.Event.Error for this
-                // overflow in halt; persist the terminal state without emitting
-                // a second notification for the same episode.
-                handle.message.error = error
+                // compaction: a real dead end. The processor already published
+                // this exact error; persist the same payload without a second event.
+                handle.message.error = overflow
                 handle.message.finish = "error"
                 handle.message.time.completed = Date.now()
                 yield* sessions.updateMessage(handle.message)
