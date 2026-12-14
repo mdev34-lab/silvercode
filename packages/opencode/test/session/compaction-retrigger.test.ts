@@ -345,3 +345,145 @@ it.instance("review: hard overflow after compaction emits one terminal notificat
   }),
   18_000,
 )
+
+it.instance(
+  "review: hard overflow after a completed step replays the turn",
+  () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const llm = yield* TestLLMServer
+      yield* writeConfig(directory, llm.url)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "stale finish first site" })
+      // Deterministic seed: an earlier turn completed via the finish tool, giving
+      // the overflow compaction earlier context to summarize.
+      yield* llm.push(reply().text("early answer").tool("finish", { reason: "success", result: "done" }).stop())
+      const setup = yield* awaitWithTimeout(
+        prompt.prompt({ sessionID: chat.id, agent: "work", model, parts: [{ type: "text", text: "setup question" }] }),
+        "setup caller did not finish",
+        "15 seconds",
+      )
+      expect(setup.info.role).toBe("assistant")
+      // Step 1 completes with a real tool call; the step-2 request is rejected
+      // outright. Note: each generation gets a fresh assistant message from the
+      // run loop, so the rejected step's own message never carries the completed
+      // step's finish - this characterizes the replay behavior, not a stale read.
+      yield* llm.push(reply().text("step one").tool("glob", { pattern: "*" }))
+      yield* llm.push(
+        httpError(400, {
+          error: { message: "maximum context length exceeded", type: "invalid_request_error", code: "context_length_exceeded" },
+        }),
+      )
+      yield* llm.pushMatch(({ body }) => summaryRequests([body]).length > 0, reply().text("A concise summary").stop())
+      yield* llm.pushMatchRepeat(
+        ({ body }) => summaryRequests([body]).length === 0,
+        reply().text("ok").tool("finish", { reason: "success", result: "done" }).stop().item(),
+        5,
+      )
+      const result = yield* awaitWithTimeout(
+        prompt.prompt({ sessionID: chat.id, agent: "work", model, parts: [{ type: "text", text: "do the work" }] }),
+        "caller did not settle",
+        "20 seconds",
+      )
+      expect(result.info.role).toBe("assistant")
+      // Hard first: the triggering caller finished cleanly - no error on its
+      // answer, and the answer completed through the finish tool.
+      if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
+      expect(
+        result.parts.some((part) => part.type === "tool" && part.tool === "finish" && part.state.status === "completed"),
+      ).toBe(true)
+      const inputs = yield* llm.inputs
+      const stored = yield* sessions.messages({ sessionID: chat.id })
+      const compactionParts = stored.flatMap((message) => message.parts.filter((part) => part.type === "compaction"))
+      expect(compactionParts).toHaveLength(1)
+      expect(summaryRequests(inputs)).toHaveLength(1)
+      // The triggering caller is omitted from the summary input and replayed
+      // into work; the seed turn is summarized, not replayed.
+      const summaryBody = JSON.stringify(summaryRequests(inputs).at(-1))
+      expect(summaryBody).toContain("setup question")
+      expect(summaryBody).not.toContain("do the work")
+      const replayed = stored.filter(
+        (message) =>
+          message.info.role === "user" &&
+          message.parts.some((part) => part.type === "text" && part.text === "do the work"),
+      )
+      expect(replayed).toHaveLength(2)
+      const seeds = stored.filter(
+        (message) =>
+          message.info.role === "user" &&
+          message.parts.some((part) => part.type === "text" && part.text === "setup question"),
+      )
+      expect(seeds).toHaveLength(1)
+      expect(yield* llm.misses).toEqual([])
+    }),
+  30_000,
+)
+
+it.instance("review: exhausted first projection compacts once and persists the provider error", () =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    const llm = yield* TestLLMServer
+    yield* writeConfig(directory, llm.url)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const events = yield* EventV2Bridge.Service
+    const chat = yield* sessions.create({ title: "exhausted projection" })
+    const errors: Array<NonNullable<SessionV1.Assistant["error"]>> = []
+    const reports: Array<{ outcome: string; tokens?: number; limit?: number }> = []
+    const off = yield* events.listen((event) => {
+      if (event.type === Session.Event.Error.type) {
+        const data = event.data as typeof Session.Event.Error.data.Type
+        if (data.sessionID === chat.id && data.error) errors.push(data.error)
+        return Effect.void
+      }
+      if (event.type === SessionEvent.Context.Prepared.type) {
+        const data = event.data as (typeof SessionEvent.Context.Prepared.Type)["data"] & { sessionID: string }
+        if (data.sessionID === chat.id) reports.push({ outcome: data.outcome, tokens: data.tokens, limit: data.limit })
+      }
+      return Effect.void
+    })
+    yield* Effect.addFinalizer(() => off)
+    // Protected user text alone exceeds the usable limit: the very first
+    // projection is exhausted, so the replay compaction fires before any
+    // generation. The re-dispatched request is still oversized and rejected.
+    yield* llm.pushMatch(({ body }) => summaryRequests([body]).length > 0, reply().text("A concise summary").stop())
+    yield* llm.push(
+      httpError(400, {
+        error: { message: "maximum context length exceeded", type: "invalid_request_error", code: "context_length_exceeded" },
+      }),
+    )
+    const result = yield* awaitWithTimeout(
+      prompt.prompt({
+        sessionID: chat.id,
+        agent: "work",
+        model,
+        parts: [{ type: "text", text: Array.from({ length: 20_000 }, (_, i) => "w" + i).join(" ") }],
+      }),
+      "caller did not settle",
+      "15 seconds",
+    )
+    expect(result.info.role).toBe("assistant")
+    if (result.info.role === "assistant") {
+      expect(result.info.finish).toBe("error")
+      expect(result.info.error?.name).toBe("ContextOverflowError")
+    }
+    const inputs = yield* llm.inputs
+    const seq = inputs.map((body) => (summaryRequests([body]).length ? "SUMMARY" : "WORK"))
+    // SUMMARY before any WORK is the structural proof that the exhausted
+    // escalation (prompt.ts) fired pre-dispatch: it is the only trigger that
+    // compacts before a generation. The pre-summary estimate is not published
+    // by design; the redispatch report necessarily shows the reduced view
+    // (the compacted parent text leaves the projection), so it reads untouched.
+    expect(seq).toEqual(["SUMMARY", "WORK"])
+    expect(reports.length).toBeGreaterThanOrEqual(1)
+    const stored = yield* sessions.messages({ sessionID: chat.id })
+    const compactionParts = stored.flatMap((message) => message.parts.filter((part) => part.type === "compaction"))
+    expect(compactionParts).toHaveLength(1)
+    // One published error, and the persisted payload is the same typed error.
+    expect(errors.map((x) => x.name)).toEqual(["ContextOverflowError"])
+    if (result.info.role === "assistant") expect(result.info.error).toEqual(errors[0])
+    expect(yield* llm.misses).toEqual([])
+  }),
+  30_000,
+)

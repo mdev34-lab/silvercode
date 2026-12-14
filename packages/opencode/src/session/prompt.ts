@@ -2670,7 +2670,9 @@ const layer = Layer.effect(
                 agent: lastUser.agent,
                 model: latestSelection,
                 auto: true,
-                overflow: !handle.message.finish,
+                // The processor's own outcome, not the finish marker: a completed
+                // earlier step leaves finish set when a later step hard-overflows.
+                overflow: handle.overflowError !== undefined,
               })
             }
             return "continue" as const
