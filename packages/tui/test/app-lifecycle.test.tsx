@@ -596,7 +596,7 @@ test("fatal bootstrap after session mount does not print the session epilogue", 
     await waitUntil(() => api?.route.current.name === "session" && api.state.session.get("dummy")?.title === "Demo session")
     await setup.renderOnce()
     failBootstrap = true
-    events.emit({ directory, payload: { id: "evt_fatal_reboot", type: "server.instance.disposed", properties: {} } })
+    events.emit({ directory, payload: { id: "evt_fatal_reboot", type: "server.instance.disposed", properties: { directory } } })
     await task
 
     expect(process.exitCode).toBe(1)
