@@ -9,6 +9,7 @@ describe("opencode mcp add (non-interactive subprocess)", () => {
     ({ home, opencode }) =>
       Effect.gen(function* () {
         const result = yield* opencode.spawn([
+          "--print-logs",
           "mcp",
           "add",
           "github",
@@ -20,6 +21,7 @@ describe("opencode mcp add (non-interactive subprocess)", () => {
           "X-Option=one=two",
         ])
         opencode.expectExit(result, 0)
+        expect(result.stderr).not.toContain("creating instance")
 
         const config = yield* Effect.promise(() =>
           Bun.file(path.join(home, ".config", "opencode", "opencode.json")).json(),
@@ -41,6 +43,7 @@ describe("opencode mcp add (non-interactive subprocess)", () => {
     ({ home, opencode }) =>
       Effect.gen(function* () {
         const result = yield* opencode.spawn([
+          "--print-logs",
           "mcp",
           "add",
           "local",
@@ -56,6 +59,7 @@ describe("opencode mcp add (non-interactive subprocess)", () => {
           "two words",
         ])
         opencode.expectExit(result, 0)
+        expect(result.stderr).not.toContain("creating instance")
 
         const config = yield* Effect.promise(() =>
           Bun.file(path.join(home, ".config", "opencode", "opencode.json")).json(),
