@@ -118,7 +118,7 @@ test("resolves a session move keybind", () => {
 test("resolves yolo permission keybindings", () => {
   const config = resolve({}, { terminalSuspend: true })
   expect(config.keybinds.has("permission.mode")).toBe(true)
-  expect(config.keybinds.get("permission.mode")).toMatchObject([{ key: "<leader>y" }])
+  expect(config.keybinds.get("permission.mode")).toMatchObject([{ key: "<leader>Y" }])
 })
 
 test("disables suspend and assigns ctrl+z to undo when unsupported", () => {

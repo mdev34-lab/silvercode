@@ -11,6 +11,7 @@ import { TuiConfigProvider } from "../../../src/config"
 import { TuiKeybind } from "../../../src/config/keybind"
 import { OpencodeKeymapProvider } from "../../../src/keymap"
 import diffViewerPlugin from "../../../src/feature-plugins/system/diff-viewer"
+import { tmpdir } from "../../fixture/fixture"
 import { createTuiPluginApi } from "../../fixture/tui-plugin"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 import { TestTuiContexts } from "../../fixture/tui-environment"
@@ -105,6 +106,7 @@ async function renderDiffViewer(
   height = 20,
   initialRoute?: TuiRouteCurrent,
   holdSelectedRequestUntilCommandObserved = false,
+  kv?: { state: string; release: () => Promise<void> },
 ) {
   let releaseSelectedRequest: (() => void) | undefined
   const selectedRequestGate = holdSelectedRequestUntilCommandObserved
@@ -174,7 +176,7 @@ async function renderDiffViewer(
     if (!initialRoute) commands.get("diff.open")?.run?.({} as never)
 
     return (
-      <TestTuiContexts>
+      <TestTuiContexts paths={kv && { state: kv.state }}>
         <OpencodeKeymapProvider keymap={keymap}>
           <TuiConfigProvider config={config}>
             <KVProvider>
@@ -203,16 +205,24 @@ async function renderDiffViewer(
     if (current.params.mode === "last-turn") return sessionDiffInput !== undefined
     return vcsDiffInput !== undefined
   }
-  await waitForViewerReadyAndCleanup(app, () =>
-    waitForViewerReady(
+  await waitForViewerReadyAndCleanup(app, async () => {
+    if (kv) {
+      // Establish ordering without racing a wall-clock delay against renderer startup.
+      await renderWithin(app, performance.now() + MOUNT_DEADLINE_MS)
+      expect(mounted).toBe(false)
+      expect(commands.has("diff.close")).toBe(false)
+      expect(vcsDiffInput).toBeUndefined()
+      await kv.release()
+    }
+    await waitForViewerReady(
       app,
       commands,
       "diff.close",
       selectedRequestReady,
       holdSelectedRequestUntilCommandObserved ? () => setTimeout(() => releaseSelectedRequest?.(), 0) : undefined,
       () => mounted,
-    ),
-  )
+    )
+  })
   return {
     app,
     commands,
@@ -303,12 +313,24 @@ test("branch diff source requests branch VCS diff", async () => {
 })
 
 test("viewer waits for a slow KV state lock before requesting the branch diff", async () => {
-  const { lockPromise } = await holdKvLock(400)
+  await using state = await tmpdir()
+  await Bun.write(path.join(state.path, "kv.json"), "{}")
+  const gate = Promise.withResolvers<void>()
+  const { lockPromise } = await holdKvLock(state.path, gate.promise)
   try {
-    const viewer = await renderDiffViewer([], 20, {
-      name: "diff",
-      params: { mode: "branch", sessionID: "session-1", returnRoute: startRoute },
-    })
+    const viewer = await renderDiffViewer(
+      [],
+      20,
+      { name: "diff", params: { mode: "branch", sessionID: "session-1", returnRoute: startRoute } },
+      false,
+      {
+        state: state.path,
+        release: async () => {
+          gate.resolve()
+          await lockPromise
+        },
+      },
+    )
     try {
       expect(viewer.current()).toEqual({
         name: "diff",
@@ -320,6 +342,7 @@ test("viewer waits for a slow KV state lock before requesting the branch diff", 
       viewer.app.renderer.destroy()
     }
   } finally {
+    gate.resolve()
     await lockPromise
   }
 })
@@ -388,7 +411,7 @@ test("diff viewer mount deadline bounds a pending render and observes its late r
 test("KV lock helper propagates an acquisition rejection", async () => {
   const controller = new AbortController()
   controller.abort()
-  await expect(holdKvLock(400, controller.signal)).rejects.toBeDefined()
+  await expect(holdKvLock("unused", Promise.resolve(), controller.signal)).rejects.toBeDefined()
 })
 
 test("last-turn diff source requests session diff", async () => {
@@ -408,16 +431,16 @@ test("last-turn diff source requests session diff", async () => {
   }
 })
 
-const MOUNT_DEADLINE_MS = 2000 // Deadline for the KV provider to mount children (real lock + read settle); a 400ms held lock mounts in about 0.55s. Leaves most of Bun's test host budget for the unchanged post-mount loop and cleanup.
+const MOUNT_DEADLINE_MS = 2000 // Keep mount bounded separately from the selected-request wait and cleanup.
 
-async function holdKvLock(durationMs: number, signal?: AbortSignal) {
+async function holdKvLock(state: string, untilReleased: Promise<void>, signal?: AbortSignal) {
   let acquired!: () => void
   const lockAcquired = new Promise<void>((resolve) => {
     acquired = resolve
   })
-  const lockPromise = Flock.withLock(`tui-kv:${path.join(`/tmp/opencode/state-${process.pid}`, "kv.json")}`, () => {
+  const lockPromise = Flock.withLock(`tui-kv:${path.join(state, "kv.json")}`, () => {
     acquired()
-    return new Promise<void>((resolve) => setTimeout(resolve, durationMs))
+    return untilReleased
   }, { signal })
   await Promise.race([lockAcquired, lockPromise])
   return { lockPromise }
