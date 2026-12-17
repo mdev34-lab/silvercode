@@ -3,7 +3,7 @@ import { spawn } from "child_process"
 import fs from "fs/promises"
 import path from "path"
 import os from "os"
-import { Cause, Effect, Exit } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Option } from "effect"
 import { testEffect } from "../lib/effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -131,6 +131,53 @@ describe("util.effect-flock", () => {
 
       expect(yield* Effect.promise(() => exists(lockDir))).toBe(false)
       yield* Effect.promise(() => fs.rm(tmp, { recursive: true, force: true }))
+    }),
+  )
+
+  it.live(
+    "interrupts a contending waiter without releasing the owner's lock",
+    Effect.gen(function* () {
+      const flock = yield* EffectFlock.Service
+      const tmp = yield* Effect.acquireRelease(
+        Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "eflock-test-"))),
+        (dir) => Effect.promise(() => fs.rm(dir, { recursive: true, force: true })),
+      )
+      const dir = path.join(tmp, "locks")
+      const key = "eflock:interrupt-waiter"
+      const meta = path.join(lock(dir, key), "meta.json")
+      const readOwner = () => Effect.promise(() => readJson<{ token: string }>(meta))
+      const result = yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* flock.acquire(key, dir)
+          const owner = yield* readOwner()
+          const waiting = yield* Deferred.make<void>()
+          const tracer = yield* Effect.tracer
+          const waiter = yield* flock.withLock(Effect.die("contender acquired the owner's lock"), key, dir).pipe(
+            Effect.withTracer({
+              ...tracer,
+              span: (options) => {
+                const span = tracer.span(options)
+                if (options.name === "EffectFlock.tryAcquire") Deferred.doneUnsafe(waiting, Effect.void)
+                return span
+              },
+            }),
+            Effect.withTracerEnabled(true),
+            Effect.forkChild,
+          )
+          yield* Deferred.await(waiting).pipe(Effect.timeout("2 seconds"))
+          const interrupt = yield* Fiber.interrupt(waiter).pipe(Effect.forkChild)
+          const stopped = yield* Fiber.await(interrupt).pipe(Effect.timeoutOption("2 seconds"))
+          const current = yield* readOwner()
+          return { waiter, stopped, owner, current }
+        }),
+      )
+      // Release the owner first so the old implementation can unwind on failure.
+      const exit = yield* Fiber.await(result.waiter)
+      expect(Option.isSome(result.stopped)).toBe(true)
+      expect(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)).toBe(true)
+      expect(result.current.token).toBe(result.owner.token)
+      yield* Effect.scoped(flock.acquire(key, dir))
+      expect(yield* Effect.promise(() => exists(lock(dir, key)))).toBe(false)
     }),
   )
 

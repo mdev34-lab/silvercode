@@ -196,6 +196,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const global = yield* Global.Service
   const exit = {
     epilogue: undefined as string | undefined,
+    epilogueAtExit: undefined as string | undefined,
     reason: undefined as unknown,
     consoleLogs: "",
     intentional: false,
@@ -345,6 +346,8 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                 if (renderer.isDestroyed) return
                 if (reason === undefined) exit.intentional = true
                 exit.reason = reason
+                // Session cleanup clears the live epilogue when the renderer unmounts.
+                exit.epilogueAtExit = exit.epilogue
                 void destroyRenderer(renderer)
               }}
             >
@@ -450,7 +453,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         }, renderer)
       })
       yield* Deferred.await(shutdown)
-      return { epilogue: exit.epilogue, reason: exit.reason, consoleLogs: exit.consoleLogs }
+      return { epilogue: exit.epilogueAtExit ?? exit.epilogue, reason: exit.reason, consoleLogs: exit.consoleLogs }
     }),
   )
   yield* Effect.sync(() => {

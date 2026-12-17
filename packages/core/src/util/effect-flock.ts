@@ -216,17 +216,6 @@ export namespace EffectFlock {
           }),
         )
 
-      // -- retry wrapper (preserves Handle type) --
-
-      const acquireHandle = (lockfile: string, key: string): Effect.Effect<Handle, LockError> =>
-        tryAcquireLockDir(lockfile, key).pipe(
-          Effect.retry({
-            while: (err) => err._tag === "NotAcquired",
-            schedule: retrySchedule,
-          }),
-          Effect.catchTag("NotAcquired", () => Effect.fail(new LockTimeoutError({ key }))),
-        )
-
       // -- release --
 
       const release = (handle: Handle) =>
@@ -256,8 +245,25 @@ export namespace EffectFlock {
 
         const lockfile = path.join(lockDir, Hash.fast(key) + ".lock")
 
-        // acquireRelease: acquire is uninterruptible, release is guaranteed
-        const handle = yield* Effect.acquireRelease(acquireHandle(lockfile, key), (handle) => release(handle))
+        // Claiming a lock and registering its release must be atomic with respect
+        // to interruption. Waiting between failed claims must remain interruptible.
+        const attempt = Effect.uninterruptible(
+          tryAcquireLockDir(lockfile, key).pipe(
+            Effect.tap((handle) => Effect.addFinalizer(() => release(handle))),
+            Effect.map((handle): Option.Option<Handle> => Option.some(handle)),
+            // A pending interrupt can win as the mask ends. Do not let the
+            // retry-only error escape before interruptibility is restored.
+            Effect.catchTag("NotAcquired", () => Effect.succeed(Option.none<Handle>())),
+          ),
+        )
+        const handle = yield* attempt.pipe(
+          Effect.flatMap((claim) => Option.isSome(claim) ? Effect.succeed(claim.value) : Effect.fail(new NotAcquired())),
+          Effect.retry({
+            while: (err) => err._tag === "NotAcquired",
+            schedule: retrySchedule,
+          }),
+          Effect.catchTag("NotAcquired", () => Effect.fail(new LockTimeoutError({ key }))),
+        )
 
         // Heartbeat fiber — scoped, so it's interrupted before release runs
         yield* fs
