@@ -247,7 +247,17 @@ export namespace EffectFlock {
 
         // Claiming a lock and registering its release must be atomic with respect
         // to interruption. Waiting between failed claims must remain interruptible.
-        const handle = yield* Effect.acquireRelease(tryAcquireLockDir(lockfile, key), release).pipe(
+        const attempt = Effect.uninterruptible(
+          tryAcquireLockDir(lockfile, key).pipe(
+            Effect.tap((handle) => Effect.addFinalizer(() => release(handle))),
+            Effect.map((handle): Option.Option<Handle> => Option.some(handle)),
+            // A pending interrupt can win as the mask ends. Do not let the
+            // retry-only error escape before interruptibility is restored.
+            Effect.catchTag("NotAcquired", () => Effect.succeed(Option.none<Handle>())),
+          ),
+        )
+        const handle = yield* attempt.pipe(
+          Effect.flatMap((claim) => Option.isSome(claim) ? Effect.succeed(claim.value) : Effect.fail(new NotAcquired())),
           Effect.retry({
             while: (err) => err._tag === "NotAcquired",
             schedule: retrySchedule,
