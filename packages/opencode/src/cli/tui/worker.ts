@@ -8,6 +8,7 @@ import { ServerAuth } from "@/server/auth"
 import { writeHeapSnapshot } from "node:v8"
 import { Heap } from "@/cli/heap"
 import { AppRuntime } from "@/effect/app-runtime"
+import { MemoryRuntime } from "@/memory/runtime"
 import { Effect } from "effect"
 import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
 
@@ -147,6 +148,24 @@ export const rpc = {
       headers: Object.fromEntries(response.headers.entries()),
       body,
     }
+  },
+  memory(input: {
+    project: string
+    directory: string
+    id?: string
+    query?: string
+    scope?: "all" | "project" | "profile"
+    recent?: boolean
+    page?: number
+  }) {
+    const key = MemoryRuntime.projectKey(input.project, input.directory)
+    return AppRuntime.runPromise(
+      MemoryRuntime.access((store) =>
+        input.id
+          ? { entries: [], more: false, detail: store.read(key, input.id) }
+          : { ...store.list(key, input), detail: undefined },
+      ),
+    )
   },
   snapshot() {
     const result = writeHeapSnapshot("server.heapsnapshot")

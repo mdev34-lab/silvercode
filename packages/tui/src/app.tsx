@@ -49,6 +49,7 @@ import { DialogThemeList } from "./component/dialog-theme-list"
 import { DialogHelp } from "./ui/dialog-help"
 import { DialogAgent } from "./component/dialog-agent"
 import { DialogSessionList } from "./component/dialog-session-list"
+import { DialogMemory, type MemoryLoader } from "./component/dialog-memory"
 import { DialogWorkspaceList } from "./component/dialog-workspace-list"
 import { DialogConsoleOrg } from "./component/dialog-console-org"
 import { ThemeProvider, useTheme } from "./context/theme"
@@ -153,6 +154,7 @@ export type TuiInput = {
   args: Args
   config: TuiConfig.Resolved
   onSnapshot?: () => Promise<string[]>
+  memory?: MemoryLoader
   directory?: string
   fetch?: typeof fetch
   headers?: RequestInit["headers"]
@@ -415,6 +417,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                                     <LocationProvider>
                                                                       <App
                                                                         onSnapshot={input.onSnapshot}
+                                                                        memory={input.memory}
                                                                         pluginHost={input.pluginHost}
                                                                       />
                                                                     </LocationProvider>
@@ -464,7 +467,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   })
 })
 
-function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPluginHost }) {
+function App(props: { onSnapshot?: () => Promise<string[]>; memory?: MemoryLoader; pluginHost: TuiPluginHost }) {
   const startup = useTuiStartup()
   const tuiConfig = useTuiConfig()
   const route = useRoute()
@@ -697,6 +700,25 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         slashAliases: ["resume", "continue"],
         run: () => {
           dialog.replace(() => <DialogSessionList />)
+        },
+      },
+      {
+        name: "memory.list",
+        title: "Inspect local memory",
+        category: "Session",
+        slashName: "memory",
+        hidden: !props.memory,
+        run: () => {
+          if (!props.memory) return
+          const current = route.data.type === "session" ? sync.session.get(route.data.sessionID) : undefined
+          const projectID = current?.projectID ?? project.project()
+          const directory = current?.directory ?? project.instance.directory()
+          if (!projectID || !directory) {
+            toast.show({ variant: "warning", message: "Wait for the project to finish loading before opening memory." })
+            return
+          }
+          const load = props.memory
+          dialog.replace(() => <DialogMemory load={load} target={{ project: projectID, directory }} />)
         },
       },
       {

@@ -24,6 +24,7 @@ import { formatKeyBindings, useBindings, useKeymapSelector } from "../keymap"
 export interface DialogSelectProps<T> {
   title: string
   titleView?: JSX.Element
+  listHeader?: JSX.Element
   placeholder?: string
   footer?: JSX.Element
   emptyView?: JSX.Element
@@ -662,6 +663,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
           </box>
         </Show>
       </box>
+      {props.listHeader}
       <box flexGrow={1} flexShrink={1}>
         <Show
           when={grouped().length > 0}
@@ -834,7 +836,9 @@ function Option(props: {
     return theme.text
   })
   const titleColumn = createMemo(() => props.titleColumn)
-  const titleCell = createMemo(() => titleColumn() ?? (props.descriptionAlign === "right" ? props.titleWidth : undefined))
+  const titleCell = createMemo(
+    () => titleColumn() ?? (props.descriptionAlign === "right" ? props.titleWidth : undefined),
+  )
 
   return (
     <>
