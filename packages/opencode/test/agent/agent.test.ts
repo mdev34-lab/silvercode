@@ -72,6 +72,31 @@ it.instance("work agent has correct default properties", () =>
   }),
 )
 
+it.instance("work memory use does not ask by default except to archive", () =>
+  Effect.gen(function* () {
+    const work = yield* load((svc) => svc.get("work"))
+    expect(Permission.evaluate("memory_search", "search", work.permission).action).toBe("allow")
+    expect(Permission.evaluate("memory_read", "mem_sample", work.permission).action).toBe("allow")
+    expect(Permission.evaluate("memory_save", "user:preferred_name", work.permission).action).toBe("allow")
+    expect(Permission.evaluate("memory_update", "mem_sample", work.permission).action).toBe("allow")
+    expect(Permission.evaluate("memory_delete", "archive:mem_sample", work.permission).action).toBe("ask")
+    const explore = yield* load((svc) => svc.get("explore"))
+    expect(Permission.evaluate("memory_save", "user:preferred_name", explore.permission).action).toBe("deny")
+  }),
+)
+
+it.instance(
+  "explicit memory permissions still override defaults",
+  () =>
+    Effect.gen(function* () {
+      const work = yield* load((svc) => svc.get("work"))
+      expect(Permission.evaluate("memory_read", "mem_sample", work.permission).action).toBe("deny")
+      expect(Permission.evaluate("memory_save", "user:preferred_name", work.permission).action).toBe("ask")
+      expect(Permission.evaluate("memory_delete", "archive:mem_sample", work.permission).action).toBe("allow")
+    }),
+  { config: { permission: { memory_read: "deny", memory_save: "ask", memory_delete: "allow" } } },
+)
+
 it.instance("plan agent denies edits except .opencode/plans/*", () =>
   Effect.gen(function* () {
     const plan = yield* load((svc) => svc.get("plan"))
