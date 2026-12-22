@@ -3,6 +3,8 @@ import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Config } from "@/config/config"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { Provider } from "@/provider/provider"
+import { FreeMode } from "@/provider/free-mode"
+import { FreeModeRuntime } from "@/provider/free-mode-runtime"
 
 import { generateObject, streamObject, type ModelMessage } from "ai"
 import { Truncate } from "@/tool/truncate"
@@ -86,7 +88,7 @@ export interface Interface {
       whenToUse: string
       systemPrompt: string
     },
-    Provider.DefaultModelError
+    Provider.DefaultModelError | FreeMode.NoRouteError
   >
 }
 
@@ -468,6 +470,11 @@ const layer = Layer.effect(
         description: string
         model?: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
       }) {
+        const release = yield* FreeModeRuntime.manualLease().pipe(Effect.orElseSucceed(() => undefined))
+        if (!release)
+          return yield* Effect.fail(
+            new FreeMode.NoRouteError("Agent generation is unavailable with Free Mode on. No inference request sent."),
+          )
         const cfg = yield* config.get()
         const model = input.model ?? (yield* provider.defaultModel())
         const resolved = yield* provider.getModel(model.providerID, model.modelID)
@@ -532,7 +539,7 @@ const layer = Layer.effect(
         }
 
         return yield* Effect.promise(() => generateObject(params).then((r) => r.object))
-      }),
+      }, Effect.scoped),
     })
   }),
 )

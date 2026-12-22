@@ -1,0 +1,108 @@
+import { expect, test } from "bun:test"
+import { FreeMode } from "../../src/provider/free-mode"
+
+const glm = {
+  id: "z-ai/glm-5.3:free",
+  context_length: 1000000,
+  top_provider: { max_completion_tokens: 12000 },
+  architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+  supported_parameters: ["tools"],
+  pricing: { prompt: "0", completion: "0.0" },
+}
+
+test("admits only versioned curated coding routes with explicit zero pricing and tools", () => {
+  expect(FreeMode.eligibility({ data: [glm] })).toEqual([{ id: glm.id, context: 1000000, output: 12000 }])
+  for (const model of [
+    { ...glm, id: "openrouter/free" },
+    { ...glm, id: "liquid/lfm-3-1.7b:free" },
+    { ...glm, id: "meta-llama/llama-guard-3-8b:free" },
+    { ...glm, id: "~z-ai/glm-latest:free" },
+    { ...glm, pricing: { prompt: "0" } },
+    { ...glm, pricing: { prompt: "0", completion: "-1" } },
+    { ...glm, pricing: { ...glm.pricing, request: "0.001" } },
+    { ...glm, pricing: { ...glm.pricing, request: null } },
+    { ...glm, supported_parameters: [] },
+  ])
+    expect(FreeMode.eligibility({ data: [model] })).toEqual([])
+  expect(FreeMode.eligibility({ data: [glm, glm] })).toEqual([])
+})
+
+test("locks the actual wire body and rejects altered or separately billed routes", () => {
+  const route = FreeMode.eligibility({ data: [glm] })[0]!
+  const body = { model: route.id, messages: [{ role: "user", content: "test" }], stream: true }
+  expect(JSON.parse(FreeMode.safeBody({ ...body, provider: { max_price: { prompt: 100 } } }, route))).toEqual({
+    ...body,
+    provider: {
+      allow_fallbacks: false,
+      require_parameters: true,
+      only: ["decart/fp4"],
+      max_price: { prompt: 0, completion: 0, request: 0, image: 0 },
+    },
+  })
+  for (const request of [
+    { ...body, model: "z-ai/glm-5.3" },
+    { ...body, models: ["z-ai/glm-5.3"] },
+    { ...body, plugins: [{ id: "web" }] },
+    { ...body, service_tier: "priority" },
+    { ...body, tools: [{ type: "web_search" }] },
+    {
+      ...body,
+      messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/image" } }] }],
+    },
+  ])
+    expect(() => FreeMode.safeBody(request, route)).toThrow(FreeMode.NoRouteError)
+})
+
+test("requires an exact, active, zero-priced endpoint with no service tier", () => {
+  const route = FreeMode.eligibility({ data: [glm] })[0]!
+  const endpoint = {
+    model_id: route.id,
+    tag: "decart/fp4",
+    status: 0,
+    service_tier: null,
+    pricing: glm.pricing,
+    supported_parameters: ["tools"],
+  }
+  const details = (...endpoints: unknown[]) => ({ data: { id: route.id, endpoints } })
+  expect(FreeMode.endpointMatches(route, details(endpoint))).toBe(true)
+  expect(FreeMode.endpointMatches(route, details(endpoint, endpoint))).toBe(false)
+  expect(FreeMode.endpointMatches(route, details({ ...endpoint, pricing: { ...glm.pricing, request: "0.01" } }))).toBe(
+    false,
+  )
+  expect(FreeMode.endpointMatches(route, details({ ...endpoint, tag: "paid-provider" }))).toBe(false)
+  expect(FreeMode.endpointMatches(route, details({ ...endpoint, service_tier: "priority" }))).toBe(false)
+})
+
+test("validates separate inference and policy keys against the same workspace and refuses unknown side routes", async () => {
+  const workspace = "00000000-1234-1234-1234-000000000000"
+  const hits: string[] = []
+  let byok: unknown = []
+  let shadow: unknown = []
+  let shadowStatus = 200
+  const fetcher = (async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(input)
+    hits.push(url.pathname)
+    expect(init?.redirect).toBe("error")
+    if (url.pathname === "/api/v1/key") {
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer inference")
+      return Response.json({ data: { workspace_id: workspace, is_management_key: false, is_provisioning_key: false } })
+    }
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer policy")
+    expect(url.searchParams.get("workspace_id")).toBe(workspace)
+    if (url.pathname === "/api/v1/byok") return Response.json({ data: byok })
+    return Response.json({ data: shadow }, { status: shadowStatus })
+  }) as typeof fetch
+  expect(await FreeMode.verifyAccount("inference", undefined, fetcher)).toBe(false)
+  expect(await FreeMode.verifyAccount("inference", "inference", fetcher)).toBe(false)
+  expect(hits).toEqual([])
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(true)
+  expect(hits.sort()).toEqual(["/api/v1/byok", "/api/v1/key", "/api/v1/routing/shadow-rules"])
+  byok = [{ disabled: false }]
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
+  byok = [{ disabled: true }]
+  shadow = [{ enabled: true }]
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
+  shadow = []
+  shadowStatus = 403
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
+})

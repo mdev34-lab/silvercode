@@ -30,6 +30,7 @@ import { SessionV2 } from "@opencode-ai/core/session"
 import { Snapshot } from "@opencode-ai/core/snapshot"
 import { ContextSnapshotDecodeError } from "@opencode-ai/core/session/error"
 import { SessionEvent } from "@opencode-ai/core/session/event"
+import { FreeModePreference } from "@opencode-ai/core/session/free-mode-preference"
 import { SessionInput } from "@opencode-ai/core/session/input"
 import { SessionMessage } from "@opencode-ai/core/session/message"
 import { Prompt } from "@opencode-ai/core/session/prompt"
@@ -657,6 +658,27 @@ describe("SessionRunnerLLM", () => {
       expect(yield* session.messages({ sessionID })).toMatchObject([
         { id: message.id, type: "user", text: "Run automatically" },
       ])
+    }),
+  )
+
+  it.effect("does not dispatch a v2 request with Free Mode enabled", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const session = yield* SessionV2.Service
+      requests.length = 0
+      yield* Effect.acquireRelease(
+        Effect.promise(() => FreeModePreference.set(projectDir, true, [])),
+        () => Effect.promise(() => FreeModePreference.set(projectDir, false, [])),
+      )
+      yield* session.prompt({
+        sessionID,
+        prompt: Prompt.make({ text: "Do not send an inference request" }),
+        resume: false,
+      })
+      const result = yield* Effect.exit(session.resume(sessionID))
+      expect(Exit.isFailure(result)).toBe(true)
+      if (Exit.isFailure(result)) expect(String(Cause.squash(result.cause))).toContain("No inference request sent")
+      expect(requests).toHaveLength(0)
     }),
   )
 

@@ -2575,6 +2575,10 @@ export type ProviderAuthMethod = {
   >
 }
 
+export type FreeModeWriteError = {
+  message: string
+}
+
 export type ProviderAuthAuthorization = {
   url: string
   method: "auto" | "code"
@@ -9495,6 +9499,131 @@ export type ProviderAuthResponses = {
 }
 
 export type ProviderAuthResponse = ProviderAuthResponses[keyof ProviderAuthResponses]
+
+export type ProviderFreeModeData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/provider/free-mode"
+}
+
+export type ProviderFreeModeErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ProviderFreeModeError = ProviderFreeModeErrors[keyof ProviderFreeModeErrors]
+
+export type ProviderFreeModeResponses = {
+  /**
+   * Success
+   */
+  200: {
+    enabled: boolean
+    candidates: Array<{
+      id: string
+      name: string
+      ready: boolean
+      pinned: boolean
+      ttft?: {
+        latest: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        median: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+    }>
+    automatic?: string
+  }
+}
+
+export type ProviderFreeModeResponse = ProviderFreeModeResponses[keyof ProviderFreeModeResponses]
+
+export type ProviderSetFreeModeData = {
+  body?: {
+    enabled: boolean
+    pins: Array<string>
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/provider/free-mode"
+}
+
+export type ProviderSetFreeModeErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * FreeModeWriteError
+   */
+  409: FreeModeWriteError
+}
+
+export type ProviderSetFreeModeError = ProviderSetFreeModeErrors[keyof ProviderSetFreeModeErrors]
+
+export type ProviderSetFreeModeResponses = {
+  /**
+   * Success
+   */
+  200: {
+    enabled: boolean
+    candidates: Array<{
+      id: string
+      name: string
+      ready: boolean
+      pinned: boolean
+      ttft?: {
+        latest: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        median: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+    }>
+    automatic?: string
+  }
+}
+
+export type ProviderSetFreeModeResponse = ProviderSetFreeModeResponses[keyof ProviderSetFreeModeResponses]
+
+export type ProviderTtftData = {
+  body?: never
+  path?: never
+  query: {
+    directory?: string
+    workspace?: string
+    providerID: string
+    modelID: string
+  }
+  url: "/provider/ttft"
+}
+
+export type ProviderTtftErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ProviderTtftError = ProviderTtftErrors[keyof ProviderTtftErrors]
+
+export type ProviderTtftResponses = {
+  /**
+   * Success
+   */
+  200: {
+    latest: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    median: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  }
+}
+
+export type ProviderTtftResponse = ProviderTtftResponses[keyof ProviderTtftResponses]
 
 export type ProviderProbeData = {
   body?: {

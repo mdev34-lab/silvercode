@@ -153,6 +153,12 @@ import type {
   ProviderOauthAuthorizeResponses,
   ProviderOauthCallbackErrors,
   ProviderOauthCallbackResponses,
+  ProviderFreeModeErrors,
+  ProviderFreeModeResponses,
+  ProviderSetFreeModeErrors,
+  ProviderSetFreeModeResponses,
+  ProviderTtftErrors,
+  ProviderTtftResponses,
   PtyConnectErrors,
   PtyConnectResponses,
   PtyConnectTokenErrors,
@@ -1317,12 +1323,12 @@ export class Config extends HeyApiClient {
       headers: {
         "Content-Type": "application/json",
         ...options?.headers,
+
         ...params.headers,
       },
     })
   }
 }
-
 
 // HAND-EDIT (#435, reapplied by script/build.ts): runtime envelope check
 // for SSE events. The generated SSE parser casts parsed JSON to the event
@@ -3389,6 +3395,103 @@ export class Provider extends HeyApiClient {
         ...options?.headers,
         ...params.headers,
       },
+    })
+  }
+
+  /**
+   * Get Free Mode status
+   */
+  public freeMode<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<ProviderFreeModeResponses, ProviderFreeModeErrors, ThrowOnError>({
+      url: "/provider/free-mode",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Set Free Mode
+   */
+  public setFreeMode<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      enabled?: boolean
+      pins?: Array<string>
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "enabled" },
+            { in: "body", key: "pins" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).put<ProviderSetFreeModeResponses, ProviderSetFreeModeErrors, ThrowOnError>({
+      url: "/provider/free-mode",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Get recent local time to first token
+   */
+  public ttft<ThrowOnError extends boolean = false>(
+    parameters: {
+      directory?: string
+      workspace?: string
+      providerID: string
+      modelID: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "query", key: "providerID" },
+            { in: "query", key: "modelID" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<ProviderTtftResponses, ProviderTtftErrors, ThrowOnError>({
+      url: "/provider/ttft",
+      ...options,
+      ...params,
     })
   }
 
