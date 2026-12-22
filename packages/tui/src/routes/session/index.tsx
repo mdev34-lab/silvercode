@@ -49,7 +49,7 @@ import { ReviewReport } from "@opencode-ai/core/review-report"
 import { isChatContinuation, isChatContinuationPart } from "@opencode-ai/schema/chat-continuation"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
-import { webSearchProviderLabel } from "../../util/tool-display"
+import { cleanMemoryTopic, webSearchProviderLabel } from "../../util/tool-display"
 import { useRenderer, type JSX } from "@opentui/solid"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import { useSDK } from "../../context/sdk"
@@ -4126,6 +4126,40 @@ function Question(props: ToolProps) {
   )
 }
 
+const memoryLabels = {
+  memory_search: "Search memory",
+  memory_read: "Read memory",
+  memory_save: "Save memory",
+  memory_update: "Update memory",
+  memory_delete: "Archive memory",
+} as const
+
+const memoryCategories: Readonly<Record<string, string | undefined>> = {
+  preference: "Preference",
+  semantic: "Note",
+  episodic: "Experience",
+  procedural: "Procedure",
+}
+
+function MemoryTool(props: ToolProps) {
+  const ctx = use()
+  const action = () => memoryLabels[props.tool as keyof typeof memoryLabels]
+  const label = createMemo(() => {
+    if (props.tool !== "memory_save") return action()
+    const category = stringValue(props.input.category) ?? ""
+    const topic = cleanMemoryTopic(stringValue(props.input.topic) ?? "")
+    const detail = [Object.hasOwn(memoryCategories, category) ? memoryCategories[category] : undefined, topic]
+      .filter(Boolean)
+      .join(" / ")
+    return detail ? Locale.truncate(`${action()} · ${detail}`, Math.max(20, ctx.width - 8)) : action()
+  })
+  return (
+    <InlineTool icon="◇" pending={`${action()}...`} complete={true} part={props.part}>
+      {label()}
+    </InlineTool>
+  )
+}
+
 function Skill(props: ToolProps) {
   return (
     <InlineTool icon="→" pending="Loading skill..." complete={stringValue(props.input.name)} part={props.part}>
@@ -4206,6 +4240,11 @@ const nativeToolRenderers = {
   todowrite: TodoWrite,
   question: Question,
   skill: Skill,
+  memory_search: MemoryTool,
+  memory_read: MemoryTool,
+  memory_save: MemoryTool,
+  memory_update: MemoryTool,
+  memory_delete: MemoryTool,
   execute: Execute,
   tool_search: ToolSearch,
   tool_search_regex: ToolSearch,

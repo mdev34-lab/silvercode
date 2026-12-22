@@ -201,6 +201,8 @@ const layer = Layer.effect(
                 question: "allow",
                 plan_enter: "allow",
                 lsp: "deny",
+                memory_save: "allow",
+                memory_update: "allow",
                 task: {
                   work: "deny",
                 },
