@@ -1068,7 +1068,7 @@ export function Prompt(props: PromptProps) {
     }
     const continuation = control === "command" || (control === "dot" && store.prompt.parts.length === 0) ? control : undefined
     if (continuation && (!props.sessionID || !(sync.data.message[props.sessionID] ?? []).some((msg) => msg.role === "user"))) {
-      toast.show({ message: "There is no conversation to continue." })
+      toast.show({ message: "There is no conversation to continue.", variant: "info" })
       if (!continueFromPalette) clearPrompt()
       return true
     }
