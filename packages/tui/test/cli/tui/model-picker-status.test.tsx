@@ -717,3 +717,66 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
     await harness.dispose()
   }
 })
+
+for (const [width, height] of [[88, 18], [64, 14], [48, 10]] as const) {
+  test(`wheel and hover leave the model selection alone at ${width}×${height}`, async () => {
+    const harness = await mountModelDialog(width, height, { favorite: [], includeFreeAI: true })
+    const app = harness.app
+    const highlight = (frame: string) => frame.split("\n").find((line) => line.trimStart().startsWith("› "))
+    const frameAfter = async () => {
+      await app.renderOnce()
+      return captureFrame(app)
+    }
+    const save = async (state: string) => {
+      const directory = process.env.SILVERCODE_PICKER_FRAME_DIR
+      if (directory) await Bun.write(`${directory}/scroll-${width}x${height}-${state}.json`, JSON.stringify(await captureSpans(app)))
+    }
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      await waitFor(app, () => (app.captureCharFrame().includes("Free Mode off") ? true : undefined))
+      // Start with the cursor on the first row, regardless of the current manual model.
+      for (let i = 0; i < 20; i++) app.mockInput.pressArrow("up")
+      const initial = await frameAfter()
+      expect(initial).toMatch(/\b1-\d+ \/ \d+/)
+      const selected = highlight(initial)
+      expect(selected).toBeDefined()
+      const y = initial.split("\n").findIndex((line) => line === selected)
+      expect(y).toBeGreaterThanOrEqual(0)
+      await save("before")
+
+      await app.mockMouse.scroll(4, y, "down")
+      const afterWheel = await frameAfter()
+      expect(afterWheel).toMatch(/\b2-\d+ \/ \d+/)
+      expect(highlight(afterWheel)).toBeUndefined()
+      expect(afterWheel.split("\n")[y]?.trim()).not.toBe(initial.split("\n")[y]?.trim())
+
+      await app.mockMouse.moveTo(9, y)
+      const afterHover = await frameAfter()
+      expect(afterHover).toBe(afterWheel)
+      expect(highlight(afterHover)).toBeUndefined()
+      await save("scrolled")
+
+      await app.mockMouse.scroll(4, y, "up")
+      const restored = await frameAfter()
+      expect(restored).toMatch(/\b1-\d+ \/ \d+/)
+      expect(highlight(restored)).toBe(selected)
+      app.mockInput.pressArrow("down")
+      const keyboardHighlight = highlight(await frameAfter())
+      expect(keyboardHighlight).toBeDefined()
+      expect(keyboardHighlight).not.toBe(selected)
+      app.mockInput.pressArrow("up")
+      expect(highlight(await frameAfter())).toBe(selected)
+
+      // The same row does become selected on an explicit click (right-click opens details).
+      await app.mockMouse.scroll(4, y, "down")
+      const newRow = (await frameAfter()).split("\n")[y]?.trim()
+      await app.mockMouse.click(9, y, 2)
+      await waitFor(app, () => (app.captureCharFrame().includes("Time to first token") ? true : undefined))
+      app.mockInput.pressEscape()
+      const afterClick = await frameAfter()
+      expect(highlight(afterClick)?.trim().slice(2)).toBe(newRow)
+    } finally {
+      await harness.dispose()
+    }
+  })
+}
