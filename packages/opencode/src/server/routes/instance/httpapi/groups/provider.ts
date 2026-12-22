@@ -43,6 +43,9 @@ export const ProviderProbeInput = Schema.Struct({
 export const ProviderProbeResult = Schema.Struct({
   outcome: Schema.Literals(["ok", "transient", "error"]),
   latencyMs: Schema.Number,
+  skipped: Schema.optional(Schema.Literal(true)).annotate({
+    description: "No inference request ran; not a provider health result",
+  }),
 })
 
 const TTFT = Schema.Struct({ latest: Schema.Finite, median: Schema.Finite, samples: Schema.Finite })

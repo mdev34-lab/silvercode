@@ -180,10 +180,13 @@ const freeaiProvider = {
   ),
 }
 
+type ProbeFixture = "ok" | "transient" | "error" | "skipped"
+
 function createHarnessFetch(
-  probes: Record<string, "ok" | "transient" | "error"> = {},
+  probes: Record<string, ProbeFixture> = {},
   includeFreeAI = false,
   kiloDeny = false,
+  chooseFreeAI = false,
 ) {
   let enabled = false
   let ready = true
@@ -193,8 +196,8 @@ function createHarnessFetch(
       if (request.method === "PUT" && request.body) enabled = JSON.parse(request.body).enabled === true
       return json({
         enabled,
-        automatic: enabled && ready ? "kilo-auto/free" : undefined,
-        automaticProviderID: enabled && ready ? "kilo" : undefined,
+        automatic: enabled && ready ? (chooseFreeAI ? "auto/coding:free" : "kilo-auto/free") : undefined,
+        automaticProviderID: enabled && ready ? (chooseFreeAI ? "freeai" : "kilo") : undefined,
         kiloDataCollection: enabled && kiloDeny ? "deny" : undefined,
         candidates: !enabled
           ? []
@@ -212,7 +215,7 @@ function createHarnessFetch(
                 id: "auto/coding:free",
                 providerID: "freeai",
                 providerName: "FreeAI",
-                name: "Inspect Code",
+                name: chooseFreeAI ? "FreeAI Auto Coding" : "Inspect Code",
                 ready,
                 pinned: false,
                 ttft: { latest: 1700, median: 1900, samples: 10 },
@@ -223,7 +226,10 @@ function createHarnessFetch(
     if (url.pathname === "/provider/ttft") return json({ latest: 1200, median: 1300, samples: 12 })
     if (url.pathname === "/provider/probe" && request.body) {
       const body = JSON.parse(request.body) as { modelID: string }
-      return json({ outcome: probes[body.modelID] ?? "ok" })
+      const outcome = probes[body.modelID] ?? "ok"
+      return json(
+        outcome === "skipped" ? { outcome: "transient", latencyMs: 0, skipped: true } : { outcome, latencyMs: 7 },
+      )
     }
     if (url.pathname === "/config") return json({})
     if (url.pathname === "/config/providers")
@@ -257,6 +263,7 @@ type Harness = {
   cooldownCatalog: () => void
   modeMethods: () => string[]
   modeBodies: () => string[]
+  probeCount: () => number
 }
 
 async function mountModelDialog(
@@ -265,9 +272,10 @@ async function mountModelDialog(
   seed: {
     favorite?: { providerID: string; modelID: string }[]
     recent?: { providerID: string; modelID: string }[]
-    probes?: Record<string, "ok" | "transient" | "error">
+    probes?: Record<string, ProbeFixture>
     includeFreeAI?: boolean
     kiloDeny?: boolean
+    chooseFreeAI?: boolean
   } = {},
 ): Promise<Harness> {
   const tmp = await tmpdir()
@@ -289,6 +297,7 @@ async function mountModelDialog(
     seed.probes,
     seed.includeFreeAI,
     seed.kiloDeny,
+    seed.chooseFreeAI,
   )
   const config = createTuiResolvedConfig({})
   let captured: Pick<Harness, "dialog" | "local"> | undefined
@@ -386,6 +395,7 @@ async function mountModelDialog(
       requests
         .filter((request) => request.pathname === "/provider/free-mode" && request.method === "PUT")
         .flatMap((request) => (request.body ? [request.body] : [])),
+    probeCount: () => requests.filter((request) => request.pathname === "/provider/probe").length,
     async dispose() {
       app.renderer.destroy()
       await tmp[Symbol.asyncDispose]()
@@ -514,6 +524,35 @@ describe("model picker status cell", () => {
       await harness?.dispose()
     }
   }, 30_000)
+
+  test("does not report skipped probes as degraded but records real transient results", async () => {
+    const realSetInterval = globalThis.setInterval
+    globalThis.setInterval = ((fn: (...args: unknown[]) => unknown, ms?: number, ...args: unknown[]) =>
+      realSetInterval(fn, ms === 15_000 ? 25 : ms, ...args)) as typeof setInterval
+    let harness: Harness | undefined
+    try {
+      const model = { providerID: "pollinations", modelID: LONG_ID }
+      const probes: Record<string, ProbeFixture> = { [LONG_ID]: "skipped" }
+      const mounted = await mountModelDialog(88, 18, { favorite: [model], probes })
+      harness = mounted
+      mounted.dialog.replace(() => <DialogModel />)
+      await waitUntil(() => mounted.probeCount() >= 1)
+      // The fixture returns immediately; wait two accelerated interval ticks.
+      await Bun.sleep(55)
+      await mounted.app.renderOnce()
+      expect(mounted.local.model.health(model)).toEqual({ status: "unknown", checked: undefined })
+      expect(rowOf(await captureFrame(mounted.app), "Starlight")).toContain("● unknown")
+      probes[LONG_ID] = "transient"
+      await waitFor(mounted.app, () => {
+        const frame = mounted.app.captureCharFrame()
+        return frame.includes("● degraded") ? frame : undefined
+      })
+      expect(mounted.local.model.health(model).status).toBe("degraded")
+    } finally {
+      globalThis.setInterval = realSetInterval
+      await harness?.dispose()
+    }
+  })
 
   test("keeps saved deprecated and disabled models accessible without adding them to the catalog", async () => {
     const harness = await mountModelDialog(88, 18, {
@@ -725,6 +764,32 @@ describe("model picker status cell", () => {
       await harness.dispose()
     }
   })
+})
+
+test("shows FreeAI in the automatic header and Kilo only in the alternatives", async () => {
+  const harness = await mountModelDialog(88, 18, { chooseFreeAI: true })
+  const app = harness.app
+  try {
+    harness.dialog.replace(() => <DialogModel />)
+    const lines = (await waitFor(app, () => {
+      const frame = app.captureCharFrame()
+      return frame.includes("Free Mode off") ? frame : undefined
+    })).split("\n")
+    const y = lines.findIndex((line) => line.includes("Free Mode off"))
+    await app.mockMouse.click(lines[y]!.indexOf("Free Mode off") + 1, y)
+    const frame = await waitFor(app, () => {
+      const text = app.captureCharFrame()
+      return text.includes("Auto: FreeAI Auto Coding") && text.includes("Kilo Auto Free") ? text : undefined
+    })
+    expect(frame.match(/FreeAI Auto Coding/g)).toHaveLength(1)
+    expect(rowOf(frame, "Kilo Auto Free")).toContain("Ready")
+    if (process.env.SILVERCODE_PICKER_FRAME_DIR) {
+      const spans = await captureSpans(app)
+      await Bun.write(`${process.env.SILVERCODE_PICKER_FRAME_DIR}/88x18-freeai-header.json`, JSON.stringify(spans))
+    }
+  } finally {
+    await harness.dispose()
+  }
 })
 
 test("shows the configured Kilo collection policy in the narrow picker", async () => {

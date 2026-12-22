@@ -9668,6 +9668,7 @@ export type ProviderProbeResponses = {
   200: {
     outcome: "ok" | "transient" | "error"
     latencyMs: number
+    skipped?: true
   }
 }
 

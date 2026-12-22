@@ -281,7 +281,7 @@ describe("provider HttpApi", () => {
     "stores Free Mode per directory, refuses a busy transition, and blocks inference probes",
     Effect.gen(function* () {
       const directory = (yield* TestInstance).directory
-      // No real credentials, no public discovery and no inference in this test.
+      // The empty provider allowlist keeps this fixture independent of the catalog.
       yield* setEnvScoped("OPENCODE_AUTH_CONTENT", "{}")
       const status = () => requestInDirectory("/provider/free-mode", directory)
       const toggle = (enabled: boolean) =>
@@ -320,14 +320,14 @@ describe("provider HttpApi", () => {
         body: JSON.stringify({ providerID: "unknown-probe-provider", modelID: "unknown-model" }),
       })
       expect(blocked.status).toBe(200)
-      expect(yield* blocked.json).toEqual({ outcome: "transient", latencyMs: 0 })
+      expect(yield* blocked.json).toEqual({ outcome: "transient", latencyMs: 0, skipped: true })
       const unrelated = yield* requestInDirectory("/provider/free-mode", path.dirname(directory))
       expect(yield* unrelated.json).toEqual({ enabled: false, candidates: [] })
       const off = yield* toggle(false)
       expect(off.status).toBe(200)
       expect(yield* off.json).toEqual({ enabled: false, candidates: [] })
     }),
-    { config: { ...projectOptions.config, disabled_providers: ["openrouter"] } },
+    { config: { ...projectOptions.config, enabled_providers: [] } },
   )
 
   it.instance.skip(
