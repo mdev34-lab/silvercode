@@ -305,9 +305,8 @@ export function Prompt(props: PromptProps) {
     return messages.findLast((m): m is UserMessage => m.role === "user")
   })
 
-  // Optional numeric detail of the sidebar context bar (#241): same measurement,
-  // so the number can never disagree with the bar, and unknown usage shows no
-  // count at all instead of a confident-looking figure.
+  // Keep the measured token count, but show it against the selected model
+  // window, not the runtime window after reserving output tokens.
   const usage = createMemo(() => {
     if (!props.sessionID) return
     const session = sync.session.get(props.sessionID)
@@ -321,10 +320,17 @@ export function Prompt(props: PromptProps) {
     })
     if (!measured) return
 
-    // #241 owner correction: unknown usage shows no count at all, so a bare
-    // number can never disagree with the bar's "usage unknown".
+    const model = local.model.current()
+    const limit = model
+      ? sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]?.limit.context
+      : undefined
+    const used = Locale.number(measured.tokens)
     const context =
-      measured.percent === undefined ? undefined : `${Locale.number(measured.tokens)} (${measured.percent}%)`
+      limit && limit > 0
+        ? `${used} / ${Locale.number(limit).replace(/\.0([KM])$/, "$1")}`
+        : measured.percent === undefined
+          ? undefined
+          : `${used} (${measured.percent}%)`
     if (!context && !spent) return
     return {
       context,

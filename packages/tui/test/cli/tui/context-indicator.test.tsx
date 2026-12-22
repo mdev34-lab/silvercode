@@ -22,10 +22,8 @@ import { DEFAULT_THEMES, addTheme } from "../../../src/theme"
 afterEach(disposeSessionRoutes)
 
 // #241 owns the presentation of the context indicator: the sidebar bar is
-// primary, the status-line count/percent (and the same detail in a subagent
-// footer) is optional and must agree with the bar, and "unknown" may never
-// look like a confidently empty bar. Measurement semantics belong to #243 —
-// these tests only check that every surface reads the one shared source.
+// primary. The prompt shows used / total context; the subagent footer keeps
+// its count and percentage. Unknown may never look like a confidently empty bar.
 
 addTheme("test-context-light", structuredClone(DEFAULT_THEMES.github!))
 
@@ -47,14 +45,6 @@ function expectedUsage(state: StateName): ContextUsage {
   if (tokens === 0) return { status: "unknown", tokens: 0 }
   if (!context) return { status: "unknown", tokens }
   return { status: "known", tokens, percent: Math.round((tokens / context) * 100) }
-}
-
-// #139 replaced the old util/context-usage module (contextLabel/contextUsageFrom)
-// with the report-driven derivation; the compact label format itself is
-// unchanged, so the oracle is kept here in the same shape #241 asserted.
-function compactLabel(usage: ContextUsage) {
-  if (usage.status === "unknown") return
-  return `${Locale.number(usage.tokens)} (${usage.percent}%)`
 }
 
 function scenario(state: StateName, child = false): Omit<MountOptions, "width" | "height" | "theme"> {
@@ -120,21 +110,42 @@ describe("context indicator agreement (#241)", () => {
           const filled = Math.round((usage.percent / 100) * CONTEXT_BAR_WIDTH)
           expect(bar!.match(/█/g)?.length ?? 0).toBe(filled)
           expect(frame).toContain(`${usage.tokens.toLocaleString()} tokens · ${usage.percent}% used`)
-          expect(frame).toContain(compactLabel(usage)!)
+          expect(frame).toContain(`${Locale.number(usage.tokens)} / 200K`)
+          expect(frame).not.toContain(`${Locale.number(usage.tokens)} (${usage.percent}%)`)
         })
       }
     }
   }
 
+  test.each([
+    ["partial", "10.3K / 200K"],
+    ["unknown", "10.3K (5%)"],
+  ] as const)("a runtime measurement in the %s scenario renders %s", async (state, label) => {
+    const fixture = scenario(state)
+    const { app, sync } = await mountSessionRoute({ ...fixture, ...SIZES.narrow })
+    const sessionID = fixture.sessions[0].id
+    sync.set("session_context", sessionID, {
+      timestamp: BASE,
+      sessionID,
+      tokens: 10_300,
+      limit: 191_808,
+      utilization: 10_300 / 191_808,
+      overheadTokens: 2_000,
+      reclaimedTokens: 0,
+      outcome: "untouched",
+    })
+    await settle(app)
+    expect(await frameOf(app)).toContain(label)
+  })
+
   // Child sessions replace the prompt with the subagent footer (and show no
-  // sidebar), so the footer's compact detail is the only readout there: it
-  // must be the same label the status line derives from the shared source.
-  test("a subagent footer shows the same compact detail as the status line would", async () => {
+  // sidebar). Its display is unchanged.
+  test("a subagent footer still shows a count and percentage", async () => {
     const { app } = await mountSessionRoute({ ...scenario("near-limit", true), ...SIZES.normal })
     await settle(app)
     const frame = await frameOf(app)
     expect(frame).toContain("Explore")
-    expect(frame).toContain(compactLabel(expectedUsage("near-limit"))!)
+    expect(frame).toContain("184.0K (92%)")
   })
 
   test("a subagent footer with unknown usage shows no count", async () => {
