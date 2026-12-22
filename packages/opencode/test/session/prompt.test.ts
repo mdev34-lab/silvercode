@@ -1871,6 +1871,31 @@ it.instance("keeps every tool loaded when tool search is disabled", () =>
   }),
 )
 
+withMcpTools.instance("loads tools eagerly when neither search tool can be called", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...providerCfg(url),
+      permission: { "*": "allow", tool_search: "deny", notes_search_notes: "deny" },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({ title: "Denied tool discovery" })
+    yield* llm.text("Answered.")
+    yield* prompt.prompt({
+      sessionID: session.id,
+      agent: "work",
+      tools: { tool_search_regex: false },
+      parts: [{ type: "text", text: "What tools are supported?" }],
+    })
+    const body = (yield* llm.hits)[0]?.body
+    expect(toolNames(body)).toContain("webfetch")
+    expect(toolNames(body)).not.toContain("tool_search")
+    expect(toolNames(body)).not.toContain("tool_search_regex")
+    expect(toolNames(body)).not.toContain("notes_search_notes")
+    expect(JSON.stringify(body)).not.toContain("<available_tools>")
+  }),
+)
+
 withMcpTools.instance(
   "system prompt lists hidden tool names in an available_tools block",
   () =>
@@ -2950,11 +2975,8 @@ it.instance("loop ends on end-of-stream when the agent opts out of the finish to
   }),
 )
 
-// Every user turn is a task from the execution protocol's perspective, so the
-// model must call finish even for conversational turns that need no other
-// tools. When the model ends a turn by calling finish alongside its final text,
-// the loop must terminate in that same turn without injecting a nudge. These
-// tests lock in that "no tools needed" never means "finish is unnecessary".
+// Explicit finish remains available and strict when configured. Default root
+// Work instead treats a completed direct reply as a settled conversational turn.
 
 const expectNoFinishNudge = (messages: SessionV1.WithParts[]) => {
   const nudges = messages.filter(
@@ -2969,6 +2991,119 @@ const expectCompletedFinish = (result: SessionV1.WithParts) => {
   const finish = result.parts.find((part): part is SessionV1.ToolPart => part.type === "tool" && part.tool === "finish")
   expect(finish?.state.status).toBe("completed")
 }
+
+it.instance("default Work answers greetings and session access questions without a finish turn", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), agent: {} }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({ title: "Conversation" })
+    yield* llm.push(reply().text("Hello!").stop(), reply().text("Use /sessions to continue an old chat.").stop())
+    const first = yield* prompt.prompt({
+      sessionID: session.id,
+      parts: [{ type: "text", text: "Hello!" }],
+    })
+    const second = yield* prompt.prompt({
+      sessionID: session.id,
+      parts: [{ type: "text", text: "Can you see previous sessions?" }],
+    })
+    expect(first.parts.some((part) => part.type === "text" && part.text === "Hello!")).toBe(true)
+    expect(second.parts.some((part) => part.type === "text" && part.text.includes("/sessions"))).toBe(true)
+    expect(yield* llm.calls).toBe(2)
+    const body = JSON.stringify((yield* llm.hits)[1]?.body)
+    expect(body).toContain("no finish call is needed")
+    expect(body).not.toContain("end of every reply")
+    expect(body).toContain("saved notes, not conversations")
+    expect(body).toContain("/sessions")
+    expect(body).toContain("/export")
+    expectNoFinishNudge(yield* sessions.messages({ sessionID: session.id }))
+  }),
+)
+
+withMcpTools.instance("default Work can finish in text after discovering a tool", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), agent: {} }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({
+      title: "Discovery conversation",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* llm.tool("tool_search_regex", { pattern: "^notes_" })
+    yield* llm.text("There is a notes search tool.")
+    yield* prompt.prompt({
+      sessionID: session.id,
+      parts: [{ type: "text", text: "What notes tooling can you use?" }],
+    })
+    const hits = yield* llm.hits
+    expect(hits).toHaveLength(2)
+    expect(toolNames(hits[0]?.body)).not.toContain("notes_search_notes")
+    expect(JSON.stringify(hits[0]?.body)).toContain("indexed, not yet callable")
+    expect(toolNames(hits[1]?.body)).toContain("notes_search_notes")
+    expectNoFinishNudge(yield* sessions.messages({ sessionID: session.id }))
+  }),
+)
+
+// Memory is opt-in in tests because it opens its on-disk profile store.
+const withMemory = process.env.SILVERCODE_MEMORY === "on" ? it.instance : it.instance.skip
+withMemory("default Work lists real memory schemas and reads saved notes without a finish nudge", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), agent: {} }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({
+      title: "Memory discovery",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* llm.tool("tool_search_regex", { pattern: "^memory_", category: "builtin" })
+    yield* llm.tool("memory_search", { query: "synthetic regression fixture" })
+    yield* llm.text("Memory searches saved notes rather than session transcripts.")
+    yield* prompt.prompt({
+      sessionID: session.id,
+      parts: [{ type: "text", text: "List memory and session tooling, then check for the fixture note." }],
+    })
+    const hits = yield* llm.hits
+    expect(hits).toHaveLength(3)
+    expect(toolNames(hits[0]?.body).filter((name) => name.startsWith("memory_"))).toEqual(["memory_search"])
+    expect(JSON.stringify(hits[0]?.body)).toContain("memory_* (4)")
+    expect(toolNames(hits[1]?.body).filter((name) => name.startsWith("memory_"))).toEqual([
+      "memory_delete",
+      "memory_read",
+      "memory_save",
+      "memory_search",
+      "memory_update",
+    ])
+    const messages = yield* sessions.messages({ sessionID: session.id })
+    const memoryCall = messages
+      .flatMap((message) => message.parts)
+      .find((part) => part.type === "tool" && part.tool === "memory_search")
+    expect(memoryCall?.type === "tool" && memoryCall.state.status).toBe("completed")
+    expectNoFinishNudge(messages)
+  }),
+)
+
+it.instance("default Work still requires finish after a tool action", () =>
+  Effect.gen(function* () {
+    const { llm, dir } = yield* useServerConfig((url) => ({ ...providerCfg(url), agent: { effort: "fast" } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({
+      title: "Work action",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* llm.tool("write", { filePath: path.join(dir, "result.txt"), content: "result" })
+    yield* llm.text("File written.")
+    yield* llm.tool("finish", { reason: "success", result: "Created result.txt." })
+    const result = yield* prompt.prompt({
+      sessionID: session.id,
+      parts: [{ type: "text", text: "Write the result to a file." }],
+    })
+    expect(yield* llm.calls).toBe(3)
+    expectCompletedFinish(result)
+    const hits = yield* llm.hits
+    expect(JSON.stringify(hits[2]?.body)).toContain(FINISH_NUDGE_MARKER)
+  }),
+)
 
 it.instance(
   "a simple greeting answered with the finish tool in the same turn completes without a nudge",

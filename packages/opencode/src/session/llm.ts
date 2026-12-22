@@ -617,7 +617,9 @@ const live: Layer.Layer<
             // failure falls through to the generic repair, so this can never make a call
             // worse than it was.
             if (!prepared.tools[failed.toolCall.toolName]) {
-              const entry = await bridge.promise(catalog.get(failed.toolCall.toolName)).catch(() => undefined)
+              const entry = await bridge
+                .promise(catalog.get(failed.toolCall.toolName, input.sessionID))
+                .catch(() => undefined)
               if (entry?.deferred) {
                 await bridge.promise(catalog.discover(input.sessionID, [entry.id])).catch(() => undefined)
                 return {

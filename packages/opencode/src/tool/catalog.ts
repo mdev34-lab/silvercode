@@ -64,7 +64,7 @@ export interface SearchOptions {
  * collapses to its longest common segment prefix plus a wildcard and a member count
  * (`playwright_* (12)`); smaller groups are listed by name on a single line, sorted
  * alphabetically. Collapsed families come first, ordered by count descending (label
- * ascending for ties). Names only — descriptions stay the job of tool_search.
+ * ascending for ties). Descriptions stay the job of tool_search.
  */
 export function collapseToolNames(ids: string[]): string[] {
   if (ids.length === 0) return []
@@ -137,6 +137,7 @@ export const CORE_TOOLS = [
   "invalid",
   "tool_search",
   "tool_search_regex",
+  "memory_search",
   "shell",
   "read",
   "glob",
@@ -226,22 +227,28 @@ export function unsafePattern(pattern: string): string | undefined {
   return undefined
 }
 
-type State = {
+type Snapshot = {
   entries: Entry[]
   index: BM25.Index<Entry> | undefined
   limit: number
+}
+
+type State = {
+  fallback: Snapshot
+  snapshots: Map<string, Snapshot>
   discovered: Map<string, Set<string>>
 }
 
 export interface Interface {
-  /** Replace the catalog contents. Called once per agent step. */
-  readonly sync: (entries: Entry[], options?: Options) => Effect.Effect<void>
-  readonly list: () => Effect.Effect<Entry[]>
-  readonly get: (id: string) => Effect.Effect<Entry | undefined>
+  /** Replace the request catalog for the current step. */
+  readonly sync: (entries: Entry[], options?: Options, sessionID?: string) => Effect.Effect<void>
+  readonly list: (sessionID?: string) => Effect.Effect<Entry[]>
+  readonly get: (id: string, sessionID?: string) => Effect.Effect<Entry | undefined>
   readonly search: (query: string, options?: SearchOptions) => Effect.Effect<Entry[]>
   readonly searchRegex: (pattern: string, options?: SearchOptions) => Effect.Effect<Entry[], InvalidPatternError>
   readonly discover: (sessionID: string, ids: string[]) => Effect.Effect<void>
   readonly discovered: (sessionID: string) => Effect.Effect<ReadonlySet<string>>
+  readonly release: (sessionID: string) => Effect.Effect<void>
   readonly forget: (sessionID: string) => Effect.Effect<void>
   /**
    * Names of the tools hidden from a session right now (deferred and not yet discovered),
@@ -257,6 +264,10 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/To
 export const use = serviceUse(Service)
 
 const EMPTY: ReadonlySet<string> = new Set<string>()
+
+function snapshot(state: State, sessionID?: string) {
+  return (sessionID && state.snapshots.get(sessionID)) || state.fallback
+}
 
 function session(state: State, options?: SearchOptions): ReadonlySet<string> {
   if (!options?.session) return EMPTY
@@ -287,36 +298,40 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const state = yield* InstanceState.make<State>(
       Effect.fn("ToolCatalog.state")(() =>
-        Effect.succeed<State>({ entries: [], index: undefined, limit: DEFAULT_LIMIT, discovered: new Map() }),
+        Effect.succeed<State>({
+          fallback: { entries: [], index: undefined, limit: DEFAULT_LIMIT },
+          snapshots: new Map(),
+          discovered: new Map(),
+        }),
       ),
     )
 
-    const sync: Interface["sync"] = Effect.fn("ToolCatalog.sync")(function* (entries, options) {
+    const sync: Interface["sync"] = Effect.fn("ToolCatalog.sync")(function* (entries, options, sessionID) {
       const s = yield* InstanceState.get(state)
-      s.entries = entries
-      s.limit = options?.limit ?? DEFAULT_LIMIT
-      // Parameter names carry real signal ("owner", "repo", "sql"), and measurably improve
-      // recall@1 on the retrieval battery without hurting recall@3. Rebuilding beats trying
-      // to detect what changed: the catalog is small and the index is only read per search.
-      s.index = BM25.createIndex(entries, corpus)
+      // Build from the current request's visible tools. Another session may have different
+      // permissions; a concurrent request must not replace this session's search index.
+      const current = { entries, index: BM25.createIndex(entries, corpus), limit: options?.limit ?? DEFAULT_LIMIT }
+      if (sessionID) s.snapshots.set(sessionID, current)
+      else s.fallback = current
     })
 
-    const list: Interface["list"] = Effect.fn("ToolCatalog.list")(function* () {
-      return (yield* InstanceState.get(state)).entries
+    const list: Interface["list"] = Effect.fn("ToolCatalog.list")(function* (sessionID) {
+      return snapshot(yield* InstanceState.get(state), sessionID).entries
     })
 
-    const get: Interface["get"] = Effect.fn("ToolCatalog.get")(function* (id) {
-      return (yield* InstanceState.get(state)).entries.find((entry) => entry.id === id)
+    const get: Interface["get"] = Effect.fn("ToolCatalog.get")(function* (id, sessionID) {
+      return snapshot(yield* InstanceState.get(state), sessionID).entries.find((entry) => entry.id === id)
     })
 
     const search: Interface["search"] = Effect.fn("ToolCatalog.search")(function* (query, options) {
       const s = yield* InstanceState.get(state)
-      if (!s.index) return []
+      const current = snapshot(s, options?.session)
+      if (!current.index) return []
       const held = session(s, options)
-      return BM25.search(s.index, query, s.entries.length)
+      return BM25.search(current.index, query, current.entries.length)
         .map((result) => result.item)
         .filter((entry) => discoverable(entry, options, held))
-        .slice(0, options?.limit ?? s.limit)
+        .slice(0, options?.limit ?? current.limit)
     })
 
     const searchRegex: Interface["searchRegex"] = Effect.fn("ToolCatalog.searchRegex")(function* (pattern, options) {
@@ -329,19 +344,21 @@ const layer = Layer.effect(
           new InvalidPatternError({ pattern, detail: error instanceof Error ? error.message : String(error) }),
       })
       const held = session(s, options)
-      return s.entries
+      const current = snapshot(s, options?.session)
+      return current.entries
         .filter((entry) => discoverable(entry, options, held))
         .filter((entry) => corpus(entry).some((field) => regex.test(field)))
-        .slice(0, options?.limit ?? s.limit)
+        .slice(0, options?.limit ?? current.limit)
     })
 
     const discover: Interface["discover"] = Effect.fn("ToolCatalog.discover")(function* (sessionID, ids) {
       const s = yield* InstanceState.get(state)
       const existing = s.discovered.get(sessionID) ?? new Set<string>()
+      const current = snapshot(s, sessionID)
       for (const id of ids) {
         // Discovery only ever unlocks a deferred tool. Anything else — a loaded tool, or an
         // id that is not in the catalog at all — is not something a search may grant.
-        if (!s.entries.some((entry) => entry.id === id && entry.deferred)) continue
+        if (!current.entries.some((entry) => entry.id === id && entry.deferred)) continue
         existing.add(id)
       }
       s.discovered.set(sessionID, existing)
@@ -352,23 +369,45 @@ const layer = Layer.effect(
       return s.discovered.get(sessionID) ?? EMPTY
     })
 
+    const release: Interface["release"] = Effect.fn("ToolCatalog.release")(function* (sessionID) {
+      const s = yield* InstanceState.get(state)
+      s.snapshots.delete(sessionID)
+    })
+
     const forget: Interface["forget"] = Effect.fn("ToolCatalog.forget")(function* (sessionID) {
       const s = yield* InstanceState.get(state)
       s.discovered.delete(sessionID)
+      s.snapshots.delete(sessionID)
     })
 
     const overview: Interface["overview"] = Effect.fn("ToolCatalog.overview")(function* (sessionID) {
       const s = yield* InstanceState.get(state)
       const held = s.discovered.get(sessionID) ?? EMPTY
-      const hidden = s.entries.filter((entry) => entry.deferred && !held.has(entry.id))
+      const current = snapshot(s, sessionID)
+      const hidden = current.entries.filter((entry) => entry.deferred && !held.has(entry.id))
       if (hidden.length === 0) return undefined
-      return ["<available_tools>", ...collapseToolNames(hidden.map((entry) => entry.id)), "</available_tools>"].join(
-        "\n",
-      )
+      const loaded = (id: string) =>
+        current.entries.some((entry) => entry.id === id && (!entry.deferred || held.has(id)))
+      const search = loaded("tool_search")
+        ? "Call tool_search by capability before concluding a tool is unavailable."
+        : ""
+      const exact = loaded("tool_search_regex")
+        ? 'For a named tool or family, use tool_search_regex (e.g. pattern "^memory_" for memory tools).'
+        : ""
+      return [
+        "<available_tools>",
+        "These tools are indexed, not yet callable. Search to load their definitions for the next step.",
+        search,
+        exact,
+        ...collapseToolNames(hidden.map((entry) => entry.id)),
+        "</available_tools>",
+      ]
+        .filter(Boolean)
+        .join("\n")
     })
 
     // Discovery is per session, so it has to die with the session: otherwise a long-running
-    // server accumulates one Set per session that ever ran a search.
+    // server accumulates snapshots and discovery sets for deleted sessions.
     const events = yield* EventV2Bridge.Service
     yield* events.listen((event) => {
       if (event.type !== SessionV1.Event.Deleted.type) return Effect.void
@@ -379,7 +418,7 @@ const layer = Layer.effect(
       )
     })
 
-    return Service.of({ sync, list, get, search, searchRegex, discover, discovered, forget, overview })
+    return Service.of({ sync, list, get, search, searchRegex, discover, discovered, release, forget, overview })
   }),
 )
 

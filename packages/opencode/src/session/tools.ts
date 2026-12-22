@@ -6,6 +6,8 @@ import { MCP } from "@/mcp"
 import { McpCatalog } from "@/mcp/catalog"
 import { Permission } from "@/permission"
 import { Tool } from "@/tool/tool"
+import { FinishTool, STRICT_FINISH_DESCRIPTION, CONVERSATIONAL_FINISH_DESCRIPTION } from "@/tool/finish"
+import { conversationalFinish } from "./finish-policy"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
 import { ToolCatalog } from "@/tool/catalog"
@@ -45,6 +47,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   model: Provider.Model
   session: Session.Info
   processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall" | "waitForOtherTools">
+  userTools?: Record<string, boolean>
   bypassAgentCheck: boolean
   messages: SessionV1.WithParts[]
   promptOps: TaskPromptOps
@@ -63,7 +66,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
 
   // Deferred tool loading: tools flagged as deferred stay out of the request until the
   // model finds them with tool_search. See specs/tool-search.md.
-  const toolSearch = ToolCatalog.options((yield* config.get()).tool_search)
+  const configuredSearch = ToolCatalog.options((yield* config.get()).tool_search)
   const discovered = yield* catalog.discovered(input.session.id)
   const entries: ToolCatalog.Entry[] = []
   const hidden = (entry: ToolCatalog.Entry) => entry.deferred && !discovered.has(entry.id)
@@ -102,17 +105,33 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         .pipe(Effect.orDie, Effect.interruptible),
   })
 
-  for (const item of yield* registry.tools({
+  const builtins = (yield* registry.tools({
     modelID: ModelV2.ID.make(input.model.api.id),
     providerID: input.model.providerID,
     agent: input.agent,
     permission: input.session.permission,
     sessionID: input.session.id,
-  })) {
+  })).filter((item) => input.userTools?.[item.id] !== false)
+  // A request with neither discovery tool callable must not advertise a hidden tier.
+  const toolSearch = {
+    ...configuredSearch,
+    enabled:
+      configuredSearch.enabled &&
+      builtins.some(
+        (item) =>
+          (item.id === "tool_search" || item.id === "tool_search_regex") &&
+          !ToolCatalog.deferred({ id: item.id, source: "builtin", options: configuredSearch }),
+      ),
+  }
+  for (const item of builtins) {
     const definition = ToolJsonSchema.fromTool(item)
+    const description =
+      item.id === FinishTool.id && conversationalFinish(input.agent, input.session)
+        ? item.description.replace(STRICT_FINISH_DESCRIPTION, CONVERSATIONAL_FINISH_DESCRIPTION)
+        : item.description
     const entry: ToolCatalog.Entry = {
       id: item.id,
-      description: item.description,
+      description,
       parameters: Object.keys(definition.properties ?? {}),
       source: "builtin",
       deferred: ToolCatalog.deferred({ id: item.id, source: "builtin", options: toolSearch }),
@@ -121,7 +140,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     if (hidden(entry)) continue
     const schema = ProviderTransform.schema(input.model, definition)
     tools[item.id] = tool({
-      description: item.description,
+      description,
       inputSchema: jsonSchema(schema),
       execute(args, options) {
         return run.promise(
@@ -419,13 +438,19 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   }
 
   if (flags.experimentalCodeMode) {
-    yield* catalog.sync(entries, toolSearch)
+    yield* catalog.sync(entries, toolSearch, input.session.id)
     return tools
   }
 
   const servers = Object.keys(yield* mcp.clients()).map((name) => ({ name, prefix: McpCatalog.sanitize(name) + "_" }))
 
-  for (const [key, entry] of Object.entries(yield* mcp.tools())) {
+  const mcpTools = yield* mcp.tools()
+  const disabled = Permission.disabled(
+    Object.keys(mcpTools),
+    Permission.merge(input.agent.permission, input.session.permission ?? []),
+  )
+  for (const [key, entry] of Object.entries(mcpTools)) {
+    if (disabled.has(key) || input.userTools?.[key] === false) continue
     const catalogEntry: ToolCatalog.Entry = {
       id: key,
       description: entry.def.description ?? "",
@@ -541,7 +566,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     tools[key] = item
   }
 
-  yield* catalog.sync(entries, toolSearch)
+  yield* catalog.sync(entries, toolSearch, input.session.id)
 
   return tools
 })
