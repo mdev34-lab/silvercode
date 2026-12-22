@@ -219,7 +219,7 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
           return Effect.succeed((transient ? "transient" : "error") as "transient" | "error")
         }),
       )
-      if (outcome === "unavailable") return { outcome: "transient" as const, latencyMs: 0 }
+      if (outcome === "unavailable") return { outcome: "transient" as const, latencyMs: 0, skipped: true as const }
       return { outcome, latencyMs: Date.now() - started }
     })
 
