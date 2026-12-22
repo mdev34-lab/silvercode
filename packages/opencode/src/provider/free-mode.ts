@@ -1,12 +1,17 @@
 const OPENROUTER = "https://openrouter.ai/api/v1"
 
-// Each entry is an exact versioned route with affirmative coding-agent and tool-use evidence.
-// https://openrouter.ai/z-ai/glm-5.3:free
-// https://openrouter.ai/recursive/flint-v1.1:free
-const coding = ["z-ai/glm-5.3:free", "recursive/flint-v1.1:free"] as const
+// A free variant is a distinct catalog ID, not an alias, a router or a paid
+// route with a temporary zero price. Only reviewed coding models are admitted.
+// https://openrouter.ai/docs/guides/routing/model-variants/free
+const coding = [
+  "z-ai/glm-5.3:free", // https://openrouter.ai/z-ai/glm-5.3:free
+  "prime-intellect/intellect-4:free", // https://www.primeintellect.ai/blog/intellect-4
+  "recursive/flint-v1.1:free", // https://huggingface.co/RecursiveSI/flint-v1.1
+] as const satisfies readonly `${string}/${string}:free`[]
 export type RouteID = (typeof coding)[number]
 const endpointTags = {
   "z-ai/glm-5.3:free": "decart/fp4",
+  "prime-intellect/intellect-4:free": "primeintellect/mxfp8",
   "recursive/flint-v1.1:free": "recursive/bf16",
 } as const satisfies Record<RouteID, string>
 export type Route = { id: RouteID; context: number; output: number }
@@ -19,6 +24,14 @@ function zero(value: unknown) {
   return value === 0 || (typeof value === "string" && /^0(?:\.0+)?(?:e[+-]?\d+)?$/i.test(value))
 }
 
+function isApprovedFreeVariant(id: unknown): id is RouteID {
+  return (
+    typeof id === "string" &&
+    /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*:free$/.test(id) &&
+    coding.some((known) => known === id)
+  )
+}
+
 export function eligibility(catalog: unknown): Route[] {
   const models = object(catalog)?.data
   if (!Array.isArray(models)) return []
@@ -26,7 +39,7 @@ export function eligibility(catalog: unknown): Route[] {
     // An ambiguous duplicate is not proof of a free route.
     const matching = models.map(object).filter((item) => item?.id === id)
     const model = matching.length === 1 ? matching[0] : undefined
-    if (!model) return []
+    if (!model || !isApprovedFreeVariant(model.id) || model.alias_target != null || model.is_alias === true) return []
     const price = object(model.pricing)
     if (!price || !zero(price.prompt) || !zero(price.completion) || !Object.values(price).every(zero)) return []
     const parameters = model.supported_parameters
@@ -64,7 +77,14 @@ async function metadata(url: string, fetcher: typeof fetch, key?: string, signal
 
 export function endpointMatches(route: Route, details: unknown) {
   const model = object(object(details)?.data)
-  if (model?.id !== route.id || !Array.isArray(model.endpoints)) return false
+  if (
+    !isApprovedFreeVariant(route.id) ||
+    model?.id !== route.id ||
+    model.alias_target != null ||
+    model.is_alias === true ||
+    !Array.isArray(model.endpoints)
+  )
+    return false
   const matches = model.endpoints.map(object).filter((item) => item?.tag === endpointTags[route.id])
   const item = matches.length === 1 ? matches[0] : undefined
   const price = object(item?.pricing)
@@ -74,6 +94,7 @@ export function endpointMatches(route: Route, details: unknown) {
     item.service_tier === null &&
     Array.isArray(item.supported_parameters) &&
     item.supported_parameters.includes("tools") &&
+    object(item.supports_tool_choice)?.auto === true &&
     !!price &&
     zero(price.prompt) &&
     zero(price.completion) &&
@@ -82,7 +103,7 @@ export function endpointMatches(route: Route, details: unknown) {
 }
 
 export async function discover(fetcher: typeof fetch = fetch): Promise<Route[]> {
-  const routes = eligibility(await metadata(`${OPENROUTER}/models`, fetcher))
+  const routes = eligibility(await metadata(`${OPENROUTER}/models?max_price=0`, fetcher))
   const verified = await Promise.all(
     routes.map(async (route) => {
       try {
@@ -165,7 +186,7 @@ const supported = new Set([
 
 export function safeBody(body: unknown, route: Route): string {
   const input = object(body)
-  if (!input || input.model !== route.id || !coding.includes(route.id)) throw new NoRouteError()
+  if (!input || input.model !== route.id || !isApprovedFreeVariant(route.id)) throw new NoRouteError()
   // Routing is ours, not the SDK's. Strip it rather than forwarding any override.
   const { provider, ...payload } = input
   if (!Object.keys(payload).every((key) => supported.has(key))) throw new NoRouteError()

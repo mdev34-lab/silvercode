@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { FreeMode } from "../../src/provider/free-mode"
 
 const glm = {
-  id: "z-ai/glm-5.3:free",
+  id: "z-ai/glm-5.3:free" as const,
   context_length: 1000000,
   top_provider: { max_completion_tokens: 12000 },
   architecture: { input_modalities: ["text"], output_modalities: ["text"] },
@@ -14,6 +14,11 @@ test("admits only versioned curated coding routes with explicit zero pricing and
   expect(FreeMode.eligibility({ data: [glm] })).toEqual([{ id: glm.id, context: 1000000, output: 12000 }])
   for (const model of [
     { ...glm, id: "openrouter/free" },
+    { ...glm, id: "z-ai/glm-5.3" }, // $0 alone doesn't mean it uses the free quota.
+    { ...glm, id: "prime-intellect/intellect-4" },
+    { ...glm, alias_target: { slug: "z-ai/glm-5.3" } },
+    { ...glm, is_alias: true },
+    { ...glm, id: "scaledown/toolcall:free" },
     { ...glm, id: "liquid/lfm-3-1.7b:free" },
     { ...glm, id: "meta-llama/llama-guard-3-8b:free" },
     { ...glm, id: "~z-ai/glm-latest:free" },
@@ -25,6 +30,9 @@ test("admits only versioned curated coding routes with explicit zero pricing and
   ])
     expect(FreeMode.eligibility({ data: [model] })).toEqual([])
   expect(FreeMode.eligibility({ data: [glm, glm] })).toEqual([])
+  expect(
+    FreeMode.eligibility({ data: [{ ...glm, id: "prime-intellect/intellect-4:free" }, glm] }).map((item) => item.id),
+  ).toEqual([glm.id, "prime-intellect/intellect-4:free"])
 })
 
 test("locks the actual wire body and rejects altered or separately billed routes", () => {
@@ -42,6 +50,8 @@ test("locks the actual wire body and rejects altered or separately billed routes
   for (const request of [
     { ...body, model: "z-ai/glm-5.3" },
     { ...body, models: ["z-ai/glm-5.3"] },
+    // Even a free array would bypass the application's route-specific checks.
+    { ...body, models: ["recursive/flint-v1.1:free"] },
     { ...body, plugins: [{ id: "web" }] },
     { ...body, service_tier: "priority" },
     { ...body, tools: [{ type: "web_search" }] },
@@ -62,6 +72,7 @@ test("requires an exact, active, zero-priced endpoint with no service tier", () 
     service_tier: null,
     pricing: glm.pricing,
     supported_parameters: ["tools"],
+    supports_tool_choice: { auto: true },
   }
   const details = (...endpoints: unknown[]) => ({ data: { id: route.id, endpoints } })
   expect(FreeMode.endpointMatches(route, details(endpoint))).toBe(true)
@@ -71,6 +82,8 @@ test("requires an exact, active, zero-priced endpoint with no service tier", () 
   )
   expect(FreeMode.endpointMatches(route, details({ ...endpoint, tag: "paid-provider" }))).toBe(false)
   expect(FreeMode.endpointMatches(route, details({ ...endpoint, service_tier: "priority" }))).toBe(false)
+  expect(FreeMode.endpointMatches(route, details({ ...endpoint, status: -5 }))).toBe(false)
+  expect(FreeMode.endpointMatches(route, details({ ...endpoint, supports_tool_choice: { auto: false } }))).toBe(false)
 })
 
 test("validates separate inference and policy keys against the same workspace and refuses unknown side routes", async () => {

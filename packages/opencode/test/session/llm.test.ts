@@ -842,7 +842,10 @@ describe("session.llm.stream", () => {
         const url = new URL(request instanceof Request ? request.url : request.toString())
         if (url.origin !== "https://openrouter.ai") throw new Error("Unexpected network call from fixture")
         const headers = new Headers(init?.headers)
-        if (url.pathname === "/api/v1/models") return Response.json({ data: metadata })
+        if (url.pathname === "/api/v1/models") {
+          expect(url.searchParams.get("max_price")).toBe("0")
+          return Response.json({ data: [...metadata, { ...metadata[0], id: "z-ai/glm-5.3" }] })
+        }
         const model = metadata.find((item) => url.pathname === `/api/v1/models/${item.id}/endpoints`)
         if (model)
           return Response.json({
@@ -855,6 +858,7 @@ describe("session.llm.stream", () => {
                   status: 0,
                   service_tier: null,
                   supported_parameters: ["tools"],
+                  supports_tool_choice: { auto: true },
                   pricing: price,
                 },
               ],

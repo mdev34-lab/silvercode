@@ -13,6 +13,7 @@ import { FreeModeRanking } from "./free-mode-ranking"
 const providerID = ProviderV2.ID.openrouter
 const names: Record<FreeMode.RouteID, string> = {
   "z-ai/glm-5.3:free": "GLM 5.3",
+  "prime-intellect/intellect-4:free": "INTELLECT-4",
   "recursive/flint-v1.1:free": "Flint 1.1",
 }
 const endpoint = "https://openrouter.ai/api/v1"
