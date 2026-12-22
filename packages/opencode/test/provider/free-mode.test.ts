@@ -63,27 +63,42 @@ test("locks the actual wire body and rejects altered or separately billed routes
     expect(() => FreeMode.safeBody(request, route)).toThrow(FreeMode.NoRouteError)
 })
 
-test("requires an exact, active, zero-priced endpoint with no service tier", () => {
+test("requires one unambiguous endpoint and uses the smaller catalog and endpoint limits", () => {
   const route = FreeMode.eligibility({ data: [glm] })[0]!
   const endpoint = {
     model_id: route.id,
     tag: "decart/fp4",
     status: 0,
     service_tier: null,
+    context_length: 64000,
+    max_completion_tokens: 4096,
     pricing: glm.pricing,
     supported_parameters: ["tools"],
     supports_tool_choice: { auto: true },
   }
   const details = (...endpoints: unknown[]) => ({ data: { id: route.id, endpoints } })
-  expect(FreeMode.endpointMatches(route, details(endpoint))).toBe(true)
-  expect(FreeMode.endpointMatches(route, details(endpoint, endpoint))).toBe(false)
-  expect(FreeMode.endpointMatches(route, details({ ...endpoint, pricing: { ...glm.pricing, request: "0.01" } }))).toBe(
-    false,
-  )
-  expect(FreeMode.endpointMatches(route, details({ ...endpoint, tag: "paid-provider" }))).toBe(false)
-  expect(FreeMode.endpointMatches(route, details({ ...endpoint, service_tier: "priority" }))).toBe(false)
-  expect(FreeMode.endpointMatches(route, details({ ...endpoint, status: -5 }))).toBe(false)
-  expect(FreeMode.endpointMatches(route, details({ ...endpoint, supports_tool_choice: { auto: false } }))).toBe(false)
+  expect(FreeMode.matchEndpoint(route, details(endpoint))).toEqual({ id: route.id, context: 64000, output: 4096 })
+  expect(
+    FreeMode.matchEndpoint(route, details({ ...endpoint, context_length: 1048576, max_completion_tokens: 25000 })),
+  ).toEqual(route)
+  expect(FreeMode.matchEndpoint(route, details(endpoint, { ...endpoint, tag: "decart/fp8" }))).toBeDefined()
+  for (const invalid of [
+    [endpoint, endpoint],
+    [endpoint, { ...endpoint, tag: "decart/fp4/us" }],
+    [endpoint, { ...endpoint, tag: "Decart/fp4/eu" }],
+    [endpoint, { ...endpoint, tag: undefined }],
+    [{ ...endpoint, context_length: 8000, max_completion_tokens: 2000 }],
+    [{ ...endpoint, context_length: 63999 }],
+    [{ ...endpoint, max_completion_tokens: 4095 }],
+    [{ ...endpoint, context_length: null }],
+    [{ ...endpoint, max_completion_tokens: "4096" }],
+    [{ ...endpoint, pricing: { ...glm.pricing, request: "0.01" } }],
+    [{ ...endpoint, tag: "paid-provider" }],
+    [{ ...endpoint, service_tier: "priority" }],
+    [{ ...endpoint, status: -5 }],
+    [{ ...endpoint, supports_tool_choice: { auto: false } }],
+  ])
+    expect(FreeMode.matchEndpoint(route, details(...invalid))).toBeUndefined()
 })
 
 test("validates separate inference and policy keys against the same workspace and refuses unknown side routes", async () => {
@@ -91,6 +106,8 @@ test("validates separate inference and policy keys against the same workspace an
   const hits: string[] = []
   let byok: unknown = []
   let shadow: unknown = []
+  let deployments: unknown = []
+  let privateStatus = 200
   let shadowStatus = 200
   const fetcher = (async (input: string | URL, init?: RequestInit) => {
     const url = new URL(input)
@@ -101,6 +118,8 @@ test("validates separate inference and policy keys against the same workspace an
       return Response.json({ data: { workspace_id: workspace, is_management_key: false, is_provisioning_key: false } })
     }
     expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer policy")
+    if (url.pathname === "/api/v1/private-endpoints")
+      return Response.json({ data: deployments }, { status: privateStatus })
     expect(url.searchParams.get("workspace_id")).toBe(workspace)
     if (url.pathname === "/api/v1/byok") return Response.json({ data: byok })
     return Response.json({ data: shadow }, { status: shadowStatus })
@@ -109,7 +128,12 @@ test("validates separate inference and policy keys against the same workspace an
   expect(await FreeMode.verifyAccount("inference", "inference", fetcher)).toBe(false)
   expect(hits).toEqual([])
   expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(true)
-  expect(hits.sort()).toEqual(["/api/v1/byok", "/api/v1/key", "/api/v1/routing/shadow-rules"])
+  expect(hits.sort()).toEqual([
+    "/api/v1/byok",
+    "/api/v1/key",
+    "/api/v1/private-endpoints",
+    "/api/v1/routing/shadow-rules",
+  ])
   byok = [{ disabled: false }]
   expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
   byok = [{ disabled: true }]
@@ -117,5 +141,11 @@ test("validates separate inference and policy keys against the same workspace an
   expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
   shadow = []
   shadowStatus = 403
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
+  shadowStatus = 200
+  deployments = [{ status: "active" }]
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
+  deployments = []
+  privateStatus = 403
   expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
 })

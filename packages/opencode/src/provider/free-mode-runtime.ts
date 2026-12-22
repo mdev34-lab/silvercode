@@ -155,11 +155,22 @@ export const select = Effect.fn("FreeModeRuntime.select")(function* (pins: strin
         const target = url instanceof Request ? url.url : url.toString()
         if (target !== FreeMode.completionURL() || init?.method !== "POST" || typeof init.body !== "string")
           throw new FreeMode.NoRouteError()
-        const live = (await source()).find((candidate) => candidate.id === route.id)
-        if (!live || (cooldowns.get(directory)?.get(route.id) ?? 0) > Date.now()) throw new FreeMode.NoRouteError()
-        const body = FreeMode.safeBody(JSON.parse(init.body), live)
-        if (!(await FreeMode.verifyAccount(account.key, account.policy, fetch, init.signal ?? undefined)))
+        const currentCatalog = (await source()).find((candidate) => candidate.id === route.id)
+        if (!currentCatalog) throw new FreeMode.NoRouteError()
+        const signal = init.signal ?? undefined
+        if (!(await FreeMode.verifyAccount(account.key, account.policy, fetch, signal)))
           throw new FreeMode.NoRouteError()
+        // `only` is not an atomic endpoint pin. Check the authenticated live
+        // list, not just our cached public catalog, immediately before dispatch.
+        const live = await FreeMode.verifyEndpoint(currentCatalog, fetch, account.key, signal)
+        if (
+          !live ||
+          live.context < model.limit.context ||
+          live.output < model.limit.output ||
+          (cooldowns.get(directory)?.get(route.id) ?? 0) > Date.now()
+        )
+          throw new FreeMode.NoRouteError()
+        const body = FreeMode.safeBody(JSON.parse(init.body), live)
         // Rebuild headers rather than trusting an optional paid-route/auth override
         // from provider configuration, plugin hooks or SDK middleware.
         const response = await fetch(target, {

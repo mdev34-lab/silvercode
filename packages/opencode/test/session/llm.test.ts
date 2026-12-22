@@ -827,7 +827,9 @@ describe("session.llm.stream", () => {
       const workspace = "00000000-1234-1234-1234-000000000000"
       const posted: { model: string; provider: unknown }[] = []
       const routed: string[] = []
+      const limits: Provider.Model["limit"][] = []
       let byok = false
+      let alternative: "ambiguous" | "too-short" | "lower-than-advertised" | undefined
       let limitFlint = true
       const price = { prompt: "0", completion: "0" }
       const metadata = [glm, flint].map((id) => ({
@@ -847,28 +849,35 @@ describe("session.llm.stream", () => {
           return Response.json({ data: [...metadata, { ...metadata[0], id: "z-ai/glm-5.3" }] })
         }
         const model = metadata.find((item) => url.pathname === `/api/v1/models/${item.id}/endpoints`)
-        if (model)
-          return Response.json({
-            data: {
-              id: model.id,
-              endpoints: [
-                {
-                  model_id: model.id,
-                  tag: model.id === glm ? "decart/fp4" : "recursive/bf16",
-                  status: 0,
-                  service_tier: null,
-                  supported_parameters: ["tools"],
-                  supports_tool_choice: { auto: true },
-                  pricing: price,
-                },
-              ],
-            },
-          })
+        if (model) {
+          const authenticated = headers.get("Authorization") !== null
+          if (authenticated) expect(headers.get("Authorization")).toBe("Bearer fixture-inference")
+          const tag = model.id === glm ? "decart/fp4" : "recursive/bf16"
+          const exact = {
+            model_id: model.id,
+            tag,
+            status: 0,
+            service_tier: null,
+            context_length: authenticated && alternative === "too-short" ? 8000 :
+              authenticated && alternative === "lower-than-advertised" ? 64000 : 100000,
+            max_completion_tokens: authenticated && alternative === "too-short" ? 2000 : 8000,
+            supported_parameters: ["tools"],
+            supports_tool_choice: { auto: true },
+            pricing: price,
+          }
+          const endpoints = [exact]
+          if (authenticated && alternative === "ambiguous") endpoints.push({ ...exact, tag: `${tag}/us` })
+          return Response.json({ data: { id: model.id, endpoints } })
+        }
         if (url.pathname === "/api/v1/key") {
           expect(headers.get("Authorization")).toBe("Bearer fixture-inference")
           return Response.json({
             data: { workspace_id: workspace, is_management_key: false, is_provisioning_key: false },
           })
+        }
+        if (url.pathname === "/api/v1/private-endpoints") {
+          expect(headers.get("Authorization")).toBe("Bearer fixture-policy")
+          return Response.json({ data: [] })
         }
         if (url.pathname === "/api/v1/byok" || url.pathname === "/api/v1/routing/shadow-rules") {
           expect(headers.get("Authorization")).toBe("Bearer fixture-policy")
@@ -923,6 +932,7 @@ describe("session.llm.stream", () => {
               onRoute: (model) =>
                 Effect.sync(() => {
                   routed.push(model.id)
+                  limits.push(model.limit)
                 }),
             })
             .pipe(Stream.runCollect),
@@ -936,15 +946,25 @@ describe("session.llm.stream", () => {
       yield* run()
       expect(posted.map((body) => body.model)).toEqual([flint, glm])
       expect(routed).toEqual([flint, glm])
+      expect(limits).toEqual([{ context: 100000, output: 8000 }, { context: 100000, output: 8000 }])
       expect(posted[1]?.provider).toEqual({
         allow_fallbacks: false,
         require_parameters: true,
         only: ["decart/fp4"],
         max_price: { prompt: 0, completion: 0, request: 0, image: 0 },
       })
+      const blocked = () => Effect.gen(function* () {
+        const result = yield* Effect.exit(run())
+        expect(Exit.isFailure(result)).toBe(true)
+        expect(posted).toHaveLength(2)
+      })
+      for (const change of ["ambiguous", "too-short", "lower-than-advertised"] as const) {
+        alternative = change
+        yield* blocked()
+      }
+      alternative = undefined
       byok = true
-      yield* Effect.exit(run())
-      expect(posted).toHaveLength(2)
+      yield* blocked()
     }),
     {
       config: {

@@ -75,7 +75,7 @@ async function metadata(url: string, fetcher: typeof fetch, key?: string, signal
   return response.json()
 }
 
-export function endpointMatches(route: Route, details: unknown) {
+export function matchEndpoint(route: Route, details: unknown): Route | undefined {
   const model = object(object(details)?.data)
   if (
     !isApprovedFreeVariant(route.id) ||
@@ -84,41 +84,61 @@ export function endpointMatches(route: Route, details: unknown) {
     model.is_alias === true ||
     !Array.isArray(model.endpoints)
   )
-    return false
-  const matches = model.endpoints.map(object).filter((item) => item?.tag === endpointTags[route.id])
-  const item = matches.length === 1 ? matches[0] : undefined
-  const price = object(item?.pricing)
-  return (
-    item?.model_id === route.id &&
-    item.status === 0 &&
-    item.service_tier === null &&
-    Array.isArray(item.supported_parameters) &&
-    item.supported_parameters.includes("tools") &&
-    object(item.supports_tool_choice)?.auto === true &&
-    !!price &&
-    zero(price.prompt) &&
-    zero(price.completion) &&
-    Object.values(price).every(zero)
+    return
+  const endpoints = model.endpoints.map(object)
+  const tag = endpointTags[route.id]
+  // OpenRouter matches `only` on slash-delimited prefixes. Refuse missing tags,
+  // duplicate records and all descendants, even if the reviewed tag is listed.
+  if (
+    !endpoints.every(
+      (item) => typeof item?.tag === "string" && /^[a-z0-9][a-z0-9_.-]*(?:\/[a-z0-9][a-z0-9_.-]*)*$/i.test(item.tag),
+    )
   )
+    return
+  const matches = endpoints.filter((item) => {
+    const slug = String(item?.tag).toLowerCase()
+    return slug === tag || slug.startsWith(`${tag}/`)
+  })
+  const item = matches.length === 1 ? matches[0] : undefined
+  if (item?.tag !== tag || item.model_id !== route.id || item.status !== 0 || item.service_tier !== null) return
+  const price = object(item.pricing)
+  if (!price || !zero(price.prompt) || !zero(price.completion) || !Object.values(price).every(zero)) return
+  if (
+    !Array.isArray(item.supported_parameters) ||
+    !item.supported_parameters.includes("tools") ||
+    object(item.supports_tool_choice)?.auto !== true
+  )
+    return
+  const context = item.context_length
+  const output = item.max_completion_tokens
+  if (
+    typeof context !== "number" ||
+    !Number.isSafeInteger(context) ||
+    context < 64000 ||
+    typeof output !== "number" ||
+    !Number.isSafeInteger(output) ||
+    output < 4096 ||
+    output >= context
+  )
+    return
+  return { id: route.id, context: Math.min(route.context, context), output: Math.min(route.output, output) }
+}
+
+export async function verifyEndpoint(route: Route, fetcher: typeof fetch, key?: string, signal?: AbortSignal) {
+  try {
+    return matchEndpoint(route, await metadata(`${OPENROUTER}/models/${route.id}/endpoints`, fetcher, key, signal))
+  } catch {
+    return undefined
+  }
 }
 
 export async function discover(fetcher: typeof fetch = fetch): Promise<Route[]> {
   const routes = eligibility(await metadata(`${OPENROUTER}/models?max_price=0`, fetcher))
-  const verified = await Promise.all(
-    routes.map(async (route) => {
-      try {
-        return endpointMatches(route, await metadata(`${OPENROUTER}/models/${route.id}/endpoints`, fetcher))
-          ? route
-          : undefined
-      } catch {
-        return undefined
-      }
-    }),
-  )
+  const verified = await Promise.all(routes.map((route) => verifyEndpoint(route, fetcher)))
   return verified.filter((route) => route !== undefined)
 }
 
-/** A catalog/price cap alone does not constrain upstream BYOK or workspace shadow writes. */
+/** Catalog/price checks alone do not constrain BYOK, shadow copies, or private endpoints. */
 export async function verifyAccount(
   inferenceKey: string,
   policyKey: string | undefined,
@@ -137,12 +157,14 @@ export async function verifyAccount(
     )
       return false
     const workspace = new URLSearchParams({ workspace_id: key.workspace_id })
-    const [byok, shadow] = await Promise.all([
+    const [byok, shadow, privateEndpoints] = await Promise.all([
       metadata(`${OPENROUTER}/byok?${workspace}&limit=100`, fetcher, policyKey, signal),
       metadata(`${OPENROUTER}/routing/shadow-rules?${workspace}`, fetcher, policyKey, signal),
+      metadata(`${OPENROUTER}/private-endpoints`, fetcher, policyKey, signal),
     ])
     const credentials = object(byok)?.data
     const rules = object(shadow)?.data
+    const deployments = object(privateEndpoints)?.data
     // No active BYOK at all. A full page may conceal more configurations.
     if (
       !Array.isArray(credentials) ||
@@ -150,7 +172,12 @@ export async function verifyAccount(
       !credentials.every((item) => object(item)?.disabled === true)
     )
       return false
-    return Array.isArray(rules) && rules.every((item) => object(item)?.enabled === false)
+    return (
+      Array.isArray(rules) &&
+      rules.every((item) => object(item)?.enabled === false) &&
+      Array.isArray(deployments) &&
+      deployments.length === 0
+    )
   } catch {
     return false
   }
