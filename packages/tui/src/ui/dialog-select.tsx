@@ -26,6 +26,7 @@ export interface DialogSelectProps<T> {
   titleView?: JSX.Element
   listHeader?: JSX.Element
   placeholder?: string
+  initialFilter?: string
   footer?: JSX.Element
   emptyView?: JSX.Element
   options: DialogSelectOption<T>[]
@@ -103,7 +104,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
 
   const [store, setStore] = createStore({
     selected: 0,
-    filter: "",
+    filter: props.initialFilter ?? "",
     input: "keyboard" as "keyboard" | "mouse",
   })
   const [focusedAction, setFocusedAction] = createSignal<number>()
@@ -316,12 +317,13 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   })
 
   createEffect(
-    on([() => store.filter, () => props.current], ([filter, current]) => {
-      if (filter.length > 0) resetSelection = true
+    on([() => store.filter, () => props.current], ([filter, current], previous) => {
+      const restoring = previous === undefined && props.initialFilter !== undefined
+      if (!restoring && filter.length > 0) resetSelection = true
       if (filterTimer !== undefined) clearTimeout(filterTimer)
       filterTimer = setTimeout(() => {
         filterTimer = undefined
-        if (filter.length > 0) {
+        if (!restoring && filter.length > 0) {
           moveTo(0, true, false)
         } else if (current) {
           const currentIndex = flat().findIndex((opt) => isDeepEqual(opt.value, current))
@@ -635,6 +637,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
         <Show when={props.renderFilter !== false}>
           <box paddingTop={1}>
             <input
+              value={props.initialFilter}
               onInput={(e) => {
                 if (props.locked) return
                 batch(() => {

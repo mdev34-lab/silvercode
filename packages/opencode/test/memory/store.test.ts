@@ -4,7 +4,7 @@ import path from "path"
 import os from "os"
 import { Store, type Note, type Source } from "../../src/memory/store"
 import { feedback, technical } from "../../src/memory/learning"
-import { budgets, recall } from "../../src/memory/recall"
+import { budgets, recall, RecallDrain } from "../../src/memory/recall"
 
 const disposers: Array<() => void> = []
 afterEach(() => {
@@ -292,3 +292,65 @@ test("startup timeout never launches model allocation after a slow tokenizer", a
     rmSync(dir, { recursive: true, force: true })
   }
 }, 15_000)
+
+test("recall drain reuses candidates, filters against the current view, and invalidates on either connection", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "silver-recall-drain-"))
+  disposers.push(() => rmSync(dir, { recursive: true, force: true }))
+  const filename = path.join(dir, "memory.db")
+  const db = open(filename)
+  const writer = open(filename)
+  const drain = new RecallDrain()
+  const root = { ...task(), root: "root-a" }
+  const item = db.save("a", note("start"))
+  let searches = 0
+  const related = async (store: Store) => {
+    searches++
+    return store.search("a", "indentação")
+  }
+  expect((await drain.prepare(db, root, related))?.ids).toEqual([item.id])
+  expect(await drain.prepare(db, { ...root, visible: item.content }, related)).toBeUndefined()
+  expect(searches).toBe(1)
+  db.save("a", note("start"))
+  expect((await drain.prepare(db, root, related))?.ids).toEqual([item.id])
+  expect(searches).toBe(1)
+  db.update("a", item.id, "Use tab characters for indentação.", source("update"))
+  expect((await drain.prepare(db, root, related))?.text).toContain("Use tab characters")
+  expect(searches).toBe(2)
+  writer.archive("a", item.id, source("external"))
+  expect(await drain.prepare(db, root, related)).toBeUndefined()
+  expect(searches).toBe(3)
+  await drain.prepare(db, { ...root, root: "root-b" }, related)
+  await drain.prepare(db, { ...root, root: "root-b", task: "a new question" }, related)
+  expect(searches).toBe(5)
+})
+
+test("usage writes only newly included IDs and retries a failed write", () => {
+  const drain = new RecallDrain()
+  const store = open()
+  const calls: string[][] = []
+  store.markUsed = (_project, _turn, ids) => {
+    calls.push([...ids])
+    if (calls.length === 1) throw new Error("busy")
+  }
+  expect(() => drain.markUsed(store, "a", "turn", ["x"])).toThrow("busy")
+  drain.markUsed(store, "a", "turn", ["x"])
+  drain.markUsed(store, "a", "turn", ["x"])
+  drain.markUsed(store, "a", "turn", ["x", "y", "y"])
+  drain.markUsed(store, "a", "next", ["x", "y"])
+  expect(calls).toEqual([["x"], ["x"], ["y"], ["x", "y"]])
+})
+
+test("ambiguous negatives preserve user provenance without becoming automatic context", () => {
+  const store = open()
+  const stopped = feedback({ text: "Don't use this repo for tests.", source: source("ambiguous") })!
+  const item = store.save("a", stopped)
+  expect(item.status).toBe("observed")
+  expect(item.authority).toBe(1)
+  expect(store.read("a", item.id)?.revisions[0].signal).toBe("user")
+  expect(recall(store, task("a", "new", "Run repo tests"))).toBeUndefined()
+  const permanent = feedback({ text: "Never use this repo for smoke tests.", source: source("confirmed") })!
+  expect(store.save("a", permanent).status).toBe("confirmed")
+  const temporary = feedback({ text: "Não, neste projeto use espaços para indentação hoje.", source: source("today") })!
+  expect(store.save("a", temporary).status).toBe("observed")
+  expect(temporary.source.signal).toBe("user")
+})

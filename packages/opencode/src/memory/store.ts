@@ -31,6 +31,7 @@ export type Note = {
   topic: string
   content: string
   source: Source
+  observed?: true
 }
 
 type Revision = {
@@ -122,6 +123,7 @@ function rank(signal: Source["signal"]) {
 
 export class Store {
   readonly #db: ReturnType<typeof open>
+  #recallRevision = 0
 
   constructor(filename: string) {
     const db = open(filename)
@@ -151,6 +153,20 @@ export class Store {
 
   close() {
     this.#db.close()
+  }
+
+  recallVersion() {
+    // SQLite data_version only tracks commits made by other connections.
+    const external = this.#db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version
+    return `${this.#recallRevision}:${external}`
+  }
+
+  #change<T>(fn: () => T) {
+    const changes = this.#db.query<{ count: number }, []>("SELECT total_changes() AS count")
+    const before = changes.get()?.count
+    const result = this.#db.write(fn)
+    if (changes.get()?.count !== before) this.#recallRevision++
+    return result
   }
 
   read(project: string, id: string) {
@@ -270,7 +286,7 @@ export class Store {
     if (!topic || !content || (note.scope === "project" && !project))
       throw new Error("Invalid, sensitive, or oversized memory")
     const scopeProject = note.scope === "project" ? project : ""
-    return this.#db.write(() => {
+    return this.#change(() => {
       const prior = this.#db
         .query<
           Record,
@@ -284,7 +300,7 @@ export class Store {
   update(project: string, id: string, content: string, source: Source) {
     const text = compact(content, 420)
     if (!text) throw new Error("Invalid, sensitive, or oversized memory")
-    return this.#db.write(() => {
+    return this.#change(() => {
       const prior = this.read(project, id)?.record
       if (!prior) throw new Error("Memory not found")
       return this.#write(prior, { ...prior, content: text, source }, prior.project)
@@ -292,7 +308,7 @@ export class Store {
   }
 
   archive(project: string, id: string, source: Source) {
-    return this.#db.write(() => {
+    return this.#change(() => {
       const prior = this.read(project, id)?.record
       if (!prior) throw new Error("Memory not found")
       if (prior.status === "obsolete") return prior
@@ -304,7 +320,7 @@ export class Store {
   }
 
   purge(project: string, id: string) {
-    return this.#db.write(() => {
+    return this.#change(() => {
       const prior = this.#db
         .query<Record, [string, string]>(`SELECT * FROM memory WHERE id = ? AND ${visible}`)
         .get(id, project)
@@ -341,10 +357,10 @@ export class Store {
     if (prior && this.#db.query("SELECT 1 FROM revision WHERE memory_id = ? AND event = ?").get(prior.id, event))
       return prior
     const time = Date.now()
-    const authority = rank(note.source.signal)
+    const authority = note.observed ? 1 : rank(note.source.signal)
     const same = prior && prior.content.toLowerCase() === note.content.toLowerCase()
     const keep = prior && (prior.authority > authority || (prior.status === "obsolete" && authority < 3))
-    if (prior && keep && (!same || prior.status === "obsolete")) {
+    if (prior && keep && (!same || note.observed || prior.status === "obsolete")) {
       this.#revise({ ...prior, content: note.content, status: "observed" }, note.source, time, 0)
       return prior
     }

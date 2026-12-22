@@ -1,6 +1,7 @@
 import type { ScrollBoxRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/solid"
-import { createMemo, createResource, createSignal, For, onMount, Show } from "solid-js"
+import { batch, createMemo, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { useBindings } from "../keymap"
 import { useTheme } from "../context/theme"
 import { useDialog } from "../ui/dialog"
 import { DialogSelect } from "../ui/dialog-select"
@@ -35,46 +36,84 @@ export type MemoryLoader = (
 }>
 
 const scopeName = (scope: string) => (scope === "user" ? "Profile" : scope === "global" ? "Global" : "Project")
-export function DialogMemory(props: { load: MemoryLoader; target: Target }) {
+type ListState = { scope: number; query: string; recent: boolean; page: number }
+type ListProps = { load: MemoryLoader; target: Target }
+
+export function DialogMemory(props: ListProps & { initial?: ListState & { selection: string } }) {
   const dialog = useDialog()
   const { theme } = useTheme()
   const term = useTerminalDimensions()
-  const [recent, setRecent] = createSignal(false)
-  const [scope, setScope] = createSignal(0)
-  const [query, setQuery] = createSignal("")
-  const [page, setPage] = createSignal(0)
-  const [selection, select] = createSignal<string>()
-  const [entries] = createResource(
-    () => ({ ...props.target, scope: scopes[scope()], query: query(), recent: recent(), page: page() }),
-    (input) => props.load(input).catch(() => undefined),
-  )
-  const selected = createMemo(() => entries()?.entries.find((item) => item.id === selection()) ?? entries()?.entries[0])
-  const titleColumn = () => Math.max(12, Math.min(88, term().width - 2) - 29)
-  const toggleOrder = () => {
-    setPage(0)
-    setRecent((value) => !value)
-  }
-  const nextScope = () => {
-    setPage(0)
-    setScope((value) => (value + 1) % 3)
-  }
-  onMount(() => dialog.setSize("large"))
-  useKeyboard((event) => {
-    if (!(event.ctrl && ["o", "left", "right"].includes(event.name)) && event.name !== "tab") return
-    event.preventDefault()
-    event.stopPropagation()
-    if (event.name === "tab") return nextScope()
-    if (event.name === "left") return setPage(Math.max(0, page() - 1))
-    if (event.name === "right") return entries()?.more ? setPage(page() + 1) : undefined
-    return toggleOrder()
+  const initial = props.initial
+  const [view, setView] = createSignal<ListState>({
+    scope: initial?.scope ?? 0,
+    query: initial?.query ?? "",
+    recent: initial?.recent ?? false,
+    page: initial?.page ?? 0,
   })
+  const [selection, select] = createSignal(initial?.selection)
+  const [entries, setEntries] = createSignal<Awaited<ReturnType<MemoryLoader>>>()
+  const [loading, setLoading] = createSignal(true)
+  let request = 0
+  onCleanup(() => {
+    request++
+  })
+  function refresh({ scope, ...input }: ListState) {
+    const current = ++request
+    setLoading(true)
+    void Promise.resolve()
+      .then(() => props.load({ ...props.target, ...input, scope: scopes[scope] }))
+      .catch(() => undefined)
+      .then((result) => {
+        if (current !== request) return
+        batch(() => {
+          setEntries(result)
+          setLoading(false)
+        })
+      })
+  }
+  const available = () => (loading() ? undefined : entries())
+  const selected = createMemo(
+    () => available()?.entries.find((item) => item.id === selection()) ?? available()?.entries[0],
+  )
+  const titleColumn = () => Math.max(12, Math.min(88, term().width - 2) - 29)
+  function update(next: Partial<ListState>) {
+    const state = { ...view(), ...next }
+    batch(() => {
+      select(undefined)
+      setView(state)
+      refresh(state)
+    })
+  }
+  const toggleOrder = () => update({ page: 0, recent: !view().recent })
+  const nextScope = () => update({ page: 0, scope: (view().scope + 1) % scopes.length })
+  const previous = () => {
+    if (view().page > 0) update({ page: view().page - 1 })
+  }
+  const next = () => {
+    if (available()?.more) update({ page: view().page + 1 })
+  }
+  onMount(() => {
+    dialog.setSize("large")
+    refresh(view())
+  })
+  useBindings(() => ({
+    bindings: [
+      { key: "tab", group: "Memory", desc: "Change memory scope", cmd: nextScope },
+      { key: "ctrl+o", group: "Memory", desc: "Change memory order", cmd: toggleOrder },
+      { key: "ctrl+left", group: "Memory", desc: "Previous memory page", cmd: previous },
+      { key: "ctrl+right", group: "Memory", desc: "Next memory page", cmd: next },
+    ],
+  }))
   return (
     <DialogSelect<string>
       title="Memory"
       placeholder="Search memories"
       skipFilter
       flat
-      options={(entries()?.entries ?? []).map((entry) => ({
+      preserveSelection
+      current={props.initial?.selection}
+      initialFilter={props.initial?.query}
+      options={(available()?.entries ?? []).map((entry) => ({
         title: entry.topic,
         truncateTitle: true,
         titleColumn: titleColumn(),
@@ -85,28 +124,28 @@ export function DialogMemory(props: { load: MemoryLoader; target: Target }) {
       emptyView={
         <box paddingLeft={4}>
           <text fg={theme.textMuted}>
-            {entries.loading
-              ? "Loading memories…"
-              : entries()
-                ? "No matching memories"
-                : "Memory is disabled or unavailable"}
+            {loading() ? "Loading memories…" : entries() ? "No matching memories" : "Memory is disabled or unavailable"}
           </text>
         </box>
       }
       onFilter={(value) => {
-        setPage(0)
-        setQuery(value)
+        if (value !== view().query) update({ page: 0, query: value })
       }}
       onMove={(item) => select(item.value)}
-      onSelect={(item) => dialog.replace(() => <DialogMemoryDetail {...props} id={item.value} />)}
+      onSelect={(item) => {
+        const initial = { ...view(), selection: item.value }
+        const back = () =>
+          dialog.replace(() => <DialogMemory load={props.load} target={props.target} initial={initial} />)
+        dialog.replace(() => <DialogMemoryDetail load={props.load} target={props.target} id={item.value} back={back} />)
+      }}
       listHeader={
         <box paddingLeft={4} paddingRight={4} gap={1}>
           <box flexDirection="row" justifyContent="space-between">
             <text fg={theme.info} onMouseUp={nextScope}>
-              {["Project + profile", "Project only", "Profile + global"][scope()]} · Tab
+              {["Project + profile", "Project only", "Profile + global"][view().scope]} · Tab
             </text>
             <text fg={theme.warning} onMouseUp={toggleOrder}>
-              {recent() ? "Recently updated" : "Most used"} · Ctrl+O
+              {view().recent ? "Recently updated" : "Most used"} · Ctrl+O
             </text>
           </box>
           <Show when={term().width >= 50}>
@@ -136,15 +175,15 @@ export function DialogMemory(props: { load: MemoryLoader; target: Target }) {
               </box>
             )}
           </Show>
-          <Show when={page() > 0 || entries()?.more}>
+          <Show when={view().page > 0 || available()?.more}>
             <box flexDirection="row" gap={2}>
-              <Show when={page() > 0}>
-                <text fg={theme.info} onMouseUp={() => setPage(page() - 1)}>
+              <Show when={view().page > 0}>
+                <text fg={theme.info} onMouseUp={previous}>
                   ← Previous
                 </text>
               </Show>
-              <Show when={entries()?.more}>
-                <text fg={theme.info} onMouseUp={() => setPage(page() + 1)}>
+              <Show when={available()?.more}>
+                <text fg={theme.info} onMouseUp={next}>
                   Next →
                 </text>
               </Show>
@@ -157,7 +196,7 @@ export function DialogMemory(props: { load: MemoryLoader; target: Target }) {
   )
 }
 
-function DialogMemoryDetail(props: { load: MemoryLoader; target: Target; id: string }) {
+function DialogMemoryDetail(props: ListProps & { id: string; back: () => void }) {
   const dialog = useDialog()
   const { theme } = useTheme()
   const size = useTerminalDimensions()
@@ -166,14 +205,13 @@ function DialogMemoryDetail(props: { load: MemoryLoader; target: Target; id: str
     (id) => props.load({ ...props.target, id }).catch(() => undefined),
   )
   let scroll: ScrollBoxRenderable | undefined
-  const back = () => dialog.replace(() => <DialogMemory load={props.load} target={props.target} />)
   onMount(() => dialog.setSize("large"))
   useKeyboard((event) => {
     const key = event.name
     if (!["up", "down", "pageup", "pagedown", "home", "end", "left"].includes(key)) return
     event.preventDefault()
     event.stopPropagation()
-    if (key === "left") return back()
+    if (key === "left") return props.back()
     if (!scroll) return
     if (key === "home") return scroll.scrollTo(0)
     if (key === "end") return scroll.scrollTo(scroll.scrollHeight)
@@ -183,7 +221,7 @@ function DialogMemoryDetail(props: { load: MemoryLoader; target: Target; id: str
     <box paddingLeft={3} paddingRight={3} gap={1} paddingBottom={1}>
       <box flexDirection="row" justifyContent="space-between">
         <text fg={theme.text}>Memory details</text>
-        <text fg={theme.info} onMouseUp={back}>
+        <text fg={theme.info} onMouseUp={props.back}>
           ← Back
         </text>
       </box>

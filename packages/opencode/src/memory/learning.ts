@@ -33,7 +33,7 @@ export function feedback(input: {
   const correction =
     /^(?:no[,.]|nao[,.]|correcao\s*:|correction\s*:|actually\b|na verdade\b|em vez d[eo]\b|instead of\b)/u.test(phrase)
   const imperative =
-    /\b(?:use|reuse|keep|avoid|do not|don't|always|never|prefer|reutilize|reaproveite|mantenha|evite|nao use|nao abra|prefiro|sempre|nunca)\b/u.test(
+    /\b(?:use|reuse|keep|avoid|do not|don['’]t|always|never|prefer|reutilize|reaproveite|mantenha|evite|nao use|nao abra|prefiro|sempre|nunca)\b/u.test(
       phrase,
     )
   const project =
@@ -52,8 +52,12 @@ export function feedback(input: {
     /\b(?:always|never|from now on|going forward|project-wide|sempre|nunca|de agora em diante|daqui pra frente|a partir de agora)\b/u.test(
       phrase,
     )
+  const negative = /\b(?:do not|don['’]t|avoid|never|nao|evite|nunca)\b/u.test(
+    phrase.replace(/^(?:no|nao)[,.]\s*/u, ""),
+  )
+  const explicitPolicy = durable || /^(?:i prefer|eu prefiro|prefiro)\b/u.test(phrase)
   const actionable = (declared || correction || (project && imperative)) && imperative && words(phrase).length >= 4
-  if (actionable && !temporary && (project || personal || durable)) {
+  if (actionable && !temporary && (project || personal || durable) && (!negative || explicitPolicy)) {
     return {
       scope: personal ? "user" : "project",
       category: "preference",
@@ -64,6 +68,7 @@ export function feedback(input: {
   }
   if (
     !temporary &&
+    !negative &&
     /^(?:this (?:project|repo)|o (?:projeto|repositorio)|neste (?:projeto|repositorio))\b.{0,60}\b(?:uses?|runs on|depende de|usa|roda com)\b/u.test(
       phrase,
     )
@@ -94,7 +99,8 @@ export function feedback(input: {
       category: "episodic",
       topic: `feedback ${words(phrase).slice(0, 9).join(" ")}`,
       content: text,
-      source: { ...input.source, signal: "agent" },
+      source: { ...input.source, signal: "user" },
+      observed: true,
     }
   }
 }

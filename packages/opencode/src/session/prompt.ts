@@ -23,7 +23,7 @@ import { ToolCatalog } from "@/tool/catalog"
 import { TuiEvent } from "@/server/tui-event"
 import { MemoryRuntime } from "@/memory/runtime"
 import { feedback as memoryFeedback } from "@/memory/learning"
-import { prepareRecall as memoryRecall } from "@/memory/recall"
+import { RecallDrain } from "@/memory/recall"
 import { search as searchMemory } from "@/memory/semantic"
 import { MCP } from "../mcp"
 import { LSP } from "@/lsp/lsp"
@@ -1842,6 +1842,7 @@ const layer = Layer.effect(
         const ctx = yield* InstanceState.context
         let structured: unknown
         const memorizedTasks = new Map<string, string>()
+        const memoryRecall = new RecallDrain()
         // Durable markers supply prompt-scoped budgets and re-entry state. The
         // local overlay only bridges a write that the next history read has not
         // observed yet; executionOrder resolves persisted clock rollback.
@@ -2465,22 +2466,26 @@ const layer = Layer.effect(
                     }
                     const project = MemoryRuntime.projectKey(session.projectID, session.directory)
                     const task = memorizedTasks.get(root) || MemoryRuntime.userText(lastUserMsg?.parts ?? [])
-                    return yield* MemoryRuntime.access(async (store) => {
-                      const related = await searchMemory(store, project, task, {
-                        confirmed: true,
-                        excludeSession: sessionID,
-                      })
-                      return memoryRecall(store, {
-                        project,
-                        session: sessionID,
-                        task,
-                        related,
-                        visible: [
-                          ...instructions,
-                          ...request.slice(-16).map((item) => MemoryRuntime.userText(item.parts).slice(0, 1500)),
-                        ].join("\n"),
-                      })
-                    })
+                    return yield* MemoryRuntime.access((store) =>
+                      memoryRecall.prepare(
+                        store,
+                        {
+                          root,
+                          project,
+                          session: sessionID,
+                          task,
+                          visible: [
+                            ...instructions,
+                            ...request.slice(-16).map((item) => MemoryRuntime.userText(item.parts).slice(0, 1500)),
+                          ].join("\n"),
+                        },
+                        (db, input) =>
+                          searchMemory(db, input.project, input.task, {
+                            confirmed: true,
+                            excludeSession: input.session,
+                          }),
+                      ),
+                    )
                   }).pipe(Effect.catch(() => Effect.succeed(undefined)))
                 : undefined
             const system = [
@@ -2570,9 +2575,9 @@ const layer = Layer.effect(
 
             if (memory && !handle.message.error) {
               const project = MemoryRuntime.projectKey(session.projectID, session.directory)
-              yield* MemoryRuntime.access((store) => store.markUsed(project, `${sessionID}:${root}`, memory.ids)).pipe(
-                Effect.ignore,
-              )
+              yield* MemoryRuntime.access((store) =>
+                memoryRecall.markUsed(store, project, `${sessionID}:${root}`, memory.ids),
+              ).pipe(Effect.ignore)
             }
 
             if (handle.resuming) {
