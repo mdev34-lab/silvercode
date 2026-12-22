@@ -1991,6 +1991,9 @@ export type Config = {
   provider?: {
     [key: string]: ProviderConfig
   }
+  free_mode?: {
+    kilo_data_collection?: "deny"
+  }
   mcp?: {
     [key: string]:
       | McpLocalConfig
@@ -9542,6 +9545,7 @@ export type ProviderFreeModeResponses = {
     }>
     automatic?: string
     automaticProviderID?: string
+    kiloDataCollection?: "deny"
   }
 }
 
@@ -9595,6 +9599,7 @@ export type ProviderSetFreeModeResponses = {
     }>
     automatic?: string
     automaticProviderID?: string
+    kiloDataCollection?: "deny"
   }
 }
 

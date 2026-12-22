@@ -90,6 +90,12 @@ export function DialogModel(props: { providerID?: string }) {
         ttft: item.ttft,
         id: item.id,
         providerID: item.providerID ?? "openrouter",
+        privacy:
+          item.providerID === "kilo"
+            ? mode()?.kiloDataCollection === "deny"
+              ? "Kilo: deny collection requested"
+              : "Kilo may retain or use prompts"
+            : undefined,
       })) ?? [],
   )
   const current = () => local.model.current()

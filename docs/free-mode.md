@@ -4,17 +4,31 @@ Free Mode is off by default and applies to the project directory. Manual mode ke
 
 ## Free badge and route eligibility
 
-The manual picker shows `Free` when the provider catalog identifies an entry as free, including beside an existing health indicator. The badge describes the catalog offer, not an account-level promise or an invitation to route automatically. An automatic route also needs a provider-specific check for an exact model, a supported free billing path, text and function tools, and sufficient context and output limits. The app does not send test prompts to qualify a route.
+The manual picker shows `Free` when the provider catalog identifies an entry as free, including beside an existing health indicator. The badge describes the catalog offer, not an account-level promise or an invitation to route automatically. An automatic route also needs a provider-specific check for an exact model, a supported free billing path, text and function tools, and sufficient context and output limits. A live vendor catalog cannot bring back a model that is absent from Silvercode's effective provider list or blocked by its model allow/block lists. The app does not send test prompts to qualify a route.
 
 | Provider | Automatic route and checks |
 | --- | --- |
 | FreeAI | `auto/coding:free` only. Requires a FreeAI token, the official origin, and `free: true` in the current catalog for that exact route. FreeAI documents a free token, disallows calls to nonfree routes and pays for any backup itself. Silvercode does not choose a backup or forward custom provider settings. |
-| Kilo Gateway | `kilo-auto/free` only, through the official anonymous gateway. The exact model must report zero prices and supported text and tools. Silvercode sends no Kilo key, organization, or BYOK settings. It requests `provider.data_collection: "deny"`; if Kilo can't serve the request under that restriction, Silvercode does not relax it. The restriction is not a promise that no service retains data. Avoid sending sensitive content to free gateways without reviewing their privacy terms. |
+| Kilo Gateway | `kilo-auto/free` only, through the official anonymous gateway. The exact model must report zero prices and supported text and tools. Silvercode sends no Kilo key, organization, or BYOK settings. By default it uses Kilo's ordinary free routing policy, which can send prompts to upstreams that retain or use them. The picker shows a notice when Kilo is the automatic choice. You can opt in to Kilo's `data_collection: "deny"` policy below. |
 | OpenRouter | Only reviewed `:free` variants with an authenticated, zero-price endpoint and account checks described below. |
 | OpenCode Zen | Catalog-free entries can show `Free`. Zen describes these offers as temporary and restricts access to OpenCode. Silvercode does not automatically send to Zen in Free Mode. |
 | Pollinations | The picker can show `Free` from the catalog, but the badge alone does not prove that a request on the configured account cannot debit its balance. Free Mode does not route there. |
 
 Sources: [FreeAI documentation](https://www.freeai.com/docs), [FreeAI errors](https://www.freeai.com/docs/errors), [Kilo authentication](https://kilo.ai/docs/gateway/authentication), [Kilo models and providers](https://kilo.ai/docs/gateway/models-and-providers), [Kilo API request format](https://kilo.ai/docs/gateway/api-reference), [Zen terms](https://opencode.ai/docs/zen/), and [Pollinations model catalog](https://github.com/pollinations/pollinations/blob/main/gen.pollinations.ai/src/docs/models.md).
+
+### Opt in to Kilo's collection restriction
+
+In `opencode.json` or `opencode.jsonc`, set:
+
+```json
+{
+  "free_mode": {
+    "kilo_data_collection": "deny"
+  }
+}
+```
+
+This asks Kilo to refuse upstreams that require data collection. If the restriction leaves no route, Silvercode does not retry without it. It is not a guarantee that no service retains data. The setting applies only to Kilo requests sent by Free Mode and does not change manual routing or other providers.
 
 ## Dispatch boundaries
 

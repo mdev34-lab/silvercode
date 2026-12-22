@@ -5,6 +5,8 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { FreeRoute } from "@opencode-ai/core/provider/free-route"
 import { Database } from "@opencode-ai/core/database/database"
 import { Auth } from "@/auth"
+import { Config } from "@/config/config"
+import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { Provider } from "./provider"
 import { FreeMode } from "./free-mode"
@@ -98,10 +100,18 @@ type GatewayEntry = {
 }
 type Entry = OpenRouterEntry | GatewayEntry
 
+function providerWithEffectiveModel(item: Provider.Info | undefined, id: string) {
+  // Provider.list() has already applied the user's allow/block lists and
+  // excluded disabled entries. A fresh vendor catalog can remove eligibility,
+  // but it must never reintroduce a model that local policy removed.
+  return item && Object.hasOwn(item.models, id) && item.models[id]?.api.id === id ? item : undefined
+}
+
 const readFreeAI = Effect.fnUntraced(
-  function* (item: Provider.Info | undefined, auth: Auth.Interface) {
+  function* (provider: Provider.Info | undefined, auth: Auth.Interface) {
+    const { id, base } = FreeModeGateways.info("freeai")
+    const item = providerWithEffectiveModel(provider, id)
     if (!item) return []
-    const { base } = FreeModeGateways.info("freeai")
     const configured = item.options.baseURL
     if (configured !== undefined && (typeof configured !== "string" || configured.replace(/\/+$/, "") !== base))
       return []
@@ -123,8 +133,9 @@ const readFreeAI = Effect.fnUntraced(
   ),
 )
 
-function readKilo(item: Provider.Info | undefined) {
+function readKilo(provider: Provider.Info | undefined) {
   return Effect.gen(function* () {
+    const item = providerWithEffectiveModel(provider, FreeModeGateways.info("kilo").id)
     if (!item) return []
     const route = yield* Effect.promise(() => FreeModeGateways.verify("kilo", fetch))
     return route ? [{ provider: "kilo", route, item } satisfies GatewayEntry] : []
@@ -170,7 +181,9 @@ const readOpenRouter = Effect.fnUntraced(function* (item: Provider.Info | undefi
   const account = yield* openRouterAccount(item, auth)
   if (!account || !(yield* Effect.promise(() => FreeMode.verifyAccount(account.key, account.policy)))) return []
   const routes = yield* Effect.promise(source)
-  return routes.map((route): OpenRouterEntry => ({ ...account, provider: "openrouter", route }))
+  return routes
+    .filter((route) => providerWithEffectiveModel(account.item, route.id))
+    .map((route): OpenRouterEntry => ({ ...account, provider: "openrouter", route }))
 })
 
 const rankCatalog = Effect.fn("FreeModeRuntime.rankCatalog")(function* (pins: string[], refresh = false) {
@@ -239,6 +252,9 @@ export const select = Effect.fn("FreeModeRuntime.select")(function* (pins: strin
   const route = entry.route
   const baseURL = entry.provider === "openrouter" ? endpoint : FreeModeGateways.info(entry.provider).base
   const model = normalized(entry, baseURL)
+  const provider = yield* Provider.Service
+  const config = yield* Config.Service
+  const bridge = yield* EffectBridge.make()
   const guardedFetch: typeof fetch = Object.assign(
     async (...[url, init]: Parameters<typeof fetch>) => {
       const target = url instanceof Request ? url.url : url.toString()
@@ -246,6 +262,16 @@ export const select = Effect.fn("FreeModeRuntime.select")(function* (pins: strin
         throw new FreeMode.NoRouteError()
       const signal = init.signal ?? undefined
       const payload: unknown = JSON.parse(init.body)
+      const checkLocalPolicy = async () => {
+        // Re-read after the remote check: a config reload can veto a route
+        // that the client selected before preparing this request.
+        const providers = await bridge.promise(provider.list(), { signal })
+        if (
+          !providerWithEffectiveModel(providers[entry.item.id], route.id) ||
+          (cooldowns.get(directory)?.get(id) ?? 0) > Date.now()
+        )
+          throw new FreeMode.NoRouteError()
+      }
       const body = await (async () => {
         if (entry.provider === "openrouter") {
           const currentCatalog = (await source()).find((candidate) => candidate.id === entry.route.id)
@@ -255,14 +281,18 @@ export const select = Effect.fn("FreeModeRuntime.select")(function* (pins: strin
           const live = await FreeMode.verifyEndpoint(currentCatalog, fetch, entry.key, signal)
           if (!live || live.context < model.limit.context || live.output < model.limit.output)
             throw new FreeMode.NoRouteError()
+          await checkLocalPolicy()
           return FreeMode.safeBody(payload, live)
         }
         const live = await FreeModeGateways.verify(entry.provider, fetch, entry.key, signal)
         if (!live || live.context < model.limit.context || live.output < model.limit.output)
           throw new FreeMode.NoRouteError()
-        return FreeModeGateways.safeBody(payload, live)
+        const deny =
+          entry.provider === "kilo" &&
+          (await bridge.promise(config.get(), { signal })).free_mode?.kilo_data_collection === "deny"
+        await checkLocalPolicy()
+        return FreeModeGateways.safeBody(payload, live, deny)
       })()
-      if ((cooldowns.get(directory)?.get(id) ?? 0) > Date.now()) throw new FreeMode.NoRouteError()
       const response = await fetch(target, {
         method: "POST",
         redirect: "error",

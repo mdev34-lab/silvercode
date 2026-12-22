@@ -59,9 +59,14 @@ test("routes with only the expected credential, locked targets, and no custom fa
     model: a.id,
     messages,
   })
-  expect(
-    JSON.parse(FreeModeGateways.safeBody({ model: b.id, messages, provider: { data_collection: "allow" } }, b)),
-  ).toEqual({ model: b.id, messages, provider: { data_collection: "deny" } })
+  const kiloBody = { model: b.id, messages, provider: { data_collection: "allow", order: ["paid"] } }
+  expect(JSON.parse(FreeModeGateways.safeBody(kiloBody, b))).toEqual({ model: b.id, messages })
+  expect(JSON.parse(FreeModeGateways.safeBody(kiloBody, b, true))).toEqual({
+    model: b.id,
+    messages,
+    provider: { data_collection: "deny" },
+  })
+  expect(JSON.parse(FreeModeGateways.safeBody({ model: a.id, messages }, a, true))).toEqual({ model: a.id, messages })
   expect(() => FreeModeGateways.safeBody({ model: b.id, messages, models: ["paid"] }, b)).toThrow()
   expect(() => FreeModeGateways.safeBody({ model: "kilo-auto/efficient", messages }, b)).toThrow()
   expect(FreeRoute.pinned(["other:kilo-auto/free"], "kilo", b.id)).toBe(false)

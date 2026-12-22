@@ -85,10 +85,12 @@ export async function verify(provider: Gateway, fetcher: typeof fetch, key?: str
   }
 }
 
-export function safeBody(body: unknown, route: Route) {
+export function safeBody(body: unknown, route: Route, denyKiloCollection = false) {
   if (route.id !== info(route.provider).id) throw new FreeMode.NoRouteError()
   const payload = FreeMode.checkedBody(body, route.id)
-  return JSON.stringify(route.provider === "kilo" ? { ...payload, provider: { data_collection: "deny" } } : payload)
+  return JSON.stringify(
+    route.provider === "kilo" && denyKiloCollection ? { ...payload, provider: { data_collection: "deny" } } : payload,
+  )
 }
 
 export * as FreeModeGateways from "./free-mode-gateways"

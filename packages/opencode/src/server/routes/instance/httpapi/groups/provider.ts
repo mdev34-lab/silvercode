@@ -62,6 +62,7 @@ const FreeModeStatus = Schema.Struct({
   ),
   automatic: Schema.optional(Schema.String),
   automaticProviderID: Schema.optional(Schema.String),
+  kiloDataCollection: Schema.optional(Schema.Literal("deny")),
 })
 export const FreeModeInput = Schema.Struct({
   enabled: Schema.Boolean,

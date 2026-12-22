@@ -336,6 +336,7 @@ const live: Layer.Layer<
             Effect.provideService(Database.Service, database),
             Effect.provideService(Provider.Service, provider),
             Effect.provideService(Auth.Service, auth),
+            Effect.provideService(Config.Service, config),
           )
         : undefined
       if (!mode.enabled && !(yield* FreeModeRuntime.manualLease(cancel)))

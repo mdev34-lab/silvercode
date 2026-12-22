@@ -21,6 +21,7 @@ import { Provider } from "@/provider/provider"
 import { FreeModeRuntime } from "@/provider/free-mode-runtime"
 import { FreeMode } from "@/provider/free-mode"
 import { Auth } from "@/auth"
+import { Config } from "@/config/config"
 import { ProviderTransform } from "@/provider/transform"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 
@@ -65,7 +66,7 @@ const openAIConfig = (model: ModelsDev.Provider["models"][string], baseURL: stri
   }
 }
 
-const it = testEffect(AppNodeBuilder.build(LayerNode.group([LLM.node, Provider.node, Database.node])))
+const it = testEffect(AppNodeBuilder.build(LayerNode.group([LLM.node, Provider.node, Database.node, Config.node])))
 
 // LLM.stream returns a Stream, not an Effect, so we can't use the serviceUse proxy.
 const drain = (input: LLM.StreamInput) => LLM.Service.use((svc) => svc.stream(input).pipe(Stream.runDrain))
@@ -994,7 +995,15 @@ describe("session.llm.stream", () => {
     {
       config: {
         enabled_providers: ["openrouter"],
-        provider: { openrouter: { options: { apiKey: "fixture-inference" } } },
+        provider: {
+          openrouter: {
+            options: { apiKey: "fixture-inference" },
+            models: {
+              "z-ai/glm-5.3:free": { name: "Fixture GLM" },
+              "recursive/flint-v1.1:free": { name: "Fixture Flint" },
+            },
+          },
+        },
       },
     },
     10000,
@@ -1006,6 +1015,12 @@ describe("session.llm.stream", () => {
       const requested = yield* provider.getModel(ProviderV2.ID.openrouter, ModelV2.ID.make("inclusionai/ling-2.6-1t"))
       const freeai = ProviderV2.ID.make("freeai")
       const kilo = ProviderV2.ID.make("kilo")
+      const effectiveModel = (id: string, providerID: ProviderV2.ID): Provider.Model => ({
+        ...requested,
+        id: ModelV2.ID.make(id),
+        providerID,
+        api: { ...requested.api, id },
+      })
       const items: Record<ProviderV2.ID, Provider.Info> = {
         [freeai]: {
           id: freeai,
@@ -1013,7 +1028,7 @@ describe("session.llm.stream", () => {
           name: "FreeAI",
           source: "env",
           options: { apiKey: "fixture-freeai" },
-          models: {},
+          models: { "auto/coding:free": effectiveModel("auto/coding:free", freeai) },
         },
         [kilo]: {
           id: kilo,
@@ -1021,10 +1036,12 @@ describe("session.llm.stream", () => {
           name: "Kilo",
           source: "env",
           options: { apiKey: "fixture-kilo-unused", organizationId: "unused" },
-          models: {},
+          models: { "kilo-auto/free": effectiveModel("kilo-auto/free", kilo) },
         },
       }
       const services = { ...provider, list: () => Effect.succeed(items) }
+      const config = yield* Config.Service
+      let denyCollection = false
       let free = true
       let kiloFree = true
       const requests: Request[] = []
@@ -1051,6 +1068,9 @@ describe("session.llm.stream", () => {
               ],
             })
           if (!request.url.endsWith("/chat/completions")) throw new Error("Unexpected fixture request")
+          const body = await request.clone().json() as { provider?: { data_collection?: string } }
+          if (request.url.startsWith("https://ai-gateway.kilo.ai/") && body.provider?.data_collection === "deny")
+            return Response.json({ error: { message: "No eligible upstream under privacy policy" } }, { status: 400 })
           return new Response(createChatStream("Fixture only"), { headers: { "Content-Type": "text/event-stream" } })
         },
         { preconnect() {} },
@@ -1069,6 +1089,13 @@ describe("session.llm.stream", () => {
       const withProviders = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         effect.pipe(
           Effect.provideService(Provider.Service, services),
+          Effect.provideService(Config.Service, {
+            ...config,
+            get: () => Effect.map(config.get(), (current): ConfigV1.Info => ({
+              ...current,
+              free_mode: denyCollection ? { kilo_data_collection: "deny" } : undefined,
+            })),
+          }),
           Effect.provideService(Auth.Service, {
             get: () => Effect.succeed(undefined),
             all: () => Effect.succeed({}),
@@ -1103,10 +1130,39 @@ describe("session.llm.stream", () => {
         ["https://ai-gateway.kilo.ai/api/v1/chat/completions", null, null],
       ])
       expect(yield* Effect.promise(() => posts[0]!.json())).toMatchObject({ model: "auto/coding:free" })
-      expect(yield* Effect.promise(() => posts[1]!.json())).toMatchObject({
+      const kiloBody = yield* Effect.promise(() => posts[1]!.json())
+      expect(kiloBody).toMatchObject({ model: "kilo-auto/free" })
+      expect(kiloBody).not.toHaveProperty("provider")
+      // Switch the opt-in while the SDK model remains selected. Refusal from
+      // the vendor must not lead to a second request with collection allowed.
+      denyCollection = true
+      const countBeforeDeny = requests.length
+      expect(Exit.isFailure(yield* Effect.exit(send(b)))).toBe(true)
+      const strict = requests.slice(countBeforeDeny)
+      expect(strict.map((request) => request.method)).toEqual(["GET", "POST"])
+      expect(strict[1]!.headers.get("authorization")).toBeNull()
+      expect(strict[1]!.headers.get("X-KiloCode-OrganizationId")).toBeNull()
+      expect(yield* Effect.promise(() => strict[1]!.json())).toMatchObject({
         model: "kilo-auto/free",
         provider: { data_collection: "deny" },
       })
+      const originalFreeAI = items[freeai]
+      const originalKilo = items[kilo]
+      // Emulate the actual effective Provider.list filtering, which keeps a
+      // provider when a different model remains. The fixture catalogs still
+      // advertise both free routes and must not override the local selection.
+      items[freeai] = { ...originalFreeAI, models: { "auto/chat:free": effectiveModel("auto/chat:free", freeai) } }
+      items[kilo] = { ...originalKilo, models: { "kilo-auto/small": effectiveModel("kilo-auto/small", kilo) } }
+      const countBeforePolicy = requests.length
+      expect(yield* FreeModeRuntime.ranked([]).pipe(withProviders)).toEqual([])
+      expect(Exit.isFailure(yield* Effect.exit(select([])))).toBe(true)
+      expect(requests).toHaveLength(countBeforePolicy)
+      // A client can hold a previously selected SDK instance across a reload.
+      // The remote catalog is still free; the final local policy must veto it.
+      for (const item of [a, b]) expect(Exit.isFailure(yield* Effect.exit(send(item)))).toBe(true)
+      expect(requests.slice(countBeforePolicy).map((request) => request.method)).toEqual(["GET", "GET"])
+      items[freeai] = originalFreeAI
+      items[kilo] = originalKilo
       free = false
       expect((yield* select([])).model.providerID).toBe(kilo)
       const unavailablePin = yield* FreeModeRuntime.select(["freeai:auto/coding:free"], a.model).pipe(
@@ -1116,7 +1172,7 @@ describe("session.llm.stream", () => {
       expect(Exit.isFailure(unavailablePin)).toBe(true)
       kiloFree = false
       for (const item of [a, b]) expect(Exit.isFailure(yield* Effect.exit(send(item)))).toBe(true)
-      expect(requests.filter((request) => request.method === "POST")).toHaveLength(2)
+      expect(requests.filter((request) => request.method === "POST")).toHaveLength(3)
       expect(yield* FreeModeRuntime.ranked([]).pipe(withProviders)).toEqual([])
     }),
     {
@@ -1126,6 +1182,118 @@ describe("session.llm.stream", () => {
       },
     },
   )
+  type ProviderModelPolicy = Pick<NonNullable<ConfigV1.Info["provider"]>[string], "blacklist" | "whitelist">
+  for (const [name, freeaiPolicy, kiloPolicy, allowed] of [
+    [
+      "blacklist on FreeAI, whitelist excluding Kilo",
+      { blacklist: ["auto/coding:free"] },
+      { whitelist: ["kilo-auto/small"] },
+      false,
+    ],
+    [
+      "whitelist excluding FreeAI, blacklist on Kilo",
+      { whitelist: ["auto/chat:free"] },
+      { blacklist: ["kilo-auto/free"] },
+      false,
+    ],
+    [
+      "whitelists allowing both providers' routes",
+      { whitelist: ["auto/coding:free", "auto/chat:free"] },
+      { whitelist: ["kilo-auto/free", "kilo-auto/small"] },
+      true,
+    ],
+  ] satisfies [string, ProviderModelPolicy, ProviderModelPolicy, boolean][]) {
+    it.instance(
+      `respects effective model policy: ${name}`,
+      Effect.gen(function* () {
+        const provider = yield* Provider.Service
+        const freeaiID = ProviderV2.ID.make("freeai")
+        const kiloID = ProviderV2.ID.make("kilo")
+        const eligibilityRequests: string[] = []
+        const fetcher: typeof fetch = Object.assign(
+          async (...[url, init]: Parameters<typeof fetch>) => {
+            const request = new Request(url, init)
+            if (request.redirect === "error" || request.method === "POST") eligibilityRequests.push(request.url)
+            if (request.url === "https://www.freeai.com/api/v1/models")
+              return Response.json({
+                data: [
+                  { id: "auto/coding:free", free: true, context_length: 128000 },
+                  { id: "auto/chat:free", free: true, context_length: 128000 },
+                ],
+              })
+            if (request.url === "https://ai-gateway.kilo.ai/api/v1/models")
+              return Response.json({
+                data: [
+                  {
+                    id: "kilo-auto/free",
+                    context_length: 256000,
+                    pricing: { prompt: "0", completion: "0" },
+                    supported_parameters: ["tools"],
+                    architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+                    top_provider: { max_completion_tokens: 32768 },
+                  },
+                ],
+              })
+            throw new Error("Unexpected fixture request")
+          },
+          { preconnect() {} },
+        )
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            const prior = globalThis.fetch
+            globalThis.fetch = fetcher
+            return prior
+          }),
+          (prior) =>
+            Effect.sync(() => {
+              globalThis.fetch = prior
+            }),
+        )
+        const listed = yield* provider.list()
+        expect(listed[freeaiID]?.models["auto/chat:free"]).toBeDefined()
+        expect(listed[kiloID]?.models["kilo-auto/small"]).toBeDefined()
+        expect(!!listed[freeaiID]?.models["auto/coding:free"]).toBe(allowed)
+        expect(!!listed[kiloID]?.models["kilo-auto/free"]).toBe(allowed)
+        const provideAuth = Effect.provideService(Auth.Service, {
+          get: () => Effect.succeed(undefined),
+          all: () => Effect.succeed({}),
+          set: () => Effect.void,
+          remove: () => Effect.void,
+        })
+        const ranked = yield* FreeModeRuntime.ranked([]).pipe(provideAuth)
+        expect(ranked.map((candidate) => candidate.id)).toEqual(allowed ? ["auto/coding:free", "kilo-auto/free"] : [])
+        const select = yield* FreeModeRuntime.select([], listed[freeaiID]!.models["auto/chat:free"]!).pipe(
+          provideAuth,
+          Effect.exit,
+        )
+        expect(Exit.isSuccess(select)).toBe(allowed)
+        expect(eligibilityRequests).toHaveLength(allowed ? 4 : 0)
+      }),
+      {
+        config: {
+          enabled_providers: ["freeai", "kilo"],
+          provider: {
+            freeai: {
+              ...freeaiPolicy,
+              options: { apiKey: "fixture-freeai" },
+              models: {
+                "auto/chat:free": { name: "Fixture FreeAI Chat" },
+                "auto/coding:free": { name: "Fixture FreeAI Coding" },
+              },
+            },
+            kilo: {
+              ...kiloPolicy,
+              options: { apiKey: "fixture-kilo-unused" },
+              models: {
+                "kilo-auto/small": { name: "Fixture Kilo Small" },
+                "kilo-auto/free": { name: "Fixture Kilo Free" },
+              },
+            },
+          },
+        },
+      },
+    )
+  }
   const vivgridFixture = { providerID: "vivgrid", modelID: "gemini-3.1-pro-preview" }
   it.instance(
     "sends temperature, tokens, and reasoning options for openai-compatible models",

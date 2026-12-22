@@ -141,11 +141,15 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
         return { ...candidate, ...(ttft ? { ttft } : {}) }
       })
       const automatic = available.find((route) => route.ready)
+      const kiloDataCollection = available.some((route) => route.providerID === "kilo")
+        ? (yield* cfg.get()).free_mode?.kilo_data_collection
+        : undefined
       return {
         enabled: state.enabled,
         ...(state.enabled ? { pins: state.pins } : {}),
         candidates: available,
         ...(automatic ? { automatic: automatic.id, automaticProviderID: automatic.providerID } : {}),
+        ...(kiloDataCollection ? { kiloDataCollection } : {}),
       }
     })
 
