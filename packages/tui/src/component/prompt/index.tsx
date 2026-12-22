@@ -10,6 +10,12 @@ import {
   type Renderable,
 } from "@opentui/core"
 import type { CommandContext } from "@opentui/keymap"
+import {
+  CHAT_CONTINUATION_ALIASES,
+  CHAT_CONTINUATION_COMMAND,
+  chatContinuationPart,
+  parseChatContinuation,
+} from "@opencode-ai/schema/chat-continuation"
 import { createEffect, createMemo, onMount, createSignal, onCleanup, on, For, Show, Switch, Match } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
@@ -421,6 +427,18 @@ export function Prompt(props: PromptProps) {
           if (!handled) return
 
           dialog.clear()
+        },
+      },
+      {
+        title: "Continue conversation",
+        name: "prompt.continue",
+        category: "Session",
+        slashName: CHAT_CONTINUATION_COMMAND,
+        slashAliases: CHAT_CONTINUATION_ALIASES,
+        enabled: store.mode === "normal" && !props.disabled,
+        run: async () => {
+          dialog.clear()
+          await submit(true)
         },
       },
       {
@@ -1006,7 +1024,7 @@ export function Prompt(props: PromptProps) {
   })
 
   let submitting = false
-  async function submit() {
+  async function submit(continueFromPalette = false) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
     // a second call slips past the empty-input check before the first call
@@ -1016,13 +1034,13 @@ export function Prompt(props: PromptProps) {
     if (submitting) return false
     submitting = true
     try {
-      return await submitInner()
+      return await submitInner(continueFromPalette)
     } finally {
       submitting = false
     }
   }
 
-  async function submitInner() {
+  async function submitInner(continueFromPalette: boolean) {
     workspace.clearNotice()
 
     // IME: double-defer may fire before onContentChange flushes the last
@@ -1032,14 +1050,29 @@ export function Prompt(props: PromptProps) {
       setStore("prompt", "input", input.plainText)
       syncExtmarksWithPromptParts()
     }
-    if (props.disabled) return false
+    if (props.disabled || (continueFromPalette && store.mode === "shell")) return false
     if (workspace.creating() || move.creating()) return false
-    if (auto()?.visible) return false
-    if (!store.prompt.input) return false
+    if (!continueFromPalette && auto()?.visible) return false
+    if (!continueFromPalette && !store.prompt.input) return false
     const agent = local.agent.current()
     if (!agent) return false
     const trimmed = store.prompt.input.trim()
-    if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
+    const control = continueFromPalette
+      ? "command"
+      : store.mode === "normal"
+        ? parseChatContinuation(trimmed)
+        : undefined
+    if (!continueFromPalette && (control === "invalid-command" || (control === "command" && store.prompt.parts.length))) {
+      toast.show({ message: "/continue takes no arguments or attachments.", variant: "error" })
+      return false
+    }
+    const continuation = control === "command" || (control === "dot" && store.prompt.parts.length === 0) ? control : undefined
+    if (continuation && (!props.sessionID || !(sync.data.message[props.sessionID] ?? []).some((msg) => msg.role === "user"))) {
+      toast.show({ message: "There is no conversation to continue.", variant: "info" })
+      if (!continueFromPalette) clearPrompt()
+      return true
+    }
+    if (!continuation && (trimmed === "exit" || trimmed === "quit" || trimmed === ":q")) {
       void exit()
       return true
     }
@@ -1153,6 +1186,7 @@ export function Prompt(props: PromptProps) {
       })
       setStore("mode", "normal")
     } else if (
+      !continuation &&
       inputText.startsWith("/") &&
       sync.data.command.some((x) => x.name === inputText.split("\n")[0].split(" ")[0].slice(1))
     ) {
@@ -1183,14 +1217,9 @@ export function Prompt(props: PromptProps) {
             agent: agent.name,
             model: selectedModel,
             variant,
-            parts: [
-              ...editorParts,
-              {
-                type: "text",
-                text: inputText,
-              },
-              ...nonTextParts,
-            ],
+            parts: continuation
+              ? [chatContinuationPart(continuation)]
+              : [...editorParts, { type: "text", text: inputText }, ...nonTextParts],
           },
           { throwOnError: true },
         )
@@ -1201,7 +1230,11 @@ export function Prompt(props: PromptProps) {
             variant: "error",
           })
         })
-      if (editorParts.length > 0) editor.markSelectionSent()
+      if (!continuation && editorParts.length > 0) editor.markSelectionSent()
+    }
+    if (continueFromPalette) {
+      props.onSubmit?.()
+      return true
     }
     history.append({
       ...store.prompt,
@@ -1873,6 +1906,7 @@ export function Prompt(props: PromptProps) {
       </box>
       <Autocomplete
         sessionID={props.sessionID}
+        onContinue={() => void submit()}
         ref={(r) => {
           setAuto(() => r)
         }}
