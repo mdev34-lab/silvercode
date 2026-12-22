@@ -20,6 +20,11 @@ import { Plugin } from "../plugin"
 import { MAX_STEPS_PROMPT } from "@opencode-ai/core/session/runner/max-steps"
 import { ToolRegistry } from "@/tool/registry"
 import { ToolCatalog } from "@/tool/catalog"
+import { TuiEvent } from "@/server/tui-event"
+import { MemoryRuntime } from "@/memory/runtime"
+import { feedback as memoryFeedback } from "@/memory/learning"
+import { RecallDrain } from "@/memory/recall"
+import { search as searchMemory } from "@/memory/semantic"
 import { MCP } from "../mcp"
 import { LSP } from "@/lsp/lsp"
 import { ulid } from "ulid"
@@ -1619,6 +1624,12 @@ const layer = Layer.effect(
       return { info, parts }
     }, Effect.scoped)
 
+    const memoryWriteFailed = (message: string) =>
+      Effect.gen(function* () {
+        yield* Effect.logWarning(message)
+        yield* events.publish(TuiEvent.ToastShow, { variant: "warning", message, duration: 5000 }).pipe(Effect.ignore)
+      })
+
     const promptWithEpoch = Effect.fn("SessionPrompt.prompt")(function* (input: PromptInput, initialEpoch?: number) {
       // A prompt submitted right after ESC can race with the abort's epoch bump.
       // If a cancel is still settling, wait for it before capturing the epoch so
@@ -1629,7 +1640,33 @@ const layer = Layer.effect(
       const epoch = initialEpoch ?? (yield* state.cancelEpoch(input.sessionID))
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       yield* revert.cleanup(session)
+      const memoryText =
+        MemoryRuntime.enabled() && initialEpoch === undefined && !session.parentID && input.noReply !== true
+          ? MemoryRuntime.userText(input.parts)
+          : ""
+      const memoryWork =
+        memoryText && MemoryRuntime.needsWork(memoryText)
+          ? yield* sessions.messages({ sessionID: input.sessionID, limit: 24 }).pipe(
+              Effect.map(MemoryRuntime.priorWork),
+              Effect.catch(() => Effect.succeed(undefined)),
+            )
+          : undefined
       const message = yield* createUserMessage(input)
+      if (memoryText) {
+        const note = memoryFeedback({
+          text: memoryText,
+          work: memoryWork,
+          source: { session: session.id, message: message.info.id },
+        })
+        if (note) {
+          const key = MemoryRuntime.projectKey(session.projectID, session.directory)
+          yield* MemoryRuntime.access((store) => store.save(key, note)).pipe(
+            Effect.catch(() =>
+              memoryWriteFailed("Silvercode could not save the memory. The current task will continue."),
+            ),
+          )
+        }
+      }
       yield* sessions.touch(input.sessionID)
 
       const permissions: PermissionV1.Rule[] = []
@@ -1804,6 +1841,8 @@ const layer = Layer.effect(
       function* (sessionID: SessionID) {
         const ctx = yield* InstanceState.context
         let structured: unknown
+        const memorizedTasks = new Map<string, string>()
+        const memoryRecall = new RecallDrain()
         // Durable markers supply prompt-scoped budgets and re-entry state. The
         // local overlay only bridges a write that the next history read has not
         // observed yet; executionOrder resolves persisted clock rollback.
@@ -2412,9 +2451,47 @@ const layer = Layer.effect(
             )
             const showEffortProcess =
               agent.name !== "think" && !isReviewAgent(agent.name) && (sessionWroteFiles || effort === "fast")
+            const memory =
+              MemoryRuntime.enabled() && !session.parentID
+                ? yield* Effect.gen(function* () {
+                    const fromView = request.find((item) => item.info.id === root)
+                    const current = MemoryRuntime.userText(fromView?.parts ?? [])
+                    if (current) memorizedTasks.set(root, current)
+                    if (!fromView && !memorizedTasks.has(root)) {
+                      // Compaction can move the original prompt out of the model projection.
+                      // Read its durable row once per run; never store the transcript here.
+                      const found = yield* sessions.findMessage(sessionID, (item) => item.info.id === root)
+                      const text = Option.isSome(found) ? MemoryRuntime.userText(found.value.parts) : ""
+                      memorizedTasks.set(root, text)
+                    }
+                    const project = MemoryRuntime.projectKey(session.projectID, session.directory)
+                    const task = memorizedTasks.get(root) || MemoryRuntime.userText(lastUserMsg?.parts ?? [])
+                    return yield* MemoryRuntime.access((store) =>
+                      memoryRecall.prepare(
+                        store,
+                        {
+                          root,
+                          project,
+                          session: sessionID,
+                          task,
+                          visible: [
+                            ...instructions,
+                            ...request.slice(-16).map((item) => MemoryRuntime.userText(item.parts).slice(0, 1500)),
+                          ].join("\n"),
+                        },
+                        (db, input) =>
+                          searchMemory(db, input.project, input.task, {
+                            confirmed: true,
+                            excludeSession: input.session,
+                          }),
+                      ),
+                    )
+                  }).pipe(Effect.catch(() => Effect.succeed(undefined)))
+                : undefined
             const system = [
               ...env,
               ...instructions,
+              ...(memory ? [memory.text] : []),
               ...(mcpInstructions ? [mcpInstructions] : []),
               ...(toolOverview ? [toolOverview] : []),
               ...(skills ? [skills] : []),
@@ -2495,6 +2572,13 @@ const layer = Layer.effect(
               model,
               toolChoice: format.type === "json_schema" ? "required" : undefined,
             })
+
+            if (memory && !handle.message.error) {
+              const project = MemoryRuntime.projectKey(session.projectID, session.directory)
+              yield* MemoryRuntime.access((store) =>
+                memoryRecall.markUsed(store, project, `${sessionID}:${root}`, memory.ids),
+              ).pipe(Effect.ignore)
+            }
 
             if (handle.resuming) {
               resumeAttempts++
@@ -2650,6 +2734,20 @@ const layer = Layer.effect(
             Effect.catch(() => Effect.succeed(undefined)),
           )
           if (generated) {
+            const notes = MemoryRuntime.enabled() && !session.parentID ? MemoryRuntime.toolNotes(generated) : []
+            const final =
+              MemoryRuntime.enabled() && !session.parentID
+                ? MemoryRuntime.finalizationNote(generated, memorizedTasks.get(root) ?? "")
+                : undefined
+            if (final) notes.push(final)
+            if (notes.length) {
+              const key = MemoryRuntime.projectKey(session.projectID, session.directory)
+              yield* MemoryRuntime.access((store) => notes.map((note) => store.save(key, note))).pipe(
+                Effect.catch(() =>
+                  memoryWriteFailed("Silvercode could not save all test observations. The current task will continue."),
+                ),
+              )
+            }
             local.set(msg.id, generated)
             unobserved.delete(msg.id)
           }
