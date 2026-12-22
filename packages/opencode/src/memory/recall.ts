@@ -31,7 +31,8 @@ export class RecallDrain {
       const related = await findRelated(store, input)
       if (store.recallVersion() === version) {
         value = candidates(store, input, related)
-        if (store.recallVersion() === version) this.#cached = { store, key, version, value }
+        if (store.recallVersion() !== version) return undefined
+        this.#cached = { store, key, version, value }
       } else {
         // The hybrid result may describe records that changed while inference was
         // pending. Discard it and take one fresh lexical-only snapshot instead.

@@ -324,7 +324,7 @@ test("recall drain reuses candidates, filters against the current view, and inva
   expect(searches).toBe(5)
 })
 
-test("recall drain discards hybrid results invalidated while awaiting and retries lexically once", async () => {
+test("recall drain drops stale hybrid candidates after changes during await or candidate reads", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "silver-recall-drain-race-"))
   disposers.push(() => rmSync(dir, { recursive: true, force: true }))
   const filename = path.join(dir, "memory.db")
@@ -358,6 +358,22 @@ test("recall drain discards hybrid results invalidated while awaiting and retrie
   expect(memory?.text).toContain("Use tabs para indentação no sucessor.")
   expect(memory?.text).not.toContain("Use espaços para indentação antiga.")
   expect(calls).toBe(1)
+
+  const stableOld = db.save("a", note("stable old", { content: "Use espaços para indentação durante leitura." }))
+  const stableDrain = new RecallDrain()
+  const readBaseline = db.baseline.bind(db)
+  db.baseline = () => {
+    const records = readBaseline()
+    writer.archive("a", stableOld.id, source("archive during baseline read"))
+    return records
+  }
+  let stableCalls = 0
+  const stableMemory = await stableDrain.prepare(db, { ...input, root: "root-baseline-race" }, async (store, target) => {
+    stableCalls++
+    return store.search(target.project, target.task, { confirmed: true, excludeSession: target.session })
+  })
+  expect(stableMemory).toBeUndefined()
+  expect(stableCalls).toBe(1)
 })
 
 test("usage writes only newly included IDs and retries a failed write", () => {
