@@ -78,6 +78,8 @@ import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { FinishTool, readTermination } from "@/tool/finish"
 import PROMPT_REVIEW_LOOP from "./prompt/review-loop.txt"
 import { declaresFileWrites } from "@opencode-ai/core/review-loop"
+import { conversationalFinish, canEndWithText } from "./finish-policy"
+import SESSION_CONTINUITY from "./prompt/session-continuity.txt"
 
 // The todo scope contract is always sent. The Review Loop policy and non-fast
 // effort blocks wait until the session has written files; fast work guidance is
@@ -2030,11 +2032,8 @@ const layer = Layer.effect(
               (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
             ) ?? false
 
-          // Finish-tool gating: agents with finishTool enabled (the default) may
-          // only end their turn by calling the finish tool. Random end-of-stream
-          // stops are resisted — the model is nudged and the loop continues —
-          // until finish completes, an interrupt or error ends the turn, or the
-          // agent's step cap is reached.
+          // Keep explicit completion for work and subagents. Default top-level
+          // Work can also end a conversational turn on a clean text reply.
           const activeAgent = yield* agents.get(lastUser.agent)
           const finishRequired = activeAgent !== undefined && activeAgent.finishTool !== false
           const completedFinish = own
@@ -2107,6 +2106,7 @@ const layer = Layer.effect(
             if (
               finishRequired &&
               !completedFinish &&
+              !(conversationalFinish(activeAgent, session) && canEndWithText(lastAssistantMsg, own)) &&
               orphan === undefined &&
               lastAssistant.error === undefined &&
               step < (activeAgent?.steps ?? Infinity)
@@ -2376,6 +2376,7 @@ const layer = Layer.effect(
               session,
               model,
               processor: handle,
+              userTools: lastUser.tools,
               bypassAgentCheck,
               messages: request,
               promptOps,
@@ -2494,6 +2495,7 @@ const layer = Layer.effect(
               ...(memory ? [memory.text] : []),
               ...(mcpInstructions ? [mcpInstructions] : []),
               ...(toolOverview ? [toolOverview] : []),
+              ...(!session.parentID && agent.name === "work" ? [SESSION_CONTINUITY] : []),
               ...(skills ? [skills] : []),
               ...(delegation ? [delegation] : []),
               ...(isDefaultPrimary ? [PROMPT_SCOPE_CONTRACT] : []),
@@ -2723,7 +2725,7 @@ const layer = Layer.effect(
             }
             return "continue" as const
           }).pipe(
-            Effect.ensuring(instruction.clear(handle.message.id)),
+            Effect.ensuring(Effect.andThen(catalog.release(sessionID), instruction.clear(handle.message.id))),
             Effect.onInterrupt(() => finalizeInterruptedAssistant),
           )
           // This generation answered the continuation this run injected, when

@@ -49,14 +49,14 @@ function mutation(store: Store, project: string, record: { id: string }, source:
 
 export const MemorySearchTool = define(
   "memory_search",
-  `Search current local memories by keyword in this project and profile. ${hint}`,
+  `Search saved notes by keyword in this project and profile, including relevant notes from earlier sessions. Does not search conversation transcripts. ${hint}`,
   Schema.Struct({ query: Schema.String }),
   (store, project, args) => search(store, project, args.query),
   () => "search",
 )
 export const MemoryReadTool = define(
   "memory_read",
-  `Read a local memory by ID with its status and recent historical revisions. ${hint}`,
+  `Read a local memory by ID with its status and recent note revisions, not the source session transcript. ${hint}`,
   Schema.Struct({ id: Schema.String }),
   (store, project, args) => store.read(project, args.id),
   (args) => args.id,
