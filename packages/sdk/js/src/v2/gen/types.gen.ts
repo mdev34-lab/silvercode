@@ -2092,6 +2092,7 @@ export type Model = {
   metadata?: {
     [key: string]: unknown
   }
+  catalogFree?: boolean
   capabilities: {
     temperature: boolean
     reasoning: boolean
@@ -9525,8 +9526,11 @@ export type ProviderFreeModeResponses = {
    */
   200: {
     enabled: boolean
+    pins?: Array<string>
     candidates: Array<{
       id: string
+      providerID?: string
+      providerName?: string
       name: string
       ready: boolean
       pinned: boolean
@@ -9537,6 +9541,7 @@ export type ProviderFreeModeResponses = {
       }
     }>
     automatic?: string
+    automaticProviderID?: string
   }
 }
 
@@ -9574,8 +9579,11 @@ export type ProviderSetFreeModeResponses = {
    */
   200: {
     enabled: boolean
+    pins?: Array<string>
     candidates: Array<{
       id: string
+      providerID?: string
+      providerName?: string
       name: string
       ready: boolean
       pinned: boolean
@@ -9586,6 +9594,7 @@ export type ProviderSetFreeModeResponses = {
       }
     }>
     automatic?: string
+    automaticProviderID?: string
   }
 }
 

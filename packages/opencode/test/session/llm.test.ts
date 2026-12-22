@@ -9,7 +9,7 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import path from "path"
-import { tool, type ModelMessage } from "ai"
+import { streamText, tool, type ModelMessage } from "ai"
 import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import { InstanceRef } from "../../src/effect/instance-ref"
 import { HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
@@ -998,6 +998,133 @@ describe("session.llm.stream", () => {
       },
     },
     10000,
+  )
+  it.instance(
+    "routes FreeAI and anonymous Kilo through fresh provider catalog proofs without OpenRouter",
+    Effect.gen(function* () {
+      const provider = yield* Provider.Service
+      const requested = yield* provider.getModel(ProviderV2.ID.openrouter, ModelV2.ID.make("inclusionai/ling-2.6-1t"))
+      const freeai = ProviderV2.ID.make("freeai")
+      const kilo = ProviderV2.ID.make("kilo")
+      const items: Record<ProviderV2.ID, Provider.Info> = {
+        [freeai]: {
+          id: freeai,
+          env: [],
+          name: "FreeAI",
+          source: "env",
+          options: { apiKey: "fixture-freeai" },
+          models: {},
+        },
+        [kilo]: {
+          id: kilo,
+          env: [],
+          name: "Kilo",
+          source: "env",
+          options: { apiKey: "fixture-kilo-unused", organizationId: "unused" },
+          models: {},
+        },
+      }
+      const services = { ...provider, list: () => Effect.succeed(items) }
+      let free = true
+      let kiloFree = true
+      const requests: Request[] = []
+      const fetcher: typeof fetch = Object.assign(
+        async (...[url, init]: Parameters<typeof fetch>) => {
+          const request = new Request(url, init)
+          requests.push(request)
+          expect(request.redirect).toBe("error")
+          if (request.url === "https://www.freeai.com/api/v1/models")
+            return Response.json({
+              data: [{ id: "auto/coding:free", free, context_length: 128000 }],
+            })
+          if (request.url === "https://ai-gateway.kilo.ai/api/v1/models")
+            return Response.json({
+              data: [
+                {
+                  id: "kilo-auto/free",
+                  context_length: 256000,
+                  pricing: { prompt: "0", completion: kiloFree ? "0" : "1" },
+                  supported_parameters: ["tools"],
+                  architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+                  top_provider: { max_completion_tokens: 32768 },
+                },
+              ],
+            })
+          if (!request.url.endsWith("/chat/completions")) throw new Error("Unexpected fixture request")
+          return new Response(createChatStream("Fixture only"), { headers: { "Content-Type": "text/event-stream" } })
+        },
+        { preconnect() {} },
+      )
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const prior = globalThis.fetch
+          globalThis.fetch = fetcher
+          return prior
+        }),
+        (prior) =>
+          Effect.sync(() => {
+            globalThis.fetch = prior
+          }),
+      )
+      const withProviders = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        effect.pipe(
+          Effect.provideService(Provider.Service, services),
+          Effect.provideService(Auth.Service, {
+            get: () => Effect.succeed(undefined),
+            all: () => Effect.succeed({}),
+            set: () => Effect.void,
+            remove: () => Effect.void,
+          }),
+        )
+      const available = yield* FreeModeRuntime.ranked([]).pipe(withProviders)
+      expect(available.map((item) => [item.providerID, item.id])).toEqual([
+        [freeai, "auto/coding:free"],
+        [kilo, "kilo-auto/free"],
+      ])
+      const select = (pins: string[]) => FreeModeRuntime.select(pins, requested).pipe(withProviders)
+      const a = yield* select(["freeai:auto/coding:free"])
+      const b = yield* select(["kilo:kilo-auto/free"])
+      const send = (selected: typeof a) =>
+        Effect.tryPromise(() => streamText({ model: selected.language, prompt: "Fixture only", maxRetries: 0 }).text)
+      for (const item of [a, b]) {
+        const prior = requests.length
+        expect(yield* send(item)).toBe("Fixture only")
+        expect(requests.slice(prior).map((request) => request.method)).toEqual(["GET", "POST"])
+      }
+      const posts = requests.filter((request) => request.method === "POST")
+      expect(
+        posts.map((request) => [
+          request.url,
+          request.headers.get("authorization"),
+          request.headers.get("X-KiloCode-OrganizationId"),
+        ]),
+      ).toEqual([
+        ["https://www.freeai.com/api/v1/chat/completions", "Bearer fixture-freeai", null],
+        ["https://ai-gateway.kilo.ai/api/v1/chat/completions", null, null],
+      ])
+      expect(yield* Effect.promise(() => posts[0]!.json())).toMatchObject({ model: "auto/coding:free" })
+      expect(yield* Effect.promise(() => posts[1]!.json())).toMatchObject({
+        model: "kilo-auto/free",
+        provider: { data_collection: "deny" },
+      })
+      free = false
+      expect((yield* select([])).model.providerID).toBe(kilo)
+      const unavailablePin = yield* FreeModeRuntime.select(["freeai:auto/coding:free"], a.model).pipe(
+        withProviders,
+        Effect.exit,
+      )
+      expect(Exit.isFailure(unavailablePin)).toBe(true)
+      kiloFree = false
+      for (const item of [a, b]) expect(Exit.isFailure(yield* Effect.exit(send(item)))).toBe(true)
+      expect(requests.filter((request) => request.method === "POST")).toHaveLength(2)
+      expect(yield* FreeModeRuntime.ranked([]).pipe(withProviders)).toEqual([])
+    }),
+    {
+      config: {
+        enabled_providers: ["openrouter"],
+        provider: { openrouter: { options: { apiKey: "unused-fixture" } } },
+      },
+    },
   )
   const vivgridFixture = { providerID: "vivgrid", modelID: "gemini-3.1-pro-preview" }
   it.instance(

@@ -100,7 +100,7 @@ const providersPayload = {
           testModel({ id: LONG_ID, name: LONG_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({ id: NEBULAR_ID, name: NEBULAR_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({ id: QUANTUM_ID, name: QUANTUM_NAME, input: 0.1, output: 0.1, context: 128_000 }),
-          testModel({ id: FREE_ID, name: FREE_NAME, input: 0, output: 0, context: 128_000 }),
+          { ...testModel({ id: FREE_ID, name: FREE_NAME, input: 0, output: 0, context: 128_000 }), catalogFree: true },
           testModel({ id: WIDE_ID, name: WIDE_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({
             id: "moonshotai/kimi-k2.7-code",
@@ -126,6 +126,7 @@ const providersPayload = {
         "seaglass-alpha": {
           ...testModel({ id: "seaglass-alpha", name: "Seaglass Alpha 1.4", input: 0, output: 0, context: 128_000 }),
           providerID: "opencode",
+          catalogFree: true,
         },
       },
     },
@@ -170,7 +171,7 @@ const freeaiProvider = {
       ["namespace/long:free", LONG_FREEAI_NAME],
     ].map(([id, name]) => [
       id,
-      { ...testModel({ id, name, input: 0, output: 0, context: 4096 }), providerID: "freeai" },
+      { ...testModel({ id, name, input: 0, output: 0, context: 4096 }), providerID: "freeai", catalogFree: true },
     ]),
   ),
 }
@@ -184,26 +185,30 @@ function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error">
       if (request.method === "PUT" && request.body) enabled = JSON.parse(request.body).enabled === true
       return json({
         enabled,
-        automatic: enabled && ready ? "auto/model:free" : undefined,
-        candidates:
-          !enabled
-            ? []
-            : [
-                {
-                  id: "auto/model:free",
-                  name: "Auto Code",
-                  ready,
-                  pinned: false,
-                  ttft: { latest: 2100, median: 2300, samples: 6 },
-                },
-                {
-                  id: "inspect/model:free",
-                  name: "Inspect Code",
-                  ready,
-                  pinned: false,
-                  ttft: { latest: 1700, median: 1900, samples: 10 },
-                },
-              ],
+        automatic: enabled && ready ? "kilo-auto/free" : undefined,
+        automaticProviderID: enabled && ready ? "kilo" : undefined,
+        candidates: !enabled
+          ? []
+          : [
+              {
+                id: "kilo-auto/free",
+                providerID: "kilo",
+                providerName: "Kilo Gateway",
+                name: "Kilo Auto Free",
+                ready,
+                pinned: false,
+                ttft: { latest: 2100, median: 2300, samples: 6 },
+              },
+              {
+                id: "auto/coding:free",
+                providerID: "freeai",
+                providerName: "FreeAI",
+                name: "Inspect Code",
+                ready,
+                pinned: false,
+                ttft: { latest: 1700, median: 1900, samples: 10 },
+              },
+            ],
       })
     }
     if (url.pathname === "/provider/ttft") return json({ latest: 1200, median: 1300, samples: 12 })
@@ -520,6 +525,27 @@ describe("model picker status cell", () => {
     }
   })
 
+  test("shows OpenCode's catalog Free badge beside health without inferring it for other rows", async () => {
+    const harness = await mountModelDialog(88, 18, {
+      favorite: [{ providerID: "opencode", modelID: "seaglass-alpha" }],
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(harness.app, () => {
+        const text = harness.app.captureCharFrame()
+        return text.includes("● unknown Free") ? text : undefined
+      })
+      if (process.env.SILVERCODE_PICKER_FRAME_DIR) {
+        const spans = await captureSpans(harness.app)
+        await Bun.write(`${process.env.SILVERCODE_PICKER_FRAME_DIR}/88x18-zen-badge.json`, JSON.stringify(spans))
+      }
+      expect(rowOf(frame, "Seaglass Alpha")).toContain("● unknown Free")
+      expect(rowOf(frame, "GPT-5.6 Luna")).not.toContain("Free")
+    } finally {
+      await harness.dispose()
+    }
+  })
+
   test("shows Free for each discovered FreeAI route and named model", async () => {
     const harness = await mountModelDialog(100, 40, { favorite: [], includeFreeAI: true })
     try {
@@ -689,7 +715,7 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
     expect(await captureFrame(app)).not.toContain("Time to first token")
     await click("Free Mode off")
     await wait("Free Mode on")
-    await wait("Auto: Auto Code")
+    await wait("Auto: Kilo Auto Free")
     expect(await captureFrame(app)).toContain("Select model")
     await save("64x14-auto")
     // Switch clears view state but must not silently rewrite the manual model.
@@ -705,7 +731,7 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
     await save("48x10-empty")
     const lines = (await captureFrame(app)).split("\n")
     expect(lines.join("\n")).not.toContain("Inspect Code")
-    expect(lines.join("\n")).not.toContain("Auto Code")
+    expect(lines.join("\n")).not.toContain("Kilo Auto Free")
     const footer = lines.findIndex((line) => line.includes("Esc Close"))
     expect(footer).toBe(8)
     expect(lines[9]?.trim()).toBe("")

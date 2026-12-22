@@ -136,19 +136,17 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
     const freeMode = Effect.fn("ProviderHttpApi.freeMode")(function* (refresh = false) {
       const state = yield* FreeModeRuntime.settings.pipe(Effect.orDie)
       const candidates = state.enabled ? yield* FreeModeRuntime.ranked(state.pins, refresh) : []
-      const now = Date.now()
-      const available = candidates.map(({ route, stats }) => {
+      const available = candidates.map(({ stats, ...candidate }) => {
         const ttft = summary(stats)
-        return {
-          id: route.id,
-          name: FreeModeRuntime.displayName(route.route),
-          ready: (route.cooldownUntil ?? 0) <= now,
-          pinned: route.pinned,
-          ...(ttft ? { ttft } : {}),
-        }
+        return { ...candidate, ...(ttft ? { ttft } : {}) }
       })
-      const automatic = available.find((route) => route.ready)?.id
-      return { enabled: state.enabled, candidates: available, ...(automatic ? { automatic } : {}) }
+      const automatic = available.find((route) => route.ready)
+      return {
+        enabled: state.enabled,
+        ...(state.enabled ? { pins: state.pins } : {}),
+        candidates: available,
+        ...(automatic ? { automatic: automatic.id, automaticProviderID: automatic.providerID } : {}),
+      }
     })
 
     const setFreeMode = Effect.fn("ProviderHttpApi.setFreeMode")(function* (ctx: {

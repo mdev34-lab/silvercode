@@ -312,7 +312,7 @@ describe("provider HttpApi", () => {
       expect(busy.status).toBe(409)
       const on = yield* toggle(true)
       expect(on.status).toBe(200)
-      expect(yield* on.json).toEqual({ enabled: true, candidates: [] })
+      expect(yield* on.json).toEqual({ enabled: true, pins: [], candidates: [] })
       expect(yield* Effect.promise(() => FreeModePreference.get(directory))).toEqual({ enabled: true, pins: [] })
       const blocked = yield* requestInDirectory("/provider/probe", directory, {
         method: "POST",

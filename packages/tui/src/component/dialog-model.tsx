@@ -10,15 +10,9 @@ import { DialogProvider } from "./dialog-provider"
 import { DialogVariant } from "./dialog-variant"
 import { ModelPicker, type PickerRow } from "./model-picker"
 import { sortByStatus } from "../util/model-health"
+import { FreeRoute } from "@opencode-ai/core/provider/free-route"
 
 const routeKey = (providerID: string, modelID: string) => `${providerID}\n${modelID}`
-
-function isFreeModel(providerID: string, model: { cost?: { input?: number }; name?: string }) {
-  if (providerID === "opencode") return model.cost?.input === 0
-  return (
-    providerID === "freeai" || (providerID === "pollinations" && /\((?:community, )?free\)$/i.test(model.name ?? ""))
-  )
-}
 
 export function DialogModel(props: { providerID?: string }) {
   const local = useLocal()
@@ -50,12 +44,8 @@ export function DialogModel(props: { providerID?: string }) {
           const health = pinned.has(key)
             ? local.model.health({ providerID: provider.id, modelID: model.id }).status
             : undefined
-          const free = isFreeModel(provider.id, model)
-          const status = health
-            ? `● ${health}${free && provider.id === "freeai" ? " Free" : ""}`
-            : free
-              ? "Free"
-              : undefined
+          const free = model.catalogFree === true
+          const status = health ? `● ${health}${free ? " Free" : ""}` : free ? "Free" : undefined
           return [
             {
               key,
@@ -64,6 +54,7 @@ export function DialogModel(props: { providerID?: string }) {
               status: disabled ? "Unavailable" : status,
               health: disabled ? undefined : health,
               disabled,
+              free,
               savedOnly,
               pinned: pinned.has(key),
               recent: recent.has(key),
@@ -76,7 +67,7 @@ export function DialogModel(props: { providerID?: string }) {
       })
       .sort(
         (left, right) =>
-          (props.providerID ? 0 : Number(right.status === "Free") - Number(left.status === "Free")) ||
+          (props.providerID ? 0 : Number(right.free) - Number(left.free)) ||
           right.releaseDate.localeCompare(left.releaseDate) ||
           left.title.localeCompare(right.title),
       )
@@ -91,24 +82,36 @@ export function DialogModel(props: { providerID?: string }) {
   const automatic = createMemo(
     () =>
       mode()?.candidates.map((item) => ({
-        key: routeKey("openrouter", item.id),
+        key: routeKey(item.providerID ?? "openrouter", item.id),
         title: item.name,
-        provider: "OpenRouter",
+        provider: item.providerName ?? "OpenRouter",
         status: item.ready ? ("Ready" as const) : ("Cooldown" as const),
         pinned: item.pinned,
         ttft: item.ttft,
         id: item.id,
+        providerID: item.providerID ?? "openrouter",
       })) ?? [],
   )
   const current = () => local.model.current()
   const selected = () => {
     const manual = current()
-    const requestedPin =
-      manual?.providerID === "openrouter"
-        ? automatic().find((item) => item.id === manual.modelID && item.pinned)
-        : undefined
-    if (requestedPin) return requestedPin.status === "Ready" ? requestedPin : undefined
-    return automatic().find((item) => item.id === mode()?.automatic)
+    const pins = mode()?.pins
+    if (
+      manual &&
+      (pins
+        ? FreeRoute.pinned(pins, manual.providerID, manual.modelID)
+        : automatic().some(
+            (item) => item.providerID === manual.providerID && item.id === manual.modelID && item.pinned,
+          ))
+    ) {
+      const requestedPin = automatic().find(
+        (item) => item.providerID === manual.providerID && item.id === manual.modelID,
+      )
+      return requestedPin?.status === "Ready" ? requestedPin : undefined
+    }
+    return automatic().find(
+      (item) => item.id === mode()?.automatic && item.providerID === (mode()?.automaticProviderID ?? "openrouter"),
+    )
   }
   const rowRef = (row: PickerRow) => rows().find((item) => item.key === row.key)
 
@@ -123,8 +126,8 @@ export function DialogModel(props: { providerID?: string }) {
     try {
       const pins = local.model
         .favorite()
-        .filter((item) => item.providerID === "openrouter")
-        .map((item) => item.modelID)
+        .filter((item) => FreeRoute.supportsPin(item.providerID, item.modelID))
+        .map((item) => FreeRoute.key(item.providerID, item.modelID))
       const response = await sdk.client.provider.setFreeMode({ ...location(), enabled, pins })
       if (response.response.status === 409) {
         toast.show({
@@ -159,7 +162,7 @@ export function DialogModel(props: { providerID?: string }) {
 
   return (
     <ModelPicker
-      rows={mode()?.enabled ? automatic().filter((row) => row.id !== selected()?.id) : rows()}
+      rows={mode()?.enabled ? automatic().filter((row) => row.key !== selected()?.key) : rows()}
       automatic={selected()}
       automaticStats={selected()?.ttft}
       freeMode={mode()?.enabled ?? false}

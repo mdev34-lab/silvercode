@@ -48,9 +48,12 @@ export const ProviderProbeResult = Schema.Struct({
 const TTFT = Schema.Struct({ latest: Schema.Finite, median: Schema.Finite, samples: Schema.Finite })
 const FreeModeStatus = Schema.Struct({
   enabled: Schema.Boolean,
+  pins: Schema.optional(Schema.Array(Schema.String)),
   candidates: Schema.Array(
     Schema.Struct({
       id: Schema.String,
+      providerID: Schema.optional(Schema.String),
+      providerName: Schema.optional(Schema.String),
       name: Schema.String,
       ready: Schema.Boolean,
       pinned: Schema.Boolean,
@@ -58,6 +61,7 @@ const FreeModeStatus = Schema.Struct({
     }),
   ),
   automatic: Schema.optional(Schema.String),
+  automaticProviderID: Schema.optional(Schema.String),
 })
 export const FreeModeInput = Schema.Struct({
   enabled: Schema.Boolean,

@@ -20,7 +20,7 @@ function object(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) return Object.fromEntries(Object.entries(value))
 }
 
-function zero(value: unknown) {
+export function zero(value: unknown) {
   return value === 0 || (typeof value === "string" && /^0(?:\.0+)?(?:e[+-]?\d+)?$/i.test(value))
 }
 
@@ -64,7 +64,12 @@ export class NoRouteError extends Error {
   }
 }
 
-async function metadata(url: string, fetcher: typeof fetch, key?: string, signal?: AbortSignal): Promise<unknown> {
+export async function metadata(
+  url: string,
+  fetcher: typeof fetch,
+  key?: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
   const timeout = AbortSignal.timeout(4000)
   const response = await fetcher(url, {
     redirect: "error",
@@ -241,9 +246,9 @@ const supported = new Set([
   "usage",
 ])
 
-export function safeBody(body: unknown, route: Route): string {
+export function checkedBody(body: unknown, modelID: string) {
   const input = object(body)
-  if (!input || input.model !== route.id || !isApprovedFreeVariant(route.id)) throw new NoRouteError()
+  if (!input || input.model !== modelID) throw new NoRouteError()
   // Routing is ours, not the SDK's. Strip it rather than forwarding any override.
   const { provider, ...payload } = input
   if (!Object.keys(payload).every((key) => supported.has(key))) throw new NoRouteError()
@@ -273,8 +278,13 @@ export function safeBody(body: unknown, route: Route): string {
   ) {
     throw new NoRouteError()
   }
+  return payload
+}
+
+export function safeBody(body: unknown, route: Route): string {
+  if (!isApprovedFreeVariant(route.id)) throw new NoRouteError()
   return JSON.stringify({
-    ...payload,
+    ...checkedBody(body, route.id),
     provider: {
       allow_fallbacks: false,
       require_parameters: true,
