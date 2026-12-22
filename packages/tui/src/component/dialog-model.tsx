@@ -98,6 +98,8 @@ export function DialogModel(props: { providerID?: string }) {
             : undefined,
       })) ?? [],
   )
+  const catalogFree = (providerID: string, modelID: string) =>
+    sync.data.provider.find((provider) => provider.id === providerID)?.models[modelID]?.catalogFree === true
   const current = () => local.model.current()
   const selected = () => {
     const manual = current()
@@ -105,7 +107,7 @@ export function DialogModel(props: { providerID?: string }) {
     if (
       manual &&
       (pins
-        ? FreeRoute.pinned(pins, manual.providerID, manual.modelID)
+        ? FreeRoute.pinned(pins, manual.providerID, manual.modelID, catalogFree(manual.providerID, manual.modelID))
         : automatic().some(
             (item) => item.providerID === manual.providerID && item.id === manual.modelID && item.pinned,
           ))
@@ -132,7 +134,9 @@ export function DialogModel(props: { providerID?: string }) {
     try {
       const pins = local.model
         .favorite()
-        .filter((item) => FreeRoute.supportsPin(item.providerID, item.modelID))
+        .filter((item) =>
+          FreeRoute.supportsPin(item.providerID, item.modelID, catalogFree(item.providerID, item.modelID)),
+        )
         .map((item) => FreeRoute.key(item.providerID, item.modelID))
       const response = await sdk.client.provider.setFreeMode({ ...location(), enabled, pins })
       if (response.response.status === 409) {

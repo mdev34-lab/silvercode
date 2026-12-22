@@ -32,6 +32,11 @@ test("requires exact API-labeled routes, explicit zeros and suitable coding limi
   ])
     expect(FreeModeGateways.match("kilo", { data: [model] })).toBeUndefined()
   expect(FreeModeGateways.match("kilo", { data: [kilo, kilo] })).toBeUndefined()
+  expect(FreeRoute.supportsPin("opencode", "big-pickle", true)).toBe(true)
+  expect(FreeRoute.supportsPin("opencode", "gpt-5.5-pro", false)).toBe(false)
+  expect(FreeRoute.supportsPin("opencode", "big-pickle")).toBe(false)
+  expect(FreeRoute.pinned(["opencode:big-pickle"], "opencode", "big-pickle", true)).toBe(true)
+  expect(FreeRoute.pinned(["opencode:gpt-5.5-pro"], "opencode", "gpt-5.5-pro", false)).toBe(false)
 })
 
 test("routes with only the expected credential, locked targets, and no custom fallbacks", async () => {
