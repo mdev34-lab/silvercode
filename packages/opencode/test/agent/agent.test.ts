@@ -123,6 +123,19 @@ it.instance("plan agent denies edits except .opencode/plans/*", () =>
   }),
 )
 
+it.instance("legacy V1 plan resolves to Think and asks before writing or archiving memory", () =>
+  Effect.gen(function* () {
+    const agents = yield* Agent.Service
+    const plan = yield* agents.get("plan")
+    const think = yield* agents.get("think")
+    expect(plan.name).toBe("think")
+    expect(plan).toBe(think)
+    expect(Permission.evaluate("memory_save", "user:preferred_name", plan.permission).action).toBe("ask")
+    expect(Permission.evaluate("memory_update", "mem_sample", plan.permission).action).toBe("ask")
+    expect(Permission.evaluate("memory_delete", "archive:mem_sample", plan.permission).action).toBe("ask")
+  }),
+)
+
 it.instance("code agent cannot delegate to work or itself", () =>
   Effect.gen(function* () {
     const code = yield* load((svc) => svc.get("code"))
