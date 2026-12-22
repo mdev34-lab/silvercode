@@ -12,7 +12,6 @@ import { ModelPicker, type PickerRow } from "./model-picker"
 import { sortByStatus } from "../util/model-health"
 
 const routeKey = (providerID: string, modelID: string) => `${providerID}\n${modelID}`
-type ModelRef = { providerID: string; modelID: string }
 
 function isFreeModel(providerID: string, model: { cost?: { input?: number }; name?: string }) {
   if (providerID === "opencode") return model.cost?.input === 0
@@ -111,7 +110,7 @@ export function DialogModel(props: { providerID?: string }) {
     if (requestedPin) return requestedPin.status === "Ready" ? requestedPin : undefined
     return automatic().find((item) => item.id === mode()?.automatic)
   }
-  const rowRef = (row: PickerRow): ModelRef | undefined => rows().find((item) => item.key === row.key)
+  const rowRef = (row: PickerRow) => rows().find((item) => item.key === row.key)
 
   async function setMode(enabled: boolean) {
     if (writing() || mode.loading) return
