@@ -180,6 +180,13 @@ describe("pollinations model list", () => {
     })
   })
 
+  test("carries forward the official catalog badge without treating an override as official", () => {
+    const [free, paid] = parseModelList({ data: [communityFree, communityPriced] })
+    expect(toModel(free!).catalogFree).toBe(true)
+    expect(toModel(free!, false).catalogFree).toBeUndefined()
+    expect(toModel(paid!).catalogFree).toBeUndefined()
+  })
+
   test("does not label a model free when any declared price is positive", () => {
     const base = { ...communityFree, pricing: { currency: "pollen", promptTextTokens: "0", completionTextTokens: "0" } }
     const variant = {

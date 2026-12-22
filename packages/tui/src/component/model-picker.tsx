@@ -13,6 +13,7 @@ export type PickerRow = {
   title: string
   provider: string
   status?: string
+  privacy?: string
   health?: "working" | "unknown" | "degraded" | "failing"
   pinned?: boolean
   recent?: boolean
@@ -269,7 +270,15 @@ export function ModelPicker(props: {
                 </Show>
               </box>
             </Show>
-            <box height={1} flexShrink={0} />
+            <box height={1} flexShrink={0} paddingX={2}>
+              <Show when={props.automatic?.privacy}>
+                {(privacy) => (
+                  <text fg={theme.textMuted} wrapMode="none">
+                    {truncate(privacy(), Math.max(1, width() - 4))}
+                  </text>
+                )}
+              </Show>
+            </box>
             <box marginX={1} paddingX={1} height={1} flexShrink={0} backgroundColor={theme.backgroundElement}>
               <input
                 ref={(item) => {
@@ -423,7 +432,15 @@ export function ModelPicker(props: {
                 </text>
               </Show>
             </box>
-            <box height={1} />
+            <box height={1}>
+              <Show when={row().privacy}>
+                {(privacy) => (
+                  <text fg={theme.textMuted} wrapMode="none">
+                    {truncate(privacy(), Math.max(1, width() - 4))}
+                  </text>
+                )}
+              </Show>
+            </box>
             <text attributes={bold} fg={theme.text}>
               Time to first token
             </text>

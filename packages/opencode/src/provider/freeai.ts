@@ -42,7 +42,7 @@ const nonChatKinds = new Set([
   "moderation",
 ])
 
-export function parseModelList(body: unknown): Record<string, Model> {
+export function parseModelList(body: unknown, official = true): Record<string, Model> {
   if (!isRecord(body) || !Array.isArray(body.data)) return {}
   const models: Record<string, Model> = Object.create(null)
   for (const item of body.data) {
@@ -72,6 +72,7 @@ export function parseModelList(body: unknown): Record<string, Model> {
       name: name ?? id,
       family: typeof item.family === "string" ? item.family : "",
       metadata: item,
+      ...(official && item.free === true ? { catalogFree: true } : {}),
       api: { id, url: FREEAI_BASE_URL, npm: "@ai-sdk/openai-compatible" },
       status: "active",
       headers: {},
@@ -128,5 +129,5 @@ export async function discoverModels(
     signal: AbortSignal.timeout(5_000),
   }).catch(() => undefined)
   if (!response?.ok) return {}
-  return parseModelList(await response.json().catch(() => undefined))
+  return parseModelList(await response.json().catch(() => undefined), baseURL.replace(/\/+$/, "") === FREEAI_BASE_URL)
 }

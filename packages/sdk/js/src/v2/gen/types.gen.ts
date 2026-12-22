@@ -1991,6 +1991,9 @@ export type Config = {
   provider?: {
     [key: string]: ProviderConfig
   }
+  free_mode?: {
+    kilo_data_collection?: "deny"
+  }
   mcp?: {
     [key: string]:
       | McpLocalConfig
@@ -2092,6 +2095,7 @@ export type Model = {
   metadata?: {
     [key: string]: unknown
   }
+  catalogFree?: boolean
   capabilities: {
     temperature: boolean
     reasoning: boolean
@@ -9525,8 +9529,11 @@ export type ProviderFreeModeResponses = {
    */
   200: {
     enabled: boolean
+    pins?: Array<string>
     candidates: Array<{
       id: string
+      providerID?: string
+      providerName?: string
       name: string
       ready: boolean
       pinned: boolean
@@ -9537,6 +9544,8 @@ export type ProviderFreeModeResponses = {
       }
     }>
     automatic?: string
+    automaticProviderID?: string
+    kiloDataCollection?: "deny"
   }
 }
 
@@ -9574,8 +9583,11 @@ export type ProviderSetFreeModeResponses = {
    */
   200: {
     enabled: boolean
+    pins?: Array<string>
     candidates: Array<{
       id: string
+      providerID?: string
+      providerName?: string
       name: string
       ready: boolean
       pinned: boolean
@@ -9586,6 +9598,8 @@ export type ProviderSetFreeModeResponses = {
       }
     }>
     automatic?: string
+    automaticProviderID?: string
+    kiloDataCollection?: "deny"
   }
 }
 
