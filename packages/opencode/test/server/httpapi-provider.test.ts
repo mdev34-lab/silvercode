@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { FreeModePreference } from "@opencode-ai/core/session/free-mode-preference"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Effect, Layer } from "effect"
 import path from "path"
@@ -7,7 +8,7 @@ import { resetDatabase } from "../fixture/db"
 import { TestInstance } from "../fixture/fixture"
 import { markPluginDependenciesReady } from "../fixture/plugin"
 import { testEffect } from "../lib/effect"
-import { httpApiLayer, request } from "./httpapi-layer"
+import { httpApiLayer, request, requestInDirectory } from "./httpapi-layer"
 
 const testStateLayer = Layer.effectDiscard(
   Effect.acquireRelease(
@@ -276,6 +277,59 @@ function setEnvScoped(key: string, value: string) {
 }
 
 describe("provider HttpApi", () => {
+  it.instance(
+    "stores Free Mode per directory, refuses a busy transition, and blocks inference probes",
+    Effect.gen(function* () {
+      const directory = (yield* TestInstance).directory
+      // No real credentials, no public discovery and no inference in this test.
+      yield* setEnvScoped("OPENCODE_AUTH_CONTENT", "{}")
+      const status = () => requestInDirectory("/provider/free-mode", directory)
+      const toggle = (enabled: boolean) =>
+        requestInDirectory("/provider/free-mode", directory, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ enabled, pins: [] }),
+        })
+      const initial = yield* status()
+      expect(initial.status).toBe(200)
+      expect(yield* initial.json).toEqual({ enabled: false, candidates: [] })
+      const absentTTFT = yield* requestInDirectory(
+        "/provider/ttft?providerID=unknown-ttft-provider&modelID=unknown-model",
+        directory,
+      )
+      expect(absentTTFT.status).toBe(200)
+      expect(yield* absentTTFT.json).toBeNull()
+      const busy = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const release = yield* Effect.acquireRelease(
+            Effect.sync(() => FreeModePreference.enterManual(directory)),
+            (release) => Effect.sync(() => release?.()),
+          )
+          expect(release).toBeFunction()
+          return yield* toggle(true)
+        }),
+      )
+      expect(busy.status).toBe(409)
+      const on = yield* toggle(true)
+      expect(on.status).toBe(200)
+      expect(yield* on.json).toEqual({ enabled: true, candidates: [] })
+      expect(yield* Effect.promise(() => FreeModePreference.get(directory))).toEqual({ enabled: true, pins: [] })
+      const blocked = yield* requestInDirectory("/provider/probe", directory, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ providerID: "unknown-probe-provider", modelID: "unknown-model" }),
+      })
+      expect(blocked.status).toBe(200)
+      expect(yield* blocked.json).toEqual({ outcome: "transient", latencyMs: 0 })
+      const unrelated = yield* requestInDirectory("/provider/free-mode", path.dirname(directory))
+      expect(yield* unrelated.json).toEqual({ enabled: false, candidates: [] })
+      const off = yield* toggle(false)
+      expect(off.status).toBe(200)
+      expect(yield* off.json).toEqual({ enabled: false, candidates: [] })
+    }),
+    { config: { ...projectOptions.config, disabled_providers: ["openrouter"] } },
+  )
+
   it.instance.skip(
     "returns public v2 provider not found errors",
     Effect.gen(function* () {

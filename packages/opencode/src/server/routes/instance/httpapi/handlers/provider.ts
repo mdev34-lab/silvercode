@@ -14,7 +14,12 @@ import { Cause, Effect, Schema } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
-import { ProviderAuthApiError } from "../groups/provider"
+import { ProviderAuthApiError, FreeModeInput, FreeModeWriteError, TTFTQuery } from "../groups/provider"
+import { FreeModeRuntime } from "@/provider/free-mode-runtime"
+import { FreeModeHistory } from "@/provider/free-mode-history"
+import { FreeModeRanking } from "@/provider/free-mode-ranking"
+import { InstanceState } from "@/effect/instance-state"
+import { Database } from "@opencode-ai/core/database/database"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 
@@ -116,20 +121,88 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
       return HttpServerResponse.jsonUnsafe(result ?? null)
     })
 
+    function summary(stats: ReturnType<typeof FreeModeRanking.summarize>) {
+      if (
+        stats.latest !== undefined &&
+        Number.isFinite(stats.latest) &&
+        stats.median !== undefined &&
+        Number.isFinite(stats.median) &&
+        Number.isFinite(stats.samples)
+      ) {
+        return { latest: stats.latest, median: stats.median, samples: stats.samples }
+      }
+    }
+
+    const freeMode = Effect.fn("ProviderHttpApi.freeMode")(function* (refresh = false) {
+      const state = yield* FreeModeRuntime.settings.pipe(Effect.orDie)
+      const candidates = state.enabled ? yield* FreeModeRuntime.ranked(state.pins, refresh) : []
+      const now = Date.now()
+      const available = candidates.map(({ route, stats }) => {
+        const ttft = summary(stats)
+        return {
+          id: route.id,
+          name: FreeModeRuntime.displayName(route.route),
+          ready: (route.cooldownUntil ?? 0) <= now,
+          pinned: route.pinned,
+          ...(ttft ? { ttft } : {}),
+        }
+      })
+      const automatic = available.find((route) => route.ready)?.id
+      return { enabled: state.enabled, candidates: available, ...(automatic ? { automatic } : {}) }
+    })
+
+    const setFreeMode = Effect.fn("ProviderHttpApi.setFreeMode")(function* (ctx: {
+      payload: typeof FreeModeInput.Type
+    }) {
+      yield* FreeModeRuntime.set(ctx.payload.enabled, [...ctx.payload.pins]).pipe(
+        Effect.mapError((error) => new FreeModeWriteError({ message: error.message })),
+      )
+      return yield* freeMode(true)
+    })
+
+    const ttft = Effect.fn("ProviderHttpApi.ttft")(function* (ctx: { query: typeof TTFTQuery.Type }) {
+      const model = yield* provider
+        .getModel(ctx.query.providerID, ModelV2.ID.make(ctx.query.modelID))
+        .pipe(Effect.catch(() => Effect.succeed(undefined)))
+      // Legacy records for a configurable alias don't identify its former wire slug.
+      if (!model || model.id !== model.api.id) return null
+      const directory = yield* InstanceState.directory
+      const database = yield* Database.Service
+      const now = Date.now()
+      const observations = yield* FreeModeHistory.read({
+        db: database.db,
+        directory,
+        providerID: model.providerID,
+        modelID: model.id,
+        now,
+      }).pipe(Effect.orDie)
+      return summary(FreeModeRanking.summarize(observations, now)) ?? null
+    })
+
     const probe = Effect.fn("ProviderHttpApi.probe")(function* (ctx: {
       payload: { providerID: ProviderV2.ID; modelID: string }
     }) {
       const started = Date.now()
-      const outcome = yield* Effect.gen(function* () {
-        const model = yield* provider.getModel(ctx.payload.providerID, ModelV2.ID.make(ctx.payload.modelID))
-        const language = yield* provider.getLanguage(model)
-        yield* Effect.tryPromise({
-          try: (signal) =>
-            generateText({ model: language, prompt: "ok", maxOutputTokens: 16, maxRetries: 0, abortSignal: signal }),
-          catch: (error) => error,
-        }).pipe(Effect.timeout("20 seconds"))
-        return "ok" as const
-      }).pipe(
+      const outcome = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const controller = new AbortController()
+          if (!(yield* FreeModeRuntime.manualLease(() => controller.abort()))) return "unavailable" as const
+          const model = yield* provider.getModel(ctx.payload.providerID, ModelV2.ID.make(ctx.payload.modelID))
+          const language = yield* provider.getLanguage(model)
+          yield* Effect.tryPromise({
+            try: (signal) =>
+              generateText({
+                model: language,
+                prompt: "ok",
+                maxOutputTokens: 16,
+                maxRetries: 0,
+                abortSignal: AbortSignal.any([signal, controller.signal]),
+              }),
+            catch: (error) => error,
+          }).pipe(Effect.timeout("20 seconds"))
+          return "ok" as const
+        }),
+      ).pipe(
         Effect.catchCause((cause) => {
           const error = Cause.squash(cause)
           const status = APICallError.isInstance(error) ? error.statusCode : undefined
@@ -144,6 +217,7 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
           return Effect.succeed((transient ? "transient" : "error") as "transient" | "error")
         }),
       )
+      if (outcome === "unavailable") return { outcome: "transient" as const, latencyMs: 0 }
       return { outcome, latencyMs: Date.now() - started }
     })
 
@@ -164,6 +238,9 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
     return handlers
       .handle("list", list)
       .handle("auth", auth)
+      .handle("freeMode", () => freeMode())
+      .handle("setFreeMode", setFreeMode)
+      .handle("ttft", ttft)
       .handle("probe", probe)
       .handleRaw("authorize", authorizeRaw)
       .handle("callback", callback)

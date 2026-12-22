@@ -1,23 +1,20 @@
-import { createMemo, createSignal } from "solid-js"
+import { createMemo, createResource, createSignal } from "solid-js"
+import { sortBy } from "remeda"
 import { useLocal } from "../context/local"
-import { map, pipe, flatMap, entries, filter, sortBy, take } from "remeda"
-import { DialogSelect } from "../ui/dialog-select"
-import { useDialog } from "../ui/dialog"
-import { createDialogProviderOptions, DialogProvider } from "./dialog-provider"
-import { DialogVariant } from "./dialog-variant"
-import * as fuzzysort from "fuzzysort"
-import { useConnected } from "./use-connected"
+import { useProject } from "../context/project"
+import { useSDK } from "../context/sdk"
 import { useSync } from "../context/sync"
-import { useTheme } from "../context/theme"
-import * as ModelHealth from "../util/model-health"
-import { useTerminalDimensions } from "../util/terminal-dimensions"
+import { useDialog } from "../ui/dialog"
+import { useToast } from "../ui/toast"
+import { DialogProvider } from "./dialog-provider"
+import { DialogVariant } from "./dialog-variant"
+import { ModelPicker, type PickerRow } from "./model-picker"
+import { sortByStatus } from "../util/model-health"
+
+const routeKey = (providerID: string, modelID: string) => `${providerID}\n${modelID}`
 
 function isFreeModel(providerID: string, model: { cost?: { input?: number }; name?: string }) {
-  // Free indicators are provider-specific. Avoid inferring free status from zero cost alone,
-  // because missing prices can also normalize to zero.
   if (providerID === "opencode") return model.cost?.input === 0
-  // Pollinations' /v1/models parser appends `(free)` or `(community, free)` to the name
-  // when the catalog declares the model free; zero input cost alone is not sufficient.
   return (
     providerID === "freeai" || (providerID === "pollinations" && /\((?:community, )?free\)$/i.test(model.name ?? ""))
   )
@@ -26,186 +23,134 @@ function isFreeModel(providerID: string, model: { cost?: { input?: number }; nam
 export function DialogModel(props: { providerID?: string }) {
   const local = useLocal()
   const sync = useSync()
+  const project = useProject()
+  const sdk = useSDK()
   const dialog = useDialog()
-  const { theme } = useTheme()
-  const [query, setQuery] = createSignal("")
-
-  const connected = useConnected()
-  const providers = createDialogProviderOptions()
-  const dimensions = useTerminalDimensions()
-
-  // Title budget per row: the dialog box is 60 columns wide (capped at the
-  // terminal minus 2), and each option row spends 10 columns on its own
-  // chrome (row padding 3 + 3, title indent 3, gap 1 before the footer
-  // cell). Whatever remains is split between the title, its description and
-  // the right-aligned footer cell so long names end with an ellipsis
-  // instead of clipping mid-word.
-  const rowBudget = createMemo(() => Math.max(24, Math.min(60, dimensions().width - 2) - 10))
-  // Never hand Locale.truncate a non-positive width: with a negative length
-  // its slice(0, len - 1) counts from the end of the string, which yields a
-  // title longer than the budget and reintroduces the overflow. Long
-  // provider names can otherwise eat the whole budget.
-  const MIN_TITLE_WIDTH = 12
-  function titleWidthFor(description: string | undefined, right: string | undefined) {
-    // The fixed description cell needs room for its leading column boundary.
-    const descriptionWidth = description ? description.length + 2 : 0
-    return Math.max(MIN_TITLE_WIDTH, rowBudget() - descriptionWidth - (right ? right.length + 1 : 0))
-  }
-
-  const showExtra = createMemo(() => connected() && !props.providerID)
-
-  const options = createMemo(() => {
-    const needle = query().trim()
-    const showSections = showExtra() && needle.length === 0
-    const favorites = connected() ? local.model.favorite() : []
-    const recents = local.model.recent()
-
-    function health(model: { providerID: string; modelID: string }) {
-      const { status } = local.model.health(model)
-      const color = {
-        working: theme.success,
-        degraded: theme.warning,
-        failing: theme.error,
-        unknown: theme.textMuted,
-      }[status]
-      return { status, color }
-    }
-
-    function toOptions(items: typeof favorites, category: string) {
-      if (!showSections) return []
-      return items.flatMap((item) => {
-        const provider = sync.data.provider.find((provider) => provider.id === item.providerID)
-        if (!provider) return []
-        const model = provider.models[item.modelID]
-        if (!model) return []
-        const state = category === "Pinned" ? health({ providerID: provider.id, modelID: model.id }) : undefined
-        const status = state ? `● ${state.status}` : undefined
-        const description = category === "Pinned" ? undefined : provider.name
-        // Keep FreeAI's free designation visible even on pinned models with health status.
-        const free = (!state || provider.id === "freeai") && isFreeModel(provider.id, model) ? "Free" : undefined
-        const footerText = [status, free].filter(Boolean).join(" ")
-        return [
-          {
-            key: item,
-            value: { providerID: provider.id, modelID: model.id },
-            title: model.name ?? item.modelID,
-            description,
-            descriptionAlign: description ? ("right" as const) : undefined,
-            category,
-            disabled: provider.id === "opencode" && model.id.includes("-nano"),
-            titleWidth: titleWidthFor(description, footerText || undefined),
-            footer: state ? <span style={{ fg: state.color }}>{footerText}</span> : free,
-            healthStatus: state?.status ?? "unknown",
-            onSelect: () => {
-              onSelect(provider.id, model.id)
-            },
-          },
-        ]
-      })
-    }
-
-    const favoriteOptions = ModelHealth.sortByStatus(toOptions(favorites, "Pinned"), (option) => option.healthStatus)
-    const recentOptions = toOptions(
-      recents.filter(
-        (item) => !favorites.some((fav) => fav.providerID === item.providerID && fav.modelID === item.modelID),
-      ),
-      "Recent",
-    )
-
-    const providerOptions = pipe(
-      sync.data.provider,
-      sortBy(
-        (provider) => provider.id !== "opencode",
-        (provider) => provider.name,
-      ),
-      flatMap((provider) =>
-        pipe(
-          provider.models,
-          entries(),
-          filter(([_, info]) => info.status !== "deprecated"),
-          filter(([_, info]) => (props.providerID ? info.providerID === props.providerID : true)),
-          map(([model, info]) => {
-            const description = showSections ? provider.name : undefined
-            const free = isFreeModel(provider.id, info) ? "Free" : undefined
-            return {
-              value: { providerID: provider.id, modelID: model },
-              title: info.name ?? model,
-              releaseDate: info.release_date,
-              description,
-              descriptionAlign: description ? ("right" as const) : undefined,
-              category: showSections && !props.providerID ? "All models" : connected() ? provider.name : undefined,
-              disabled: provider.id === "opencode" && model.includes("-nano"),
-              titleWidth: titleWidthFor(description, free),
-              footer: free,
-              onSelect() {
-                onSelect(provider.id, model)
-              },
-            }
-          }),
-          filter((option) => {
-            if (!showSections) return true
-            if (
-              favorites.some(
-                (item) => item.providerID === option.value.providerID && item.modelID === option.value.modelID,
-              )
-            )
-              return false
-            if (
-              recents.some(
-                (item) => item.providerID === option.value.providerID && item.modelID === option.value.modelID,
-              )
-            )
-              return false
-            return true
-          }),
-          (options) => sortModelOptions(options, props.providerID !== undefined),
-        ),
-      ),
-    )
-
-    const popularProviders = !connected()
-      ? pipe(
-          providers(),
-          map((option) => ({
-            ...option,
-            category: "Popular providers",
-          })),
-          take(6),
-        )
-      : []
-
-    if (needle) {
-      return [
-        ...sortModelOptions(
-          fuzzysort.go(needle, providerOptions, { keys: ["title", "category"] }).map((x) => x.obj),
-          false,
-        ),
-        ...fuzzysort.go(needle, popularProviders, { keys: ["title"] }).map((x) => x.obj),
-      ]
-    }
-
-    return [...favoriteOptions, ...recentOptions, ...providerOptions, ...popularProviders]
-  })
-
-  const provider = createMemo(() =>
-    props.providerID ? sync.data.provider.find((item) => item.id === props.providerID) : null,
+  const toast = useToast()
+  const [writing, setWriting] = createSignal(false)
+  const location = () => ({ directory: project.instance.directory(), workspace: project.workspace.current() })
+  const [mode, actions] = createResource(location, (loc) =>
+    sdk.client.provider
+      .freeMode(loc)
+      .then((response) => response.data)
+      .catch(() => undefined),
   )
 
-  const title = createMemo(() => {
-    const value = provider()
-    if (!value) return "Select model"
-    return value.name
+  const rows = createMemo(() => {
+    const pinned = new Set(local.model.favorite().map((row) => routeKey(row.providerID, row.modelID)))
+    const recent = new Set(local.model.recent().map((row) => routeKey(row.providerID, row.modelID)))
+    const options = sync.data.provider
+      .flatMap((provider) => {
+        if (props.providerID && provider.id !== props.providerID) return []
+        return Object.values(provider.models).flatMap((model) => {
+          const key = routeKey(provider.id, model.id)
+          const disabled = provider.id === "opencode" && model.id.includes("-nano")
+          const savedOnly = disabled || model.status === "deprecated"
+          if (savedOnly && !pinned.has(key) && !recent.has(key)) return []
+          const health = pinned.has(key)
+            ? local.model.health({ providerID: provider.id, modelID: model.id }).status
+            : undefined
+          const free = isFreeModel(provider.id, model)
+          const status = health
+            ? `● ${health}${free && provider.id === "freeai" ? " Free" : ""}`
+            : free
+              ? "Free"
+              : undefined
+          return [
+            {
+              key,
+              title: model.name ?? model.id,
+              provider: provider.name,
+              status: disabled ? "Unavailable" : status,
+              health: disabled ? undefined : health,
+              disabled,
+              savedOnly,
+              pinned: pinned.has(key),
+              recent: recent.has(key),
+              releaseDate: typeof model.release_date === "string" ? model.release_date : "",
+              providerID: provider.id,
+              modelID: model.id,
+            },
+          ]
+        })
+      })
+      .sort(
+        (left, right) =>
+          (props.providerID ? 0 : Number(right.status === "Free") - Number(left.status === "Free")) ||
+          right.releaseDate.localeCompare(left.releaseDate) ||
+          left.title.localeCompare(right.title),
+      )
+    return [
+      ...sortByStatus(
+        options.filter((row) => row.pinned),
+        (row) => row.health ?? "unknown",
+      ),
+      ...options.filter((row) => !row.pinned),
+    ]
   })
+  const automatic = createMemo(
+    () =>
+      mode()?.candidates.map((item) => ({
+        key: routeKey("openrouter", item.id),
+        title: item.name,
+        provider: "OpenRouter",
+        status: item.ready ? ("Ready" as const) : ("Cooldown" as const),
+        pinned: item.pinned,
+        ttft: item.ttft,
+        id: item.id,
+      })) ?? [],
+  )
+  const current = () => local.model.current()
+  const selected = () => {
+    const manual = current()
+    const requestedPin =
+      manual?.providerID === "openrouter"
+        ? automatic().find((item) => item.id === manual.modelID && item.pinned)
+        : undefined
+    if (requestedPin) return requestedPin.status === "Ready" ? requestedPin : undefined
+    return automatic().find((item) => item.id === mode()?.automatic)
+  }
+  const rowRef = (row: PickerRow) => rows().find((item) => item.key === row.key)
 
-  function onSelect(providerID: string, modelID: string) {
-    local.model.set({ providerID, modelID }, { recent: true })
-    const list = local.model.variant.list()
-    const cur = local.model.variant.selected()
-    if (cur === "default" || (cur && list.includes(cur))) {
-      dialog.clear()
+  async function setMode(enabled: boolean) {
+    if (writing() || mode.loading) return
+    if (!mode()) {
+      toast.show({ variant: "error", message: "Could not read Free Mode status from this server" })
+      void actions.refetch()
       return
     }
-    if (list.length > 0) {
+    setWriting(true)
+    try {
+      const pins = local.model
+        .favorite()
+        .filter((item) => item.providerID === "openrouter")
+        .map((item) => item.modelID)
+      const response = await sdk.client.provider.setFreeMode({ ...location(), enabled, pins })
+      if (response.response.status === 409) {
+        toast.show({
+          variant: "error",
+          message: "Could not change Free Mode. Finish any active model requests and try again.",
+        })
+        void actions.refetch()
+        return
+      }
+      if (!response.data) throw response.error ?? new Error("Missing Free Mode result")
+      actions.mutate(response.data)
+    } catch {
+      toast.show({ variant: "error", message: "Could not change Free Mode; checking current status" })
+      void actions.refetch()
+    } finally {
+      setWriting(false)
+    }
+  }
+
+  function use(row: PickerRow) {
+    const model = rowRef(row)
+    if (!model || model.disabled) return
+    local.model.set({ providerID: model.providerID, modelID: model.modelID }, { recent: true })
+    const list = local.model.variant.list()
+    const cur = local.model.variant.selected()
+    if (cur !== "default" && (!cur || !list.includes(cur)) && list.length > 0) {
       dialog.replace(() => <DialogVariant />)
       return
     }
@@ -213,30 +158,37 @@ export function DialogModel(props: { providerID?: string }) {
   }
 
   return (
-    <DialogSelect<ReturnType<typeof options>[number]["value"]>
-      options={options()}
-      actions={[
-        {
-          command: "model.dialog.provider",
-          title: connected() ? "Connect provider" : "View all providers",
-          onTrigger() {
-            dialog.replace(() => <DialogProvider />)
-          },
-        },
-        {
-          command: "model.dialog.favorite",
-          title: "Pin",
-          hidden: !connected(),
-          onTrigger: (option) => {
-            local.model.toggleFavorite(option.value as { providerID: string; modelID: string })
-          },
-        },
-      ]}
-      onFilter={setQuery}
-      flat={true}
-      skipFilter={true}
-      title={title()}
-      current={local.model.current()}
+    <ModelPicker
+      rows={mode()?.enabled ? automatic().filter((row) => row.id !== selected()?.id) : rows()}
+      automatic={selected()}
+      automaticStats={selected()?.ttft}
+      freeMode={mode()?.enabled ?? false}
+      busy={mode.loading || writing()}
+      modeUnavailable={!mode.loading && !mode()}
+      title={
+        props.providerID && !mode()?.enabled
+          ? sync.data.provider.find((item) => item.id === props.providerID)?.name
+          : undefined
+      }
+      current={current() ? routeKey(current()!.providerID, current()!.modelID) : undefined}
+      toggleMode={() => void setMode(!mode()?.enabled)}
+      refresh={() => {
+        if (!mode.loading && !writing()) void actions.refetch()
+      }}
+      connect={() => dialog.replace(() => <DialogProvider />)}
+      use={use}
+      pin={(row) => {
+        const model = rowRef(row)
+        if (model) local.model.toggleFavorite({ providerID: model.providerID, modelID: model.modelID })
+      }}
+      stats={async (row) => {
+        if (mode()?.enabled) return automatic().find((item) => item.key === row.key)?.ttft
+        const model = rowRef(row)
+        if (!model) return
+        return sdk.client.provider
+          .ttft({ ...location(), providerID: model.providerID, modelID: model.modelID })
+          .then((response) => response.data ?? undefined)
+      }}
     />
   )
 }

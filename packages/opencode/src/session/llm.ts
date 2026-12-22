@@ -35,6 +35,9 @@ import { ReasoningWatchdog } from "./llm/reasoning-watchdog"
 import { RepetitionGuard } from "./llm/repetition-guard"
 import { SystemPrompt } from "./system"
 import { ToolCatalog } from "@/tool/catalog"
+import { FreeModeRuntime } from "@/provider/free-mode-runtime"
+import { FreeMode } from "@/provider/free-mode"
+import { Database } from "@opencode-ai/core/database/database"
 
 // A truncated `write` call is recoverable in a narrow, honest sense: the file path
 // is usually emitted before the (large) content body, so a prefix of the arguments
@@ -284,6 +287,7 @@ export type StreamInput = {
   tools: Record<string, Tool>
   retries?: number
   toolChoice?: "auto" | "required" | "none"
+  onRoute?: (model: Provider.Model) => Effect.Effect<void>
 }
 
 export type StreamRequest = StreamInput & {
@@ -310,6 +314,7 @@ const live: Layer.Layer<
   | LLMClientService
   | RuntimeFlags.Service
   | ToolCatalog.Service
+  | Database.Service
 > = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -322,8 +327,21 @@ const live: Layer.Layer<
     const llmClient = yield* LLMClient.Service
     const flags = yield* RuntimeFlags.Service
     const catalog = yield* ToolCatalog.Service
+    const database = yield* Database.Service
 
-    const run = Effect.fn("LLM.run")(function* (input: StreamRequest) {
+    const run = Effect.fn("LLM.run")(function* (request: StreamRequest, cancel: () => void) {
+      const mode = yield* FreeModeRuntime.settings
+      const free = mode.enabled
+        ? yield* FreeModeRuntime.select(mode.pins, request.model).pipe(
+            Effect.provideService(Database.Service, database),
+            Effect.provideService(Provider.Service, provider),
+            Effect.provideService(Auth.Service, auth),
+          )
+        : undefined
+      if (!mode.enabled && !(yield* FreeModeRuntime.manualLease(cancel)))
+        return yield* Effect.fail(new FreeMode.NoRouteError())
+      const input = free ? { ...request, model: free.model } : request
+      if (input.onRoute) yield* input.onRoute(input.model)
       yield* Effect.logInfo("stream", {
         providerID: input.model.providerID,
         modelID: input.model.id,
@@ -335,9 +353,9 @@ const live: Layer.Layer<
 
       const [language, cfg, item, info] = yield* Effect.all(
         [
-          provider.getLanguage(input.model),
+          free ? Effect.succeed(free.language) : provider.getLanguage(input.model),
           config.get(),
-          provider.getProvider(input.model.providerID),
+          free ? Effect.succeed(free.provider) : provider.getProvider(input.model.providerID),
           auth.get(input.model.providerID),
         ],
         { concurrency: "unbounded" },
@@ -381,6 +399,10 @@ const live: Layer.Layer<
       // from the workflow service are executed via opencode's tool system
       // and results sent back over the WebSocket.
       const bridge = yield* EffectBridge.make()
+      const confirmMode = Effect.gen(function* () {
+        const current = yield* FreeModeRuntime.settings
+        if (current.enabled && !free) return yield* Effect.fail(new FreeMode.NoRouteError())
+      })
       if (language instanceof GitLabWorkflowLanguageModel) {
         const workflowModel = language as GitLabWorkflowLanguageModel & {
           sessionID?: string
@@ -494,7 +516,7 @@ const live: Layer.Layer<
 
       // Runtime seam: native is an opt-in adapter over @opencode-ai/llm. It
       // either returns a ready LLMEvent stream or a concrete fallback reason.
-      if (flags.experimentalNativeLlm) {
+      if (flags.experimentalNativeLlm && !free) {
         const native = LLMNativeRuntime.stream({
           model: input.model,
           provider: item,
@@ -519,7 +541,7 @@ const live: Layer.Layer<
           })
           return {
             type: "native" as const,
-            stream: native.stream,
+            stream: Stream.unwrap(Effect.as(confirmMode, native.stream)),
             executableTools: new Set(
               Object.entries(prepared.tools)
                 .filter(([, tool]) => tool.execute)
@@ -637,13 +659,18 @@ const live: Layer.Layer<
           maxOutputTokens: prepared.params.maxOutputTokens,
           abortSignal: input.abort,
           headers: prepared.headers,
-          maxRetries: input.retries ?? 0,
+          maxRetries: free ? 0 : (input.retries ?? 0),
           messages: prepared.messages,
           model: wrapLanguageModel({
             model: language,
             middleware: [
               {
                 specificationVersion: "v3" as const,
+                async wrapStream(args) {
+                  // The SDK may dispatch another call after a retry/tool step.
+                  if (!free) await bridge.promise(confirmMode)
+                  return args.doStream()
+                },
                 async transformParams(args) {
                   if (args.type === "stream") {
                     // @ts-expect-error
@@ -680,7 +707,7 @@ const live: Layer.Layer<
               (ctrl) => Effect.sync(() => ctrl.abort()),
             )
 
-            const result = yield* run({ ...input, abort: ctrl.signal })
+            const result = yield* run({ ...input, abort: ctrl.signal }, () => ctrl.abort())
 
             // Adapter seam: both runtimes expose the same LLMEvent stream. Native
             // already returns one; AI SDK streams are converted here. Both are
@@ -732,6 +759,7 @@ export const node = LayerNode.make({
     llmClient,
     RuntimeFlags.node,
     ToolCatalog.node,
+    Database.node,
   ],
 })
 

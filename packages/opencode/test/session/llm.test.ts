@@ -1,3 +1,9 @@
+import { Database } from "@opencode-ai/core/database/database"
+import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { ProjectTable } from "@opencode-ai/core/project/sql"
+import { ProjectV2 } from "@opencode-ai/core/project"
+import { AbsolutePath } from "@opencode-ai/core/schema"
+import { FreeModePreference } from "@opencode-ai/core/session/free-mode-preference"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
@@ -12,6 +18,9 @@ import { LLM } from "../../src/session/llm"
 import { LLMClient, RequestExecutor } from "@opencode-ai/llm/route"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Provider } from "@/provider/provider"
+import { FreeModeRuntime } from "@/provider/free-mode-runtime"
+import { FreeMode } from "@/provider/free-mode"
+import { Auth } from "@/auth"
 import { ProviderTransform } from "@/provider/transform"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 
@@ -56,7 +65,7 @@ const openAIConfig = (model: ModelsDev.Provider["models"][string], baseURL: stri
   }
 }
 
-const it = testEffect(AppNodeBuilder.build(LayerNode.group([LLM.node, Provider.node])))
+const it = testEffect(AppNodeBuilder.build(LayerNode.group([LLM.node, Provider.node, Database.node])))
 
 // LLM.stream returns a Stream, not an Effect, so we can't use the serviceUse proxy.
 const drain = (input: LLM.StreamInput) => LLM.Service.use((svc) => svc.stream(input).pipe(Stream.runDrain))
@@ -756,6 +765,240 @@ function createEventResponse(chunks: unknown[], includeDone = false) {
 }
 
 describe("session.llm.stream", () => {
+  it.instance(
+    "routes real SDK requests using persisted Free Mode ranking, cooldown and the final account policy",
+    Effect.gen(function* () {
+      const ctx = yield* InstanceRef
+      if (!ctx) return yield* Effect.die("Missing test directory")
+      const directory = ctx.directory
+      const manual = yield* Provider.use.getModel(ProviderV2.ID.openrouter, ModelV2.ID.make("inclusionai/ling-2.6-1t"))
+      const glm = "z-ai/glm-5.3:free"
+      const flint = "recursive/flint-v1.1:free"
+      const sessionID = SessionID.make(`ses_free_mode_${crypto.randomUUID()}`)
+      const parentID = MessageID.ascending()
+      const projectID = ProjectV2.ID.global
+      const agent = { name: "test", mode: "primary", options: {}, permission: [] } satisfies Agent.Info
+      const user = {
+        id: parentID,
+        sessionID,
+        time: { created: Date.now() },
+        role: "user",
+        agent: agent.name,
+        model: { providerID: manual.providerID, modelID: manual.id },
+      } satisfies SessionV1.User
+      const { db } = yield* Database.Service
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: projectID, worktree: AbsolutePath.make(directory), sandboxes: [] })
+        .onConflictDoNothing()
+        .run()
+      yield* db
+        .insert(SessionTable)
+        .values({
+          id: sessionID,
+          project_id: projectID,
+          directory,
+          slug: sessionID,
+          title: "Ranking test",
+          version: "test",
+        })
+        .run()
+      const now = Date.now()
+      const rows = Array.from({ length: 6 }, (_, i) =>
+        [glm, flint].map((modelID) => ({
+          id: MessageID.ascending(),
+          session_id: sessionID,
+          time_created: now - (i + 1) * 1000,
+          data: {
+            role: "assistant" as const,
+            time: { created: now - (i + 1) * 1000, completed: now - (i + 1) * 1000 + 100 },
+            parentID,
+            modelID: ModelV2.ID.make(modelID),
+            providerID: ProviderV2.ID.openrouter,
+            mode: agent.name,
+            agent: agent.name,
+            path: { cwd: directory, root: directory },
+            cost: 0,
+            tokens: { input: 10, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+            finish: "stop",
+            ttft: modelID === flint ? 250 : 1000,
+            tokensPerSecond: modelID === flint ? 100 : 20,
+          } satisfies Omit<SessionV1.Assistant, "id" | "sessionID">,
+        })),
+      ).flat()
+      yield* db.insert(MessageTable).values(rows).run()
+      const workspace = "00000000-1234-1234-1234-000000000000"
+      let requests = 0
+      const posted: { model: string; provider: unknown }[] = []
+      const routed: string[] = []
+      const limits: Provider.Model["limit"][] = []
+      let byok = false
+      let alternative: "ambiguous" | "too-short" | "lower-than-advertised" | undefined
+      let limitFlint = true
+      const price = { prompt: "0", completion: "0" }
+      const metadata = [glm, flint].map((id) => ({
+        id,
+        context_length: 160000,
+        top_provider: { max_completion_tokens: 14000 },
+        architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+        supported_parameters: ["tools"],
+        pricing: price,
+      }))
+      const fetcher = (async (request: RequestInfo | URL, init?: RequestInit) => {
+        requests++
+        const url = new URL(request instanceof Request ? request.url : request.toString())
+        if (url.origin !== "https://openrouter.ai") throw new Error("Unexpected network call from fixture")
+        const headers = new Headers(init?.headers)
+        if (url.pathname === "/api/v1/models") {
+          expect(url.searchParams.get("max_price")).toBe("0")
+          return Response.json({ data: [...metadata, { ...metadata[0], id: "z-ai/glm-5.3" }] })
+        }
+        const model = metadata.find((item) => url.pathname === `/api/v1/models/${item.id}/endpoints`)
+        if (model) {
+          const authenticated = headers.get("Authorization") !== null
+          if (authenticated) expect(headers.get("Authorization")).toBe("Bearer fixture-inference")
+          const tag = model.id === glm ? "decart/fp4" : "recursive/bf16"
+          const exact = {
+            model_id: model.id,
+            tag,
+            status: 0,
+            service_tier: null,
+            context_length: authenticated && alternative === "too-short" ? 8000 :
+              authenticated && alternative === "lower-than-advertised" ? 64000 : 100000,
+            max_completion_tokens: authenticated && alternative === "too-short" ? 2000 : 8000,
+            supported_parameters: ["tools"],
+            supports_tool_choice: { auto: true },
+            pricing: price,
+          }
+          const endpoints = [exact]
+          if (authenticated && alternative === "ambiguous") endpoints.push({ ...exact, tag: `${tag}/us` })
+          return Response.json({ data: { id: model.id, endpoints } })
+        }
+        if (url.pathname === "/api/v1/key") {
+          expect(headers.get("Authorization")).toBe("Bearer fixture-inference")
+          return Response.json({
+            data: { workspace_id: workspace, is_management_key: false, is_provisioning_key: false },
+          })
+        }
+        if (url.pathname === "/api/v1/private-endpoints") {
+          expect(headers.get("Authorization")).toBe("Bearer fixture-policy")
+          return Response.json({ data: [] })
+        }
+        if (url.pathname === "/api/v1/byok" || url.pathname === "/api/v1/routing/shadow-rules") {
+          expect(headers.get("Authorization")).toBe("Bearer fixture-policy")
+          expect(url.searchParams.get("workspace_id")).toBe(workspace)
+          const data = byok && url.pathname.endsWith("/byok") ? [{ id: "active", disabled: false }] : []
+          return Response.json({ data, total_count: data.length })
+        }
+        expect(url.pathname).toBe("/api/v1/chat/completions")
+        expect(headers.get("Authorization")).toBe("Bearer fixture-inference")
+        expect(init?.redirect).toBe("error")
+        if (!init || typeof init.body !== "string") throw new Error("Missing fixture request body")
+        const body = JSON.parse(init.body) as (typeof posted)[number]
+        posted.push(body)
+        if (body.model === flint && limitFlint)
+          return Response.json(
+            { error: { message: "No capacity" } },
+            {
+              status: 429,
+              headers: { "Retry-After": "60" },
+            },
+          )
+        return new Response(createChatStream("Fixture only"), { headers: { "Content-Type": "text/event-stream" } })
+      }) as typeof fetch
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const previous = { fetch: globalThis.fetch, key: process.env.OPENROUTER_FREE_MODE_POLICY_KEY }
+          globalThis.fetch = fetcher
+          process.env.OPENROUTER_FREE_MODE_POLICY_KEY = "fixture-policy"
+          return previous
+        }),
+        (previous) =>
+          Effect.sync(() => {
+            globalThis.fetch = previous.fetch
+            if (previous.key === undefined) delete process.env.OPENROUTER_FREE_MODE_POLICY_KEY
+            else process.env.OPENROUTER_FREE_MODE_POLICY_KEY = previous.key
+          }),
+      )
+      yield* Effect.acquireRelease(
+        Effect.promise(() => FreeModePreference.set(directory, true, [])),
+        () => Effect.promise(() => FreeModePreference.set(directory, false, [])),
+      )
+      let failedAuthReads = 0
+      const failedAuth = {
+        get: () => {
+          failedAuthReads++
+          return Effect.fail(new Auth.AuthError({ message: "Fixture auth read failed" }))
+        },
+        all: () => Effect.succeed({}),
+        set: () => Effect.void,
+        remove: () => Effect.void,
+      }
+      const withoutAuth = yield* FreeModeRuntime.ranked([]).pipe(Effect.provideService(Auth.Service, failedAuth))
+      expect(withoutAuth).toEqual([])
+      expect(failedAuthReads).toBe(1)
+      const blockedByAuth = yield* FreeModeRuntime.select([], manual).pipe(
+        Effect.provideService(Auth.Service, failedAuth),
+        Effect.exit,
+      )
+      expect(Exit.isFailure(blockedByAuth) && Cause.squash(blockedByAuth.cause)).toBeInstanceOf(FreeMode.NoRouteError)
+      expect(failedAuthReads).toBe(2)
+      expect(requests).toBe(0)
+      const run = () =>
+        LLM.Service.use((svc) =>
+          svc
+            .stream({
+              user,
+              sessionID,
+              model: manual,
+              agent,
+              system: [],
+              tools: {},
+              messages: [{ role: "user", content: "fixture" }],
+              onRoute: (model) =>
+                Effect.sync(() => {
+                  routed.push(model.id)
+                  limits.push(model.limit)
+                }),
+            })
+            .pipe(Stream.runCollect),
+        )
+      const first = yield* Effect.exit(run())
+      const failed = Exit.isFailure(first) || first.value.some((event) => event.type === "provider-error")
+      expect(failed).toBe(true)
+      expect(posted.map((body) => body.model)).toEqual([flint])
+      limitFlint = false
+      yield* run()
+      expect(posted.map((body) => body.model)).toEqual([flint, glm])
+      expect(routed).toEqual([flint, glm])
+      expect(limits).toEqual([{ context: 100000, output: 8000 }, { context: 100000, output: 8000 }])
+      expect(posted[1]?.provider).toEqual({
+        allow_fallbacks: false,
+        require_parameters: true,
+        only: ["decart/fp4"],
+        max_price: { prompt: 0, completion: 0, request: 0, image: 0 },
+      })
+      const blocked = () => Effect.gen(function* () {
+        const result = yield* Effect.exit(run())
+        expect(Exit.isFailure(result)).toBe(true)
+        expect(posted).toHaveLength(2)
+      })
+      for (const change of ["ambiguous", "too-short", "lower-than-advertised"] as const) {
+        alternative = change
+        yield* blocked()
+      }
+      alternative = undefined
+      byok = true
+      yield* blocked()
+    }),
+    {
+      config: {
+        enabled_providers: ["openrouter"],
+        provider: { openrouter: { options: { apiKey: "fixture-inference" } } },
+      },
+    },
+    10000,
+  )
   const vivgridFixture = { providerID: "vivgrid", modelID: "gemini-3.1-pro-preview" }
   it.instance(
     "sends temperature, tokens, and reasoning options for openai-compatible models",

@@ -5,7 +5,7 @@ import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
 import { Authorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
-import { WorkspaceRoutingMiddleware, WorkspaceRoutingQuery } from "../middleware/workspace-routing"
+import { WorkspaceRoutingMiddleware, WorkspaceRoutingQuery, WorkspaceRoutingQueryFields } from "../middleware/workspace-routing"
 import { described } from "./metadata"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 
@@ -31,6 +31,11 @@ export class ProviderAuthApiError extends Schema.ErrorClass<ProviderAuthApiError
   { httpApiStatus: 400 },
 ) {}
 
+export class FreeModeWriteError extends Schema.ErrorClass<FreeModeWriteError>("FreeModeWriteError")(
+  { message: Schema.String },
+  { httpApiStatus: 409 },
+) {}
+
 export const ProviderProbeInput = Schema.Struct({
   providerID: ProviderV2.ID,
   modelID: Schema.String,
@@ -38,6 +43,30 @@ export const ProviderProbeInput = Schema.Struct({
 export const ProviderProbeResult = Schema.Struct({
   outcome: Schema.Literals(["ok", "transient", "error"]),
   latencyMs: Schema.Number,
+})
+
+const TTFT = Schema.Struct({ latest: Schema.Finite, median: Schema.Finite, samples: Schema.Finite })
+const FreeModeStatus = Schema.Struct({
+  enabled: Schema.Boolean,
+  candidates: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      name: Schema.String,
+      ready: Schema.Boolean,
+      pinned: Schema.Boolean,
+      ttft: Schema.optional(TTFT),
+    }),
+  ),
+  automatic: Schema.optional(Schema.String),
+})
+export const FreeModeInput = Schema.Struct({
+  enabled: Schema.Boolean,
+  pins: Schema.Array(Schema.String),
+})
+export const TTFTQuery = Schema.Struct({
+  ...WorkspaceRoutingQueryFields,
+  providerID: ProviderV2.ID,
+  modelID: Schema.String,
 })
 
 export const ProviderApi = HttpApi.make("provider")
@@ -63,6 +92,22 @@ export const ProviderApi = HttpApi.make("provider")
             summary: "Get provider auth methods",
             description: "Retrieve available authentication methods for all AI providers.",
           }),
+        ),
+        HttpApiEndpoint.get("freeMode", `${root}/free-mode`, {
+          query: WorkspaceRoutingQuery,
+          success: FreeModeStatus,
+        }).annotateMerge(OpenApi.annotations({ identifier: "provider.free_mode", summary: "Get Free Mode status" })),
+        HttpApiEndpoint.put("setFreeMode", `${root}/free-mode`, {
+          query: WorkspaceRoutingQuery,
+          payload: FreeModeInput,
+          success: FreeModeStatus,
+          error: FreeModeWriteError,
+        }).annotateMerge(OpenApi.annotations({ identifier: "provider.set_free_mode", summary: "Set Free Mode" })),
+        HttpApiEndpoint.get("ttft", `${root}/ttft`, {
+          query: TTFTQuery,
+          success: Schema.NullOr(TTFT),
+        }).annotateMerge(
+          OpenApi.annotations({ identifier: "provider.ttft", summary: "Get recent local time to first token" }),
         ),
         HttpApiEndpoint.post("probe", `${root}/probe`, {
           query: WorkspaceRoutingQuery,
