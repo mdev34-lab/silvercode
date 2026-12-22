@@ -71,14 +71,16 @@ export function ModelPicker(props: {
     return fuzzysort.go(q, rows, { keys: ["title", "provider"] }).map((result) => result.obj)
   })
   const first = () => (props.freeMode || height() < 14 ? 6 : 7)
-  const capacity = () => Math.max(1, height() - 3 - first())
-  const index = () =>
+  const capacity = createMemo(() => Math.max(1, height() - 3 - first()))
+  const index = createMemo(() =>
     Math.max(
       0,
       visibleRows().findIndex((row) => row.key === selected()),
-    )
+    ),
+  )
   const active = () => visibleRows()[index()] ?? props.automatic
-  const effectiveStart = () => Math.min(start(), Math.max(0, visibleRows().length - capacity()))
+  const maxStart = () => Math.max(0, visibleRows().length - capacity())
+  const effectiveStart = () => Math.min(start(), maxStart())
   const windowRows = () => visibleRows().slice(effectiveStart(), effectiveStart() + capacity())
   const hasCounter = () => visibleRows().length > capacity()
   let search: InputRenderable | undefined
@@ -107,16 +109,25 @@ export function ModelPicker(props: {
     if (focus() === "search" && !view() && !unavailable()) search?.focus()
     else search?.blur()
   })
-  createEffect(() => {
-    const target = index()
+  // Keep keyboard selection in view without subscribing to the wheel's viewport offset.
+  createEffect(on([index, capacity], ([target]) => reveal(target)))
+
+  function reveal(target: number) {
     const offset = effectiveStart()
     if (target < offset) setStart(target)
     else if (target >= offset + capacity()) setStart(target - capacity() + 1)
-  })
+  }
 
   function move(delta: number) {
-    const item = visibleRows()[Math.max(0, Math.min(visibleRows().length - 1, index() + delta))]
-    if (item) setSelected(item.key)
+    const target = Math.max(0, Math.min(visibleRows().length - 1, index() + delta))
+    const item = visibleRows()[target]
+    if (!item) return
+    setSelected(item.key)
+    reveal(target)
+  }
+
+  function scroll(delta: number) {
+    setStart(Math.max(0, Math.min(maxStart(), effectiveStart() + delta)))
   }
 
   function chooseTab(value: number) {
@@ -309,8 +320,8 @@ export function ModelPicker(props: {
               flexShrink={1}
               overflow="hidden"
               onMouseScroll={(event) => {
-                if (event.scroll?.direction === "up") move(-1)
-                if (event.scroll?.direction === "down") move(1)
+                if (event.scroll?.direction === "up") scroll(-1)
+                if (event.scroll?.direction === "down") scroll(1)
               }}
             >
               <Show
@@ -359,7 +370,6 @@ export function ModelPicker(props: {
                         marginX={1}
                         paddingX={1}
                         backgroundColor={picked() ? theme.primary : undefined}
-                        onMouseMove={() => setSelected(row.key)}
                         onMouseUp={(event) => {
                           setSelected(row.key)
                           setFocus("list")
