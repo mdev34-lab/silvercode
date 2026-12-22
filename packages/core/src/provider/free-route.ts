@@ -2,9 +2,12 @@ export const freeAICoding = "auto/coding:free"
 export const kiloAutoFree = "kilo-auto/free"
 
 export function supportsPin(providerID: string, modelID: string) {
-  return providerID === "openrouter"
-    ? modelID.endsWith(":free")
-    : (providerID === "freeai" && modelID === freeAICoding) || (providerID === "kilo" && modelID === kiloAutoFree)
+  return (
+    providerID === "opencode" ||
+    (providerID === "openrouter"
+      ? modelID.endsWith(":free")
+      : (providerID === "freeai" && modelID === freeAICoding) || (providerID === "kilo" && modelID === kiloAutoFree))
+  )
 }
 
 export function key(providerID: string, modelID: string) {

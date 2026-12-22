@@ -32,6 +32,8 @@ test("requires exact API-labeled routes, explicit zeros and suitable coding limi
   ])
     expect(FreeModeGateways.match("kilo", { data: [model] })).toBeUndefined()
   expect(FreeModeGateways.match("kilo", { data: [kilo, kilo] })).toBeUndefined()
+  expect(FreeRoute.supportsPin("opencode", "big-pickle")).toBe(true)
+  expect(FreeRoute.pinned(["opencode:big-pickle"], "opencode", "big-pickle")).toBe(true)
 })
 
 test("routes with only the expected credential, locked targets, and no custom fallbacks", async () => {
