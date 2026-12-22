@@ -78,6 +78,8 @@ import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { FinishTool, readTermination } from "@/tool/finish"
 import PROMPT_REVIEW_LOOP from "./prompt/review-loop.txt"
 import { declaresFileWrites } from "@opencode-ai/core/review-loop"
+import { conversationalFinish, canEndWithText } from "./finish-policy"
+import SESSION_CONTINUITY from "./prompt/session-continuity.txt"
 
 // The todo scope contract is always sent. The Review Loop policy and non-fast
 // effort blocks wait until the session has written files; fast work guidance is
@@ -86,8 +88,6 @@ import { declaresFileWrites } from "@opencode-ai/core/review-loop"
 const REVIEW_LOOP_SPLIT = PROMPT_REVIEW_LOOP.indexOf("## Review Loop")
 const PROMPT_SCOPE_CONTRACT = PROMPT_REVIEW_LOOP.slice(0, REVIEW_LOOP_SPLIT).trimEnd()
 const PROMPT_REVIEW_POLICY = PROMPT_REVIEW_LOOP.slice(REVIEW_LOOP_SPLIT)
-import { conversationalFinish, canEndWithText } from "./finish-policy"
-import SESSION_CONTINUITY from "./prompt/session-continuity.txt"
 import FINISH_NUDGE from "./prompt/finish-nudge.txt"
 import { AgentEffort } from "@opencode-ai/schema/agent-effort"
 import REVIEW_STAGNATION_NUDGE from "./prompt/review-stagnation-nudge.txt"
