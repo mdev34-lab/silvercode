@@ -1,4 +1,5 @@
 import { SessionID, MessageID } from "./schema"
+import { isChatContinuation } from "@opencode-ai/schema/chat-continuation"
 import { RepetitionGuard } from "./llm/repetition-guard"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -215,6 +216,11 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         id: msg.info.id,
         role: "user",
         parts: [],
+      }
+      if (isChatContinuation(msg.parts)) {
+        // The provider receives a continuation cue, not the internal marker
+        // or the user's literal slash command. It is generated only on read.
+        userMessage.parts.push({ type: "text", text: "Continue from where you left off." })
       }
       for (const part of msg.parts) {
         // User message parts should never be empty

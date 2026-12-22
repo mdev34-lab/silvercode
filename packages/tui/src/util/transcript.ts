@@ -1,4 +1,5 @@
 import type { AssistantMessage, Part, Provider, UserMessage } from "@opencode-ai/sdk/v2"
+import { isChatContinuation } from "@opencode-ai/schema/chat-continuation"
 import { formatGenerationMetrics } from "./generation-metrics"
 import { Locale } from "./locale"
 import * as Model from "./model"
@@ -39,6 +40,7 @@ function formatMessages(
   providers: ReadonlyMap<string, Provider>,
 ): string {
   return messages
+    .filter((msg) => msg.info.role !== "user" || !isChatContinuation(msg.parts))
     .toSorted((a, b) => a.info.time.created - b.info.time.created || a.info.id.localeCompare(b.info.id))
     .map((msg) => `${formatMessage(msg.info, msg.parts, options, providers)}---\n\n`)
     .join("")

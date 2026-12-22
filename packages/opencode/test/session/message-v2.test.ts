@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { chatContinuationPart } from "@opencode-ai/schema/chat-continuation"
 import { APICallError } from "ai"
 import * as ProviderError from "../../src/provider/error"
 import { MessageV2 } from "../../src/session/message-v2"
@@ -113,6 +114,22 @@ function basePart(messageID: string, id: string) {
 }
 
 describe("session.message-v2.toModelMessage", () => {
+  test("renders a provider cue for stored chat continuation markers without altering ordinary text", async () => {
+    const input: SessionV1.WithParts[] = [
+      { info: userInfo("m-plain"), parts: [{ ...basePart("m-plain", "p1"), type: "text", text: "Ready." }] },
+      { info: userInfo("m-legacy"), parts: [{ ...basePart("m-legacy", "p2"), type: "text", text: "." }] },
+      { info: userInfo("m-command"), parts: [{ ...basePart("m-command", "p3"), ...chatContinuationPart("command") }] },
+      { info: userInfo("m-dot"), parts: [{ ...basePart("m-dot", "p4"), ...chatContinuationPart("dot") }] },
+    ]
+    expect(await MessageV2.toModelMessages(input, model)).toStrictEqual([
+      { role: "user", content: [{ type: "text", text: "Ready." }] },
+      { role: "user", content: [{ type: "text", text: "." }] },
+      { role: "user", content: [{ type: "text", text: "Continue from where you left off." }] },
+      { role: "user", content: [{ type: "text", text: "Continue from where you left off." }] },
+    ])
+    expect(input[2].parts[0]).toMatchObject({ text: "", synthetic: true, metadata: { source: "command" } })
+    expect(input[3].parts[0]).toMatchObject({ text: "", synthetic: true, metadata: { source: "dot" } })
+  })
   test("filters out messages with no parts", async () => {
     const input: SessionV1.WithParts[] = [
       {

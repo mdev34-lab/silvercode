@@ -23,6 +23,7 @@ import { useFrecency } from "../../prompt/frecency"
 import { useBindings, useCommandSlashes, useOpencodeModeStack } from "../../keymap"
 import { promptOffsetWidth, displayCharAt, mentionTriggerIndex } from "../../prompt/display"
 import type { FileSystemEntry } from "@opencode-ai/sdk/v2"
+import { parseChatContinuation } from "@opencode-ai/schema/chat-continuation"
 
 function removeLineRange(input: string) {
   const hashIndex = input.lastIndexOf("#")
@@ -75,6 +76,7 @@ export type AutocompleteOption = {
 export function Autocomplete(props: {
   value: string
   sessionID?: string
+  onContinue: () => void
   setPrompt: (input: (prompt: PromptInfo) => void) => void
   setExtmark: (partIndex: number, extmarkId: number) => void
   anchor: () => BoxRenderable
@@ -550,7 +552,14 @@ export function Autocomplete(props: {
     }
   }
 
-  function select() {
+  function select(preferExact = true) {
+    if (preferExact && store.visible === "/" && parseChatContinuation(props.input().plainText) === "command") {
+      // Exact aliases beat a fuzzy match (for example /c versus /connect).
+      // There is no need to dispatch through the command palette from here.
+      hide()
+      props.onContinue()
+      return
+    }
     const selected = options()[store.selected]
     if (!selected) return
     hide()
@@ -627,7 +636,7 @@ export function Autocomplete(props: {
             return
           }
 
-          select()
+          select(false)
         },
       },
     ],
@@ -762,7 +771,7 @@ export function Autocomplete(props: {
                 setStore("input", "mouse")
                 moveTo(index)
               }}
-              onMouseUp={() => select()}
+              onMouseUp={() => select(false)}
             >
               <text fg={index === store.selected ? selectedForeground(theme) : theme.text} flexShrink={0}>
                 {option().display}

@@ -46,6 +46,7 @@ import type {
   Message,
 } from "@opencode-ai/sdk/v2"
 import { ReviewReport } from "@opencode-ai/core/review-report"
+import { isChatContinuation } from "@opencode-ai/schema/chat-continuation"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
 import { webSearchProviderLabel } from "../../util/tool-display"
@@ -277,6 +278,7 @@ export function Session() {
       .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   })
   const messages = createMemo(() => sync.data.message[route.sessionID] ?? [])
+  const visibleUserMessage = (message: Message) => message.role === "user" && !isChatContinuation(sync.data.part[message.id])
   // The transcript is shared by every assistant row: discover its execution
   // boundaries once per reactive change, not once per rendered message.
   const reviewExecution = createMemo(() => createExecutionReviewIndex(messages(), sync.data.part))
@@ -826,7 +828,7 @@ export function Session() {
       run: async () => {
         const status = sync.data.session_status?.[route.sessionID]
         if (status?.type !== "idle") await sdk.client.session.abort({ sessionID: route.sessionID }).catch(() => {})
-        const message = messagesBeforeRevert().findLast((item) => item.role === "user")
+        const message = messagesBeforeRevert().findLast(visibleUserMessage)
         if (!message) return
         void sdk.client.session
           .revert({
@@ -864,7 +866,7 @@ export function Session() {
         dialog.clear()
         const messageID = session()?.revert?.messageID
         if (!messageID) return
-        const message = messages().find((x) => x.role === "user" && x.id > messageID)
+        const message = messages().find((x) => x.id > messageID && visibleUserMessage(x))
         if (!message) {
           void sdk.client.session.unrevert({
             sessionID: route.sessionID,
@@ -1402,7 +1404,7 @@ export function Session() {
     if (index === -1) return []
     return messages()
       .slice(index)
-      .filter((message) => message.role === "user")
+      .filter(visibleUserMessage)
   })
 
   const revert = createMemo(() => {
@@ -1565,7 +1567,7 @@ export function Session() {
                       >
                         <></>
                       </Match>
-                      <Match when={message.role === "user"}>
+                      <Match when={visibleUserMessage(message)}>
                         <UserMessageRow
                           index={index()}
                           onMouseUp={() => {
