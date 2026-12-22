@@ -177,29 +177,29 @@ const freeaiProvider = {
 
 function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error"> = {}, includeFreeAI = false) {
   let enabled = false
-  let catalog = true
+  let ready = true
   const events = createEventSource()
   const calls = createFetch((url, request) => {
     if (url.pathname === "/provider/free-mode") {
       if (request.method === "PUT" && request.body) enabled = JSON.parse(request.body).enabled === true
       return json({
         enabled,
-        automatic: enabled && catalog ? "auto/model:free" : undefined,
+        automatic: enabled && ready ? "auto/model:free" : undefined,
         candidates:
-          !enabled || !catalog
+          !enabled
             ? []
             : [
                 {
                   id: "auto/model:free",
                   name: "Auto Code",
-                  ready: true,
+                  ready,
                   pinned: false,
                   ttft: { latest: 2100, median: 2300, samples: 6 },
                 },
                 {
                   id: "inspect/model:free",
                   name: "Inspect Code",
-                  ready: true,
+                  ready,
                   pinned: false,
                   ttft: { latest: 1700, median: 1900, samples: 10 },
                 },
@@ -229,8 +229,8 @@ function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error">
     events,
     fetch: calls.fetch,
     requests: calls.requests,
-    hideCatalog: () => {
-      catalog = false
+    cooldownCatalog: () => {
+      ready = false
     },
   }
 }
@@ -240,7 +240,7 @@ type Harness = {
   dialog: ReturnType<typeof useDialog>
   local: ReturnType<typeof useLocal>
   dispose: () => Promise<void>
-  hideCatalog: () => void
+  cooldownCatalog: () => void
   modeMethods: () => string[]
 }
 
@@ -269,7 +269,7 @@ async function mountModelDialog(
       coupled: {},
     }),
   )
-  const { events, fetch, hideCatalog, requests } = createHarnessFetch(seed.probes, seed.includeFreeAI)
+  const { events, fetch, cooldownCatalog, requests } = createHarnessFetch(seed.probes, seed.includeFreeAI)
   const config = createTuiResolvedConfig({})
   let captured: Pick<Harness, "dialog" | "local"> | undefined
   let done!: () => void
@@ -359,7 +359,7 @@ async function mountModelDialog(
     app,
     dialog: captured.dialog,
     local: captured.local,
-    hideCatalog,
+    cooldownCatalog,
     modeMethods: () => requests.filter((request) => request.pathname === "/provider/free-mode").map((request) => request.method),
     async dispose() {
       app.renderer.destroy()
@@ -697,13 +697,15 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
     app.resize(48, 10)
     await wait("Esc Close")
     await save("48x10-auto")
-    harness.hideCatalog()
+    harness.cooldownCatalog()
     harness.dialog.clear()
     harness.dialog.replace(() => <DialogModel />)
     await wait("No free model available")
     await wait("No inference request sent")
     await save("48x10-empty")
     const lines = (await captureFrame(app)).split("\n")
+    expect(lines.join("\n")).not.toContain("Inspect Code")
+    expect(lines.join("\n")).not.toContain("Auto Code")
     const footer = lines.findIndex((line) => line.includes("Esc Close"))
     expect(footer).toBe(8)
     expect(lines[9]?.trim()).toBe("")

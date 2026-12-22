@@ -19,6 +19,7 @@ import { LLMClient, RequestExecutor } from "@opencode-ai/llm/route"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Provider } from "@/provider/provider"
 import { FreeModeRuntime } from "@/provider/free-mode-runtime"
+import { FreeMode } from "@/provider/free-mode"
 import { Auth } from "@/auth"
 import { ProviderTransform } from "@/provider/transform"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
@@ -923,15 +924,25 @@ describe("session.llm.stream", () => {
         Effect.promise(() => FreeModePreference.set(directory, true, [])),
         () => Effect.promise(() => FreeModePreference.set(directory, false, [])),
       )
-      const withoutAuth = yield* FreeModeRuntime.ranked([]).pipe(
-        Effect.provideService(Auth.Service, {
-          get: () => Effect.fail(new Auth.AuthError({ message: "Fixture auth read failed" })),
-          all: () => Effect.succeed({}),
-          set: () => Effect.void,
-          remove: () => Effect.void,
-        }),
-      )
+      let failedAuthReads = 0
+      const failedAuth = {
+        get: () => {
+          failedAuthReads++
+          return Effect.fail(new Auth.AuthError({ message: "Fixture auth read failed" }))
+        },
+        all: () => Effect.succeed({}),
+        set: () => Effect.void,
+        remove: () => Effect.void,
+      }
+      const withoutAuth = yield* FreeModeRuntime.ranked([]).pipe(Effect.provideService(Auth.Service, failedAuth))
       expect(withoutAuth).toEqual([])
+      expect(failedAuthReads).toBe(1)
+      const blockedByAuth = yield* FreeModeRuntime.select([], manual).pipe(
+        Effect.provideService(Auth.Service, failedAuth),
+        Effect.exit,
+      )
+      expect(Exit.isFailure(blockedByAuth) && Cause.squash(blockedByAuth.cause)).toBeInstanceOf(FreeMode.NoRouteError)
+      expect(failedAuthReads).toBe(2)
       expect(requests).toBe(0)
       const run = () =>
         LLM.Service.use((svc) =>

@@ -75,7 +75,14 @@ const officialAccount = Effect.gen(function* () {
   const policy = process.env.OPENROUTER_FREE_MODE_POLICY_KEY?.trim()
   if (!policy) return
   return { item, key: key.trim(), policy }
-}).pipe(Effect.catchTag("AuthError", () => Effect.succeed(undefined)))
+}).pipe(
+  // A failed credential read must not be treated as permission to fall back to a configured key.
+  Effect.catchTag("AuthError", () =>
+    Effect.logWarning("Could not read OpenRouter credentials for Free Mode; no routes available.").pipe(
+      Effect.as(undefined),
+    ),
+  ),
+)
 
 export function displayName(route: FreeMode.Route) {
   return names[route.id]
