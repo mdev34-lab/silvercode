@@ -242,7 +242,7 @@ describe("session layout states (#241)", () => {
           expectWholeWords(frame, ["Fix flaky scroll test", "Context", "29,723 tokens · 15% used"])
         }
         if (sizeName === "narrow" && state === "idle") {
-          expectWholeWords(frame, ["Fix flaky scroll test", "29.7K (15%)"])
+          expectWholeWords(frame, ["Fix flaky scroll test", "29.7K / 200K"])
           expect(frame).not.toContain("/tmp/opencode")
         }
       })
