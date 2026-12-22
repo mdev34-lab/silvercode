@@ -101,7 +101,7 @@ type GatewayEntry = {
 }
 type OpenCodeZenEntry = {
   provider: "opencode"
-  route: { id: string; name: string; context: number; output: number }
+  route: { id: string; name: string; context: number; output: number; catalogFree: true }
   item: Provider.Info
   baseURL: string
 }
@@ -151,7 +151,7 @@ function readOpenCodeZen(provider: Provider.Info | undefined): OpenCodeZenEntry[
     return [
       {
         provider: "opencode" as const,
-        route: { id: model.api.id, name: model.name, context, output },
+        route: { id: model.api.id, name: model.name, context, output, catalogFree: true },
         item: provider,
         baseURL: zenBaseURL,
       },
@@ -273,7 +273,12 @@ const rankCatalog = Effect.fn("FreeModeRuntime.rankCatalog")(function* (pins: st
         entry,
         observations,
         cooldownUntil: cooldown?.get(id),
-        pinned: FreeRoute.pinned(pins, entry.provider, entry.route.id),
+        pinned: FreeRoute.pinned(
+          pins,
+          entry.provider,
+          entry.route.id,
+          entry.provider === "opencode" ? entry.route.catalogFree : undefined,
+        ),
       })),
     )
   })
@@ -296,7 +301,15 @@ export const ranked = Effect.fn("FreeModeRuntime.ranked")(function* (pins: strin
 export const select = Effect.fn("FreeModeRuntime.select")(function* (pins: string[], requested: Provider.Model) {
   const directory = yield* InstanceState.directory
   const options = yield* rankCatalog(pins)
-  const preferred = FreeRoute.pinned(pins, requested.providerID, requested.id)
+  const requestedEntry = options.find(
+    (option) => option.route.entry.provider === requested.providerID && option.route.entry.route.id === requested.id,
+  )?.route.entry
+  const preferred = FreeRoute.pinned(
+    pins,
+    requested.providerID,
+    requested.id,
+    requestedEntry?.provider === "opencode" ? requestedEntry.route.catalogFree : undefined,
+  )
     ? FreeRoute.key(requested.providerID, requested.id)
     : undefined
   const chosen = options.find(

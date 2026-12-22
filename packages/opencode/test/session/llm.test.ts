@@ -1141,10 +1141,14 @@ describe("session.llm.stream", () => {
         [kilo, "kilo-auto/free"],
         [opencode, "big-pickle"],
       ])
+      const pinnedZen = yield* FreeModeRuntime.ranked(["opencode:big-pickle"]).pipe(withProviders)
+      expect(pinnedZen.find((item) => item.providerID === opencode && item.id === "big-pickle")?.pinned).toBe(true)
       const select = (pins: string[]) => FreeModeRuntime.select(pins, requested).pipe(withProviders)
       const a = yield* select(["freeai:auto/coding:free"])
       const b = yield* select(["kilo:kilo-auto/free"])
       const c = yield* select(["opencode:big-pickle"])
+      expect(c.model.providerID).toBe(opencode)
+      expect(c.model.id).toBe(ModelV2.ID.make("big-pickle"))
       const originalFreeAIForAuto = items[freeai]
       const originalKiloForAuto = items[kilo]
       items[freeai] = { ...originalFreeAIForAuto, models: {} }

@@ -128,6 +128,10 @@ const providersPayload = {
           providerID: "opencode",
           catalogFree: true,
         },
+        "gpt-5.5-pro": {
+          ...testModel({ id: "gpt-5.5-pro", name: "GPT-5.5 Pro", input: 1, output: 2, context: 200_000 }),
+          providerID: "opencode",
+        },
       },
     },
     {
@@ -252,6 +256,7 @@ type Harness = {
   dispose: () => Promise<void>
   cooldownCatalog: () => void
   modeMethods: () => string[]
+  modeBodies: () => string[]
 }
 
 async function mountModelDialog(
@@ -375,7 +380,12 @@ async function mountModelDialog(
     dialog: captured.dialog,
     local: captured.local,
     cooldownCatalog,
-    modeMethods: () => requests.filter((request) => request.pathname === "/provider/free-mode").map((request) => request.method),
+    modeMethods: () =>
+      requests.filter((request) => request.pathname === "/provider/free-mode").map((request) => request.method),
+    modeBodies: () =>
+      requests
+        .filter((request) => request.pathname === "/provider/free-mode" && request.method === "PUT")
+        .flatMap((request) => (request.body ? [request.body] : [])),
     async dispose() {
       app.renderer.destroy()
       await tmp[Symbol.asyncDispose]()
@@ -551,6 +561,33 @@ describe("model picker status cell", () => {
       }
       expect(rowOf(frame, "Seaglass Alpha")).toContain("● unknown Free")
       expect(rowOf(frame, "GPT-5.6 Luna")).not.toContain("Free")
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("pins only OpenCode models marked free in the provider catalog", async () => {
+    const harness = await mountModelDialog(88, 18, {
+      favorite: [
+        { providerID: "opencode", modelID: "seaglass-alpha" },
+        { providerID: "opencode", modelID: "gpt-5.5-pro" },
+      ],
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const rows = (
+        await waitFor(harness.app, () => {
+          const frame = harness.app.captureCharFrame()
+          return frame.includes("Free Mode off") ? frame : undefined
+        })
+      ).split("\n")
+      const toggle = rows.findIndex((line) => line.includes("Free Mode off"))
+      expect(toggle).toBeGreaterThanOrEqual(0)
+      await harness.app.mockMouse.click(rows[toggle]!.indexOf("Free Mode off") + 1, toggle)
+      await waitFor(harness.app, () => (harness.app.captureCharFrame().includes("Free Mode on") ? true : undefined))
+      const payload = JSON.parse(harness.modeBodies()[0]!) as { pins: string[] }
+      expect(payload.pins).toContain("opencode:seaglass-alpha")
+      expect(payload.pins).not.toContain("opencode:gpt-5.5-pro")
     } finally {
       await harness.dispose()
     }
