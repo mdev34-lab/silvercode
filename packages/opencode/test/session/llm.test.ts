@@ -24,6 +24,7 @@ import { Auth } from "@/auth"
 import { Config } from "@/config/config"
 import { ProviderTransform } from "@/provider/transform"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
+import { OpenCodeZen } from "@/provider/opencode-zen"
 
 import { testEffect } from "../lib/effect"
 import type { Agent } from "../../src/agent/agent"
@@ -1015,6 +1016,7 @@ describe("session.llm.stream", () => {
       const requested = yield* provider.getModel(ProviderV2.ID.openrouter, ModelV2.ID.make("inclusionai/ling-2.6-1t"))
       const freeai = ProviderV2.ID.make("freeai")
       const kilo = ProviderV2.ID.make("kilo")
+      const opencode = ProviderV2.ID.make("opencode")
       const effectiveModel = (id: string, providerID: ProviderV2.ID): Provider.Model => ({
         ...requested,
         id: ModelV2.ID.make(id),
@@ -1075,6 +1077,36 @@ describe("session.llm.stream", () => {
         },
         { preconnect() {} },
       )
+      const zenModel: Provider.Model = {
+        ...effectiveModel("big-pickle", opencode),
+        name: "Big Pickle",
+        catalogFree: true,
+        api: { id: "big-pickle", url: "https://opencode.ai/zen/v1", npm: "@ai-sdk/openai-compatible" },
+        cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+        limit: { context: 200000, input: 160000, output: 32000 },
+        capabilities: {
+          ...requested.capabilities,
+          toolcall: true,
+          input: { ...requested.capabilities.input, text: true },
+          output: { ...requested.capabilities.output, text: true },
+        },
+      }
+      const paidZenModel: Provider.Model = {
+        ...zenModel,
+        id: ModelV2.ID.make("gpt-5.5-pro"),
+        name: "GPT-5.5 Pro",
+        catalogFree: undefined,
+        api: { ...zenModel.api, id: "gpt-5.5-pro" },
+        cost: { input: 1, output: 1, cache: { read: 0, write: 0 } },
+      }
+      items[opencode] = {
+        id: opencode,
+        env: [],
+        name: "OpenCode",
+        source: "env",
+        options: { fetch: OpenCodeZen.createFetch({ free: new Set(["big-pickle"]), upstream: fetcher }) },
+        models: { "big-pickle": zenModel, "gpt-5.5-pro": paidZenModel },
+      }
       yield* Effect.acquireRelease(
         Effect.sync(() => {
           const prior = globalThis.fetch
@@ -1107,16 +1139,51 @@ describe("session.llm.stream", () => {
       expect(available.map((item) => [item.providerID, item.id])).toEqual([
         [freeai, "auto/coding:free"],
         [kilo, "kilo-auto/free"],
+        [opencode, "big-pickle"],
       ])
+      const pinnedZen = yield* FreeModeRuntime.ranked(["opencode:big-pickle"]).pipe(withProviders)
+      expect(pinnedZen.find((item) => item.providerID === opencode && item.id === "big-pickle")?.pinned).toBe(true)
       const select = (pins: string[]) => FreeModeRuntime.select(pins, requested).pipe(withProviders)
       const a = yield* select(["freeai:auto/coding:free"])
       const b = yield* select(["kilo:kilo-auto/free"])
+      const c = yield* select(["opencode:big-pickle"])
+      expect(c.model.providerID).toBe(opencode)
+      expect(c.model.id).toBe(ModelV2.ID.make("big-pickle"))
+      const originalFreeAIForAuto = items[freeai]
+      const originalKiloForAuto = items[kilo]
+      items[freeai] = { ...originalFreeAIForAuto, models: {} }
+      items[kilo] = { ...originalKiloForAuto, models: {} }
+      const automatic = yield* FreeModeRuntime.select([], requested).pipe(withProviders)
+      expect(automatic.model.providerID).toBe(opencode)
+      expect(automatic.model.id).toBe(ModelV2.ID.make("big-pickle"))
+      items[freeai] = originalFreeAIForAuto
+      items[kilo] = originalKiloForAuto
+      const zenSession = "ses_00000000-0000-4000-8000-000000000000"
+      const zenRequest = "msg_fixture_request"
       const send = (selected: typeof a) =>
-        Effect.tryPromise(() => streamText({ model: selected.language, prompt: "Fixture only", maxRetries: 0 }).text)
-      for (const item of [a, b]) {
+        Effect.tryPromise(
+          () =>
+            streamText({
+              model: selected.language,
+              prompt: "Fixture only",
+              maxRetries: 0,
+              headers:
+                selected.model.providerID === opencode
+                  ? {
+                      "x-opencode-project": "prj_fixture",
+                      "x-opencode-session": zenSession,
+                      "x-opencode-request": zenRequest,
+                      "x-opencode-client": "cli",
+                    }
+                  : undefined,
+            }).text,
+        )
+      for (const item of [a, b, c]) {
         const prior = requests.length
         expect(yield* send(item)).toBe("Fixture only")
-        expect(requests.slice(prior).map((request) => request.method)).toEqual(["GET", "POST"])
+        expect(requests.slice(prior).map((request) => request.method)).toEqual(
+          item.model.providerID === opencode ? ["POST"] : ["GET", "POST"],
+        )
       }
       const posts = requests.filter((request) => request.method === "POST")
       expect(
@@ -1128,7 +1195,15 @@ describe("session.llm.stream", () => {
       ).toEqual([
         ["https://www.freeai.com/api/v1/chat/completions", "Bearer fixture-freeai", null],
         ["https://ai-gateway.kilo.ai/api/v1/chat/completions", null, null],
+        ["https://opencode.ai/zen/v1/chat/completions", "Bearer public", null],
       ])
+      const zenPost = posts[2]!
+      expect(zenPost.headers.get("x-opencode-project")).toBe("prj_fixture")
+      expect(zenPost.headers.get("x-opencode-session")).toBe(zenSession)
+      expect(zenPost.headers.get("x-opencode-session-id")).toBe(zenSession)
+      expect(zenPost.headers.get("x-opencode-request")).toBe(zenRequest)
+      expect(zenPost.headers.get("x-opencode-client")).toBe("cli")
+      expect(yield* Effect.promise(() => zenPost.clone().json())).toMatchObject({ model: "big-pickle", stream: true })
       expect(yield* Effect.promise(() => posts[0]!.json())).toMatchObject({ model: "auto/coding:free" })
       const kiloBody = yield* Effect.promise(() => posts[1]!.json())
       expect(kiloBody).toMatchObject({ model: "kilo-auto/free" })
@@ -1148,21 +1223,32 @@ describe("session.llm.stream", () => {
       })
       const originalFreeAI = items[freeai]
       const originalKilo = items[kilo]
+      const originalOpenCode = items[opencode]
       // Emulate the actual effective Provider.list filtering, which keeps a
       // provider when a different model remains. The fixture catalogs still
       // advertise both free routes and must not override the local selection.
       items[freeai] = { ...originalFreeAI, models: { "auto/chat:free": effectiveModel("auto/chat:free", freeai) } }
       items[kilo] = { ...originalKilo, models: { "kilo-auto/small": effectiveModel("kilo-auto/small", kilo) } }
+      items[opencode] = { ...originalOpenCode, models: {} }
       const countBeforePolicy = requests.length
       expect(yield* FreeModeRuntime.ranked([]).pipe(withProviders)).toEqual([])
       expect(Exit.isFailure(yield* Effect.exit(select([])))).toBe(true)
       expect(requests).toHaveLength(countBeforePolicy)
       // A client can hold a previously selected SDK instance across a reload.
       // The remote catalog is still free; the final local policy must veto it.
-      for (const item of [a, b]) expect(Exit.isFailure(yield* Effect.exit(send(item)))).toBe(true)
+      for (const item of [a, b, c]) expect(Exit.isFailure(yield* Effect.exit(send(item)))).toBe(true)
       expect(requests.slice(countBeforePolicy).map((request) => request.method)).toEqual(["GET", "GET"])
       items[freeai] = originalFreeAI
       items[kilo] = originalKilo
+      items[opencode] = originalOpenCode
+      const countBeforeZenConfig = requests.length
+      items[opencode] = {
+        ...originalOpenCode,
+        options: { ...originalOpenCode.options, baseURL: "https://example.invalid" },
+      }
+      expect(Exit.isFailure(yield* Effect.exit(send(c)))).toBe(true)
+      expect(requests).toHaveLength(countBeforeZenConfig)
+      items[opencode] = originalOpenCode
       free = false
       expect((yield* select([])).model.providerID).toBe(kilo)
       const unavailablePin = yield* FreeModeRuntime.select(["freeai:auto/coding:free"], a.model).pipe(
@@ -1172,8 +1258,11 @@ describe("session.llm.stream", () => {
       expect(Exit.isFailure(unavailablePin)).toBe(true)
       kiloFree = false
       for (const item of [a, b]) expect(Exit.isFailure(yield* Effect.exit(send(item)))).toBe(true)
-      expect(requests.filter((request) => request.method === "POST")).toHaveLength(3)
-      expect(yield* FreeModeRuntime.ranked([]).pipe(withProviders)).toEqual([])
+      expect(yield* send(c)).toBe("Fixture only")
+      expect(requests.filter((request) => request.method === "POST")).toHaveLength(5)
+      expect((yield* FreeModeRuntime.ranked([]).pipe(withProviders)).map((item) => [item.providerID, item.id])).toEqual(
+        [[opencode, "big-pickle"]],
+      )
     }),
     {
       config: {
