@@ -324,6 +324,42 @@ test("recall drain reuses candidates, filters against the current view, and inva
   expect(searches).toBe(5)
 })
 
+test("recall drain discards hybrid results invalidated while awaiting and retries lexically once", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "silver-recall-drain-race-"))
+  disposers.push(() => rmSync(dir, { recursive: true, force: true }))
+  const filename = path.join(dir, "memory.db")
+  const db = open(filename)
+  const writer = open(filename)
+  const drain = new RecallDrain()
+  const input = { ...task("a", "new", "Revise indentação"), root: "root-race" }
+  const old = db.save("a", note("old", { content: "Use espaços para indentação antiga." }))
+  let calls = 0
+  let finish!: (records: ReturnType<Store["search"]>) => void
+  const pending = new Promise<ReturnType<Store["search"]>>((resolve) => {
+    finish = resolve
+  })
+  const prepared = drain.prepare(db, input, async () => {
+    calls++
+    return pending
+  })
+
+  writer.archive("a", old.id, source("archive old"))
+  const successor = writer.save(
+    "a",
+    note("successor", {
+      topic: "indentação successor",
+      content: "Use tabs para indentação no sucessor.",
+    }),
+  )
+  finish([old])
+
+  const memory = await prepared
+  expect(memory?.ids).toEqual([successor.id])
+  expect(memory?.text).toContain("Use tabs para indentação no sucessor.")
+  expect(memory?.text).not.toContain("Use espaços para indentação antiga.")
+  expect(calls).toBe(1)
+})
+
 test("usage writes only newly included IDs and retries a failed write", () => {
   const drain = new RecallDrain()
   const store = open()

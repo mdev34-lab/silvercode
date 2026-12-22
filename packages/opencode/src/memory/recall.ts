@@ -28,8 +28,22 @@ export class RecallDrain {
     if (cached?.store === store && cached.key === key && cached.version === version) {
       value = cached.value
     } else {
-      value = candidates(store, input, await findRelated(store, input))
-      if (store.recallVersion() === version) this.#cached = { store, key, version, value }
+      const related = await findRelated(store, input)
+      if (store.recallVersion() === version) {
+        value = candidates(store, input, related)
+        if (store.recallVersion() === version) this.#cached = { store, key, version, value }
+      } else {
+        // The hybrid result may describe records that changed while inference was
+        // pending. Discard it and take one fresh lexical-only snapshot instead.
+        const fallbackVersion = store.recallVersion()
+        value = candidates(
+          store,
+          input,
+          store.search(input.project, input.task, { confirmed: true, excludeSession: input.session }),
+        )
+        if (store.recallVersion() !== fallbackVersion) return undefined
+        this.#cached = { store, key, version: fallbackVersion, value }
+      }
     }
     return render(value, input.visible)
   }
