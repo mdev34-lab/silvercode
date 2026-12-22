@@ -45,7 +45,7 @@ export const ProviderProbeResult = Schema.Struct({
   latencyMs: Schema.Number,
 })
 
-const TTFT = Schema.Struct({ latest: Schema.Number, median: Schema.Number, samples: Schema.Number })
+const TTFT = Schema.Struct({ latest: Schema.Finite, median: Schema.Finite, samples: Schema.Finite })
 const FreeModeStatus = Schema.Struct({
   enabled: Schema.Boolean,
   candidates: Schema.Array(

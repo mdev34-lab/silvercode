@@ -122,7 +122,13 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
     })
 
     function summary(stats: ReturnType<typeof FreeModeRanking.summarize>) {
-      if (stats.latest !== undefined && stats.median !== undefined) {
+      if (
+        stats.latest !== undefined &&
+        Number.isFinite(stats.latest) &&
+        stats.median !== undefined &&
+        Number.isFinite(stats.median) &&
+        Number.isFinite(stats.samples)
+      ) {
         return { latest: stats.latest, median: stats.median, samples: stats.samples }
       }
     }

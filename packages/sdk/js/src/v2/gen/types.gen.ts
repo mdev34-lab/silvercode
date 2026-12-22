@@ -9531,9 +9531,9 @@ export type ProviderFreeModeResponses = {
       ready: boolean
       pinned: boolean
       ttft?: {
-        latest: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
-        median: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
-        samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        latest: number
+        median: number
+        samples: number
       }
     }>
     automatic?: string
@@ -9580,9 +9580,9 @@ export type ProviderSetFreeModeResponses = {
       ready: boolean
       pinned: boolean
       ttft?: {
-        latest: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
-        median: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
-        samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        latest: number
+        median: number
+        samples: number
       }
     }>
     automatic?: string
@@ -9617,9 +9617,9 @@ export type ProviderTtftResponses = {
    * Success
    */
   200: {
-    latest: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
-    median: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
-    samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    latest: number
+    median: number
+    samples: number
   }
 }
 
