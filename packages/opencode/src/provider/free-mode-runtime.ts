@@ -43,11 +43,19 @@ export const set = Effect.fn("FreeModeRuntime.set")(function* (enabled: boolean,
   })
 })
 
-export const manualLease = Effect.fn("FreeModeRuntime.manualLease")(function* () {
+export const manualLease = Effect.fn("FreeModeRuntime.manualLease")(function* (cancel?: () => void) {
   const directory = yield* InstanceState.directory
   return yield* Effect.acquireRelease(
     Effect.try({ try: () => FreeModePreference.enterManual(directory), catch: (error) => error }),
-    (release) => Effect.sync(() => release?.()),
+    (release) =>
+      Effect.sync(() => {
+        if (!release) return
+        try {
+          cancel?.()
+        } finally {
+          release()
+        }
+      }),
   )
 })
 

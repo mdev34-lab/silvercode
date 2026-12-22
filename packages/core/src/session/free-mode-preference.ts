@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs"
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { readFile, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
+import os from "node:os"
 import { randomUUID } from "node:crypto"
 import { Global } from "../global"
 import { Hash } from "../util/hash"
@@ -40,61 +41,89 @@ function parse(data: string) {
   return { enabled: value.enabled, pins: value.pins as string[] }
 }
 
-const manual = new Map<string, number>()
-const changing = new Set<string>()
+const host = Hash.sha256(os.hostname())
+const marker = /^(manual|change)\.([a-f0-9]{64})\.([1-9][0-9]*)\.([a-f0-9-]{36})$/
+type Kind = "manual" | "change"
 
-export class Busy extends Error {
-  constructor() {
-    super("Wait for active model requests to finish before enabling Free Mode.")
+function claim(target: string, kind: Kind) {
+  const directory = `${target}.leases`
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  const name = `${kind}.${host}.${process.pid}.${randomUUID()}`
+  const file = path.join(directory, name)
+  writeFileSync(file, "", { flag: "wx", mode: 0o600 })
+  return { directory, name, release: () => rmSync(file, { force: true }) }
+}
+
+function goneOnThisHost(fingerprint: string, pid: number) {
+  if (fingerprint !== host || !Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "ESRCH"
   }
 }
 
-// A manual generation can dispatch more than once (native retries, SDK tool
-// follow-ups). Keep the lease until its stream closes, not just until headers.
+function conflicts(lease: ReturnType<typeof claim>, kinds: readonly Kind[]) {
+  for (const name of readdirSync(lease.directory)) {
+    if (name === lease.name) continue
+    const record = marker.exec(name)
+    if (!record) return true
+    if (!kinds.includes(record[1] as Kind)) continue
+    // Tokens are never reused, so cleanup cannot delete a new owner's lease.
+    // No time-based expiry: a paused or slow process is still alive.
+    if (!goneOnThisHost(record[2]!, Number(record[3]))) return true
+    rmSync(path.join(lease.directory, name), { force: true })
+  }
+  return false
+}
+
+export class Busy extends Error {
+  constructor() {
+    super("Wait for active model requests or a Free Mode change to finish before retrying.")
+  }
+}
+
+function current(target: string) {
+  try {
+    return parse(readFileSync(target, "utf8"))
+  } catch (error) {
+    return missing(error)
+  }
+}
+
+// Publish intent before checking the other side. If a writer scans before a
+// new reader publishes, the reader either sees the writer's marker or reads
+// the committed setting after the marker is removed. Never reverse the reader's
+// marker and settings checks. Readers may hold concurrent full-stream leases.
 export function enterManual(directory: string, home?: string): (() => void) | undefined {
   const target = filename(directory, home)
-  if (changing.has(target)) return
-  manual.set(target, (manual.get(target) ?? 0) + 1)
-  let released = false
-  const release = () => {
-    if (released) return
-    released = true
-    const count = manual.get(target) ?? 0
-    if (count <= 1) manual.delete(target)
-    else manual.set(target, count - 1)
-  }
+  const lease = claim(target, "manual")
   try {
-    // This tiny inherited setting is read at stream entry. Avoid adding an
-    // asynchronous scheduling boundary before an already-admitted v2 turn.
-    const state = (() => {
-      try {
-        return parse(readFileSync(target, "utf8"))
-      } catch (error) {
-        return missing(error)
-      }
-    })()
-    if (!state.enabled) return release
-    release()
+    if (!conflicts(lease, ["change"]) && !current(target).enabled) return lease.release
   } catch (error) {
-    release()
+    lease.release()
     throw error
   }
+  lease.release()
 }
 
 export async function set(directory: string, enabled: boolean, pins: string[], home?: string) {
   const target = filename(directory, home)
-  if (changing.has(target) || (enabled && manual.has(target))) throw new Busy()
-  changing.add(target)
+  const lease = claim(target, "change")
   const temp = `${target}.${randomUUID()}.tmp`
   try {
-    await mkdir(path.dirname(target), { recursive: true })
-    await writeFile(temp, JSON.stringify({ enabled, pins: [...new Set(pins)].slice(0, 100) }), { mode: 0o600 })
+    if (conflicts(lease, enabled ? ["change", "manual"] : ["change"])) throw new Busy()
+    await writeFile(temp, JSON.stringify({ enabled, pins: [...new Set(pins)].slice(0, 100) }), {
+      flag: "wx",
+      mode: 0o600,
+    })
     await rename(temp, target)
   } finally {
     try {
       await rm(temp, { force: true })
     } finally {
-      changing.delete(target)
+      lease.release()
     }
   }
 }

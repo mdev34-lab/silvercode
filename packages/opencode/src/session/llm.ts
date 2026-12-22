@@ -329,7 +329,7 @@ const live: Layer.Layer<
     const catalog = yield* ToolCatalog.Service
     const database = yield* Database.Service
 
-    const run = Effect.fn("LLM.run")(function* (request: StreamRequest) {
+    const run = Effect.fn("LLM.run")(function* (request: StreamRequest, cancel: () => void) {
       const mode = yield* FreeModeRuntime.settings
       const free = mode.enabled
         ? yield* FreeModeRuntime.select(mode.pins, request.model).pipe(
@@ -338,7 +338,7 @@ const live: Layer.Layer<
             Effect.provideService(Auth.Service, auth),
           )
         : undefined
-      if (!mode.enabled && !(yield* FreeModeRuntime.manualLease()))
+      if (!mode.enabled && !(yield* FreeModeRuntime.manualLease(cancel)))
         return yield* Effect.fail(new FreeMode.NoRouteError())
       const input = free ? { ...request, model: free.model } : request
       if (input.onRoute) yield* input.onRoute(input.model)
@@ -707,7 +707,7 @@ const live: Layer.Layer<
               (ctrl) => Effect.sync(() => ctrl.abort()),
             )
 
-            const result = yield* run({ ...input, abort: ctrl.signal })
+            const result = yield* run({ ...input, abort: ctrl.signal }, () => ctrl.abort())
 
             // Adapter seam: both runtimes expose the same LLMEvent stream. Native
             // already returns one; AI SDK streams are converted here. Both are

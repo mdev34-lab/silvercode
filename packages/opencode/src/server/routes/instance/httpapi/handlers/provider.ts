@@ -179,12 +179,19 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
       const started = Date.now()
       const outcome = yield* Effect.scoped(
         Effect.gen(function* () {
-          if (!(yield* FreeModeRuntime.manualLease())) return "unavailable" as const
+          const controller = new AbortController()
+          if (!(yield* FreeModeRuntime.manualLease(() => controller.abort()))) return "unavailable" as const
           const model = yield* provider.getModel(ctx.payload.providerID, ModelV2.ID.make(ctx.payload.modelID))
           const language = yield* provider.getLanguage(model)
           yield* Effect.tryPromise({
             try: (signal) =>
-              generateText({ model: language, prompt: "ok", maxOutputTokens: 16, maxRetries: 0, abortSignal: signal }),
+              generateText({
+                model: language,
+                prompt: "ok",
+                maxOutputTokens: 16,
+                maxRetries: 0,
+                abortSignal: AbortSignal.any([signal, controller.signal]),
+              }),
             catch: (error) => error,
           }).pipe(Effect.timeout("20 seconds"))
           return "ok" as const

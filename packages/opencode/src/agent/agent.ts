@@ -470,7 +470,10 @@ const layer = Layer.effect(
         description: string
         model?: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
       }) {
-        const release = yield* FreeModeRuntime.manualLease().pipe(Effect.orElseSucceed(() => undefined))
+        const controller = new AbortController()
+        const release = yield* FreeModeRuntime.manualLease(() => controller.abort()).pipe(
+          Effect.orElseSucceed(() => undefined),
+        )
         if (!release)
           return yield* Effect.fail(
             new FreeMode.NoRouteError("Agent generation is unavailable with Free Mode on. No inference request sent."),
@@ -500,6 +503,7 @@ const layer = Layer.effect(
             },
           },
           temperature: 0.3,
+          abortSignal: controller.signal,
           messages: [
             ...(isOpenaiOauth
               ? []
