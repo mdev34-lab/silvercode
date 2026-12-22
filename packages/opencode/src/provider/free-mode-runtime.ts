@@ -75,7 +75,7 @@ const officialAccount = Effect.gen(function* () {
   const policy = process.env.OPENROUTER_FREE_MODE_POLICY_KEY?.trim()
   if (!policy) return
   return { item, key: key.trim(), policy }
-})
+}).pipe(Effect.catchTag("AuthError", () => Effect.succeed(undefined)))
 
 export function displayName(route: FreeMode.Route) {
   return names[route.id]
@@ -153,53 +153,52 @@ export const select = Effect.fn("FreeModeRuntime.select")(function* (pins: strin
   if (!chosen) return yield* Effect.fail(new FreeMode.NoRouteError())
   const route = chosen.route.route
   const model = normalized(route)
+  const guardedFetch: typeof fetch = Object.assign(
+    async (...[url, init]: Parameters<typeof fetch>) => {
+      const target = url instanceof Request ? url.url : url.toString()
+      if (target !== FreeMode.completionURL() || init?.method !== "POST" || typeof init.body !== "string")
+        throw new FreeMode.NoRouteError()
+      const currentCatalog = (await source()).find((candidate) => candidate.id === route.id)
+      if (!currentCatalog) throw new FreeMode.NoRouteError()
+      const signal = init.signal ?? undefined
+      if (!(await FreeMode.verifyAccount(account.key, account.policy, fetch, signal))) throw new FreeMode.NoRouteError()
+      // `only` is not an atomic endpoint pin. Check the authenticated live
+      // list, not just our cached public catalog, immediately before dispatch.
+      const live = await FreeMode.verifyEndpoint(currentCatalog, fetch, account.key, signal)
+      if (
+        !live ||
+        live.context < model.limit.context ||
+        live.output < model.limit.output ||
+        (cooldowns.get(directory)?.get(route.id) ?? 0) > Date.now()
+      )
+        throw new FreeMode.NoRouteError()
+      const body = FreeMode.safeBody(JSON.parse(init.body), live)
+      // Rebuild headers rather than trusting an optional paid-route/auth override
+      // from provider configuration, plugin hooks or SDK middleware.
+      const response = await fetch(target, {
+        method: "POST",
+        redirect: "error",
+        body,
+        signal: init.signal,
+        headers: { Authorization: `Bearer ${account.key}`, "Content-Type": "application/json" },
+      })
+      if (response.status === 429 || response.status >= 500) {
+        const prior = cooldowns.get(directory) ?? new Map<string, number>()
+        const seconds = Number(response.headers.get("retry-after"))
+        prior.set(
+          route.id,
+          Date.now() + (Number.isFinite(seconds) && seconds > 0 ? Math.min(300, seconds) * 1000 : 15_000),
+        )
+        cooldowns.set(directory, prior)
+      }
+      return response
+    },
+    // Bun includes preconnect in the fetch type. Do not expose a network path outside the guard.
+    { preconnect() {} },
+  )
   const sdk = yield* Effect.promise(() => import("@ai-sdk/openai-compatible"))
   const language = sdk
-    .createOpenAICompatible({
-      name: providerID,
-      baseURL: endpoint,
-      apiKey: account.key,
-      fetch: async (url, init) => {
-        const target = url instanceof Request ? url.url : url.toString()
-        if (target !== FreeMode.completionURL() || init?.method !== "POST" || typeof init.body !== "string")
-          throw new FreeMode.NoRouteError()
-        const currentCatalog = (await source()).find((candidate) => candidate.id === route.id)
-        if (!currentCatalog) throw new FreeMode.NoRouteError()
-        const signal = init.signal ?? undefined
-        if (!(await FreeMode.verifyAccount(account.key, account.policy, fetch, signal)))
-          throw new FreeMode.NoRouteError()
-        // `only` is not an atomic endpoint pin. Check the authenticated live
-        // list, not just our cached public catalog, immediately before dispatch.
-        const live = await FreeMode.verifyEndpoint(currentCatalog, fetch, account.key, signal)
-        if (
-          !live ||
-          live.context < model.limit.context ||
-          live.output < model.limit.output ||
-          (cooldowns.get(directory)?.get(route.id) ?? 0) > Date.now()
-        )
-          throw new FreeMode.NoRouteError()
-        const body = FreeMode.safeBody(JSON.parse(init.body), live)
-        // Rebuild headers rather than trusting an optional paid-route/auth override
-        // from provider configuration, plugin hooks or SDK middleware.
-        const response = await fetch(target, {
-          method: "POST",
-          redirect: "error",
-          body,
-          signal: init.signal,
-          headers: { Authorization: `Bearer ${account.key}`, "Content-Type": "application/json" },
-        })
-        if (response.status === 429 || response.status >= 500) {
-          const prior = cooldowns.get(directory) ?? new Map<string, number>()
-          const seconds = Number(response.headers.get("retry-after"))
-          prior.set(
-            route.id,
-            Date.now() + (Number.isFinite(seconds) && seconds > 0 ? Math.min(300, seconds) * 1000 : 15_000),
-          )
-          cooldowns.set(directory, prior)
-        }
-        return response
-      },
-    })
+    .createOpenAICompatible({ name: providerID, baseURL: endpoint, apiKey: account.key, fetch: guardedFetch })
     .languageModel(route.id)
   return { model, language, provider: { ...account.item, options: {} } }
 })

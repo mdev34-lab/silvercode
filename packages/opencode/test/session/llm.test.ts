@@ -18,6 +18,8 @@ import { LLM } from "../../src/session/llm"
 import { LLMClient, RequestExecutor } from "@opencode-ai/llm/route"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Provider } from "@/provider/provider"
+import { FreeModeRuntime } from "@/provider/free-mode-runtime"
+import { Auth } from "@/auth"
 import { ProviderTransform } from "@/provider/transform"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 
@@ -825,6 +827,7 @@ describe("session.llm.stream", () => {
       ).flat()
       yield* db.insert(MessageTable).values(rows).run()
       const workspace = "00000000-1234-1234-1234-000000000000"
+      let requests = 0
       const posted: { model: string; provider: unknown }[] = []
       const routed: string[] = []
       const limits: Provider.Model["limit"][] = []
@@ -841,6 +844,7 @@ describe("session.llm.stream", () => {
         pricing: price,
       }))
       const fetcher = (async (request: RequestInfo | URL, init?: RequestInit) => {
+        requests++
         const url = new URL(request instanceof Request ? request.url : request.toString())
         if (url.origin !== "https://openrouter.ai") throw new Error("Unexpected network call from fixture")
         const headers = new Headers(init?.headers)
@@ -918,6 +922,16 @@ describe("session.llm.stream", () => {
         Effect.promise(() => FreeModePreference.set(directory, true, [])),
         () => Effect.promise(() => FreeModePreference.set(directory, false, [])),
       )
+      const withoutAuth = yield* FreeModeRuntime.ranked([]).pipe(
+        Effect.provideService(Auth.Service, {
+          get: () => Effect.fail(new Auth.AuthError({ message: "Fixture auth read failed" })),
+          all: () => Effect.succeed({}),
+          set: () => Effect.void,
+          remove: () => Effect.void,
+        }),
+      )
+      expect(withoutAuth).toEqual([])
+      expect(requests).toBe(0)
       const run = () =>
         LLM.Service.use((svc) =>
           svc
@@ -938,9 +952,8 @@ describe("session.llm.stream", () => {
             .pipe(Stream.runCollect),
         )
       const first = yield* Effect.exit(run())
-      expect(
-        Exit.isFailure(first) || (Exit.isSuccess(first) && first.value.some((event) => event.type === "error")),
-      ).toBe(true)
+      const failed = Exit.isFailure(first) || first.value.some((event) => event.type === "provider-error")
+      expect(failed).toBe(true)
       expect(posted.map((body) => body.model)).toEqual([flint])
       limitFlint = false
       yield* run()
