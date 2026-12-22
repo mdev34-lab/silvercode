@@ -556,7 +556,7 @@ export function Autocomplete(props: {
     if (preferExact && store.visible === "/" && parseChatContinuation(props.input().plainText) === "command") {
       // Exact aliases beat a fuzzy match (for example /c versus /connect).
       // There is no need to dispatch through the command palette from here.
-      hide()
+      hide(false)
       props.onContinue()
       return
     }
@@ -656,9 +656,9 @@ export function Autocomplete(props: {
     })
   }
 
-  function hide() {
+  function hide(editPrompt = true) {
     const text = props.input().plainText
-    if (store.visible === "/" && !text.endsWith(" ") && text.startsWith("/")) {
+    if (editPrompt && store.visible === "/" && !text.endsWith(" ") && text.startsWith("/")) {
       const cursor = props.input().logicalCursor
       props.input().deleteRange(0, 0, cursor.row, cursor.col)
       // Sync the prompt store immediately since onContentChange is async

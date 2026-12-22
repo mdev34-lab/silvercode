@@ -1979,9 +1979,9 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
     ),
   )
 
-  // Synthetic user messages (background deliveries and finish retries) resume
-  // the same request. Anchor elapsed time to the latest real request at or
-  // before this message's parent, not a later user turn in the transcript.
+  // Explicit chat continuations start a new timed request even though their
+  // marker is hidden. Background deliveries and finish retries keep the same
+  // start time as the user request they resume.
   const requestStart = createMemo(() => {
     const rows = messages()
     const parent = rows.findIndex((message) => message.id === props.message.parentID)
@@ -1992,6 +1992,7 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
       const parts = sync.data.part[message.id]
       // Missing parts cannot establish whether this is a real request.
       if (!parts) return undefined
+      if (isChatContinuation(parts)) return message.time.created
       if (parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic && !part.ignored)))
         return message.time.created
       // Only known synthetic continuations may be crossed. Empty, ignored

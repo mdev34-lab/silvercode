@@ -1906,13 +1906,7 @@ export function Prompt(props: PromptProps) {
       </box>
       <Autocomplete
         sessionID={props.sessionID}
-        onContinue={() => {
-          if (store.prompt.parts.length) {
-            toast.show({ message: "/continue takes no arguments or attachments.", variant: "error" })
-            return
-          }
-          void submit(true)
-        }}
+        onContinue={() => void submit()}
         ref={(r) => {
           setAuto(() => r)
         }}

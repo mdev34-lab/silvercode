@@ -52,10 +52,19 @@ test("submits aliases and periods as continuation events but does not change ord
   await waitFor(harness.app, () => harness.app.captureCharFrame().includes("Original request.") || undefined)
   const pending = () =>
     harness.requests.filter((r) => r.method === "POST" && r.pathname === `/session/${sessionID}/message`)
-  for (const [index, text] of ["/continue", "/c", "/cont", ".", "Done.", "..."].entries()) {
-    // Typed aliases exercise the slash autocomplete, not direct dispatch.
+  const inputs = [
+    { text: "/continue", left: 4 },
+    { text: "/c" },
+    { text: "/cont " },
+    { text: "." },
+    { text: "Done." },
+    { text: "..." },
+  ]
+  for (const [index, { text, left = 0 }] of inputs.entries()) {
+    // Typed aliases exercise slash autocomplete, including an Enter with the cursor mid-command.
     await harness.app.mockInput.typeText(text)
     await captureFrame(harness.app)
+    for (let press = 0; press < left; press++) harness.app.mockInput.pressArrow("left")
     harness.app.mockInput.pressEnter()
     await waitFor(harness.app, () => pending().length === index + 1 || undefined, undefined, `missing: ${text}`)
     await captureFrame(harness.app)
@@ -75,8 +84,12 @@ test("submits aliases and periods as continuation events but does not change ord
 test("reopening a session keeps the output and skips continuation records in the rendered transcript", async () => {
   const session = sessionInfo(sessionID)
   const user = userMessage("msg_000_user", sessionID)
-  const marker = userMessage("msg_001_continue", sessionID)
-  const reply = assistantMessage("msg_002_reply", sessionID, { parentID: marker.id, finish: "stop" })
+  const marker = userMessage("msg_001_continue", sessionID, { time: { created: user.time.created + 60_000 } })
+  const reply = assistantMessage("msg_002_reply", sessionID, {
+    parentID: marker.id,
+    finish: "stop",
+    time: { created: marker.time.created + 100, completed: marker.time.created + 5000 },
+  })
   const rows = [
     { info: user, parts: [textPart("prt_000_user", user, "Original request.")] },
     {
@@ -96,6 +109,7 @@ test("reopening a session keeps the output and skips continuation records in the
     return frame.includes("Original request.") && frame.includes("Continued response.") ? frame : undefined
   })
   expect(frame).not.toMatch(/^\s*\.\s*$/m)
+  expect(frame.split("\n").find((line) => line.includes("Build · Test Model"))).toContain("5.0s")
   expect(harness.sync.data.part[marker.id]).toEqual(rows[1].parts)
   const exported = formatTranscript(session, rows, { thinking: false, toolDetails: false, assistantMetadata: false })
   expect(exported.match(/^## User$/gm)).toHaveLength(1)
