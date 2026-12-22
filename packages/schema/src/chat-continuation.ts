@@ -28,9 +28,7 @@ type PartLike = {
   readonly metadata?: Readonly<Record<string, unknown>>
 }
 
-export function isChatContinuation(parts: readonly PartLike[] | undefined): boolean {
-  if (parts?.length !== 1) return false
-  const part = parts[0]
+export function isChatContinuationPart(part: PartLike): boolean {
   return (
     part.type === "text" &&
     part.synthetic === true &&
@@ -39,4 +37,9 @@ export function isChatContinuation(parts: readonly PartLike[] | undefined): bool
     part.metadata?.kind === kind &&
     (part.metadata.source === "command" || part.metadata.source === "dot")
   )
+}
+
+// Whole rows can be hidden only when every part is an internal marker.
+export function isChatContinuation(parts: readonly PartLike[] | undefined): boolean {
+  return !!parts?.length && parts.every(isChatContinuationPart)
 }

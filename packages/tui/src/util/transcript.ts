@@ -1,5 +1,5 @@
 import type { AssistantMessage, Part, Provider, UserMessage } from "@opencode-ai/sdk/v2"
-import { isChatContinuation } from "@opencode-ai/schema/chat-continuation"
+import { isChatContinuation, isChatContinuationPart } from "@opencode-ai/schema/chat-continuation"
 import { formatGenerationMetrics } from "./generation-metrics"
 import { Locale } from "./locale"
 import * as Model from "./model"
@@ -94,7 +94,14 @@ export function formatMessage(
     result += formatAssistantHeader(msg, options.assistantMetadata, providers ?? options.providers)
   }
 
+  const continuation = msg.role === "user" && parts.some(isChatContinuationPart)
   for (const part of parts) {
+    if (continuation && isChatContinuationPart(part)) continue
+    if (continuation && part.type === "file") {
+      // Keep the attachment visible without exporting its path or data URL.
+      result += `Attachment: ${(part.filename || part.mime).replace(/[\r\n]+/g, " ")}\n\n`
+      continue
+    }
     result += formatPart(part, options)
   }
 

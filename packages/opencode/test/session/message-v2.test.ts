@@ -130,6 +130,34 @@ describe("session.message-v2.toModelMessage", () => {
     expect(input[2].parts[0]).toMatchObject({ text: "", synthetic: true, metadata: { source: "command" } })
     expect(input[3].parts[0]).toMatchObject({ text: "", synthetic: true, metadata: { source: "dot" } })
   })
+  test("replaces duplicate markers with one cue without reordering mixed text and attachments", async () => {
+    const id = "m-mixed"
+    const url = "https://example.com/note.png"
+    const input: SessionV1.WithParts[] = [
+      {
+        info: userInfo(id),
+        parts: [
+          { ...basePart(id, "p1"), type: "text", text: "Before." },
+          { ...basePart(id, "p2"), ...chatContinuationPart("command") },
+          { ...basePart(id, "p3"), type: "file", mime: "image/png", filename: "note.png", url },
+          { ...basePart(id, "p4"), ...chatContinuationPart("dot") },
+          { ...basePart(id, "p5"), type: "text", text: "After." },
+        ],
+      },
+    ]
+    expect(await MessageV2.toModelMessages(input, model)).toStrictEqual([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Before." },
+          { type: "text", text: "Continue from where you left off." },
+          { type: "file", mediaType: "image/png", filename: "note.png", data: url },
+          { type: "text", text: "After." },
+        ],
+      },
+    ])
+  })
+
   test("filters out messages with no parts", async () => {
     const input: SessionV1.WithParts[] = [
       {

@@ -46,7 +46,7 @@ import type {
   Message,
 } from "@opencode-ai/sdk/v2"
 import { ReviewReport } from "@opencode-ai/core/review-report"
-import { isChatContinuation } from "@opencode-ai/schema/chat-continuation"
+import { isChatContinuation, isChatContinuationPart } from "@opencode-ai/schema/chat-continuation"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
 import { webSearchProviderLabel } from "../../util/tool-display"
@@ -1688,8 +1688,9 @@ function UserMessageRow(props: {
 }) {
   const ctx = use()
   const local = useLocal()
+  const parts = createMemo(() => props.parts.filter((part) => !isChatContinuationPart(part)))
   const text = createMemo(() => {
-    const texts = props.parts
+    const texts = parts()
       .map((x) => {
         if (x.type === "text" && !x.synthetic) {
           return x.text
@@ -1699,13 +1700,13 @@ function UserMessageRow(props: {
       .filter(Boolean)
     return texts.join("\n\n")
   })
-  const files = createMemo(() => props.parts.flatMap((x) => (x.type === "file" ? [x] : [])))
+  const files = createMemo(() => parts().flatMap((x) => (x.type === "file" ? [x] : [])))
   // Background subagent results arrive as synthetic text parts carrying the
   // task delivery markup. The user text above hides synthetic parts, so each
   // delivered result gets its own history indicator instead of rendering
   // nothing and letting the main agent resume from an unexplained gap.
   const backgroundParts = createMemo(() =>
-    props.parts.filter((part): part is TextPart => part.type === "text" && part.synthetic === true),
+    parts().filter((part): part is TextPart => part.type === "text" && part.synthetic === true),
   )
   const backgroundResults = createMemo(() =>
     backgroundParts().flatMap((part) => {
@@ -1769,11 +1770,11 @@ function UserMessageRow(props: {
   const queuedFg = createMemo(() => selectedForeground(theme, color()))
   const metadataVisible = createMemo(() => queued() || ctx.showTimestamps())
 
-  const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
+  const compaction = createMemo(() => parts().find((x) => x.type === "compaction"))
 
   return (
     <>
-      <Show when={text()}>
+      <Show when={text() || (parts().length < props.parts.length && files().length > 0)}>
         <box
           id={props.message.id}
           ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
@@ -1803,7 +1804,9 @@ function UserMessageRow(props: {
             backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
             flexShrink={0}
           >
-            <text fg={theme.text}>{text()}</text>
+            <Show when={text()}>
+              <text fg={theme.text}>{text()}</text>
+            </Show>
             <Show when={files().length}>
               <box flexDirection="row" paddingBottom={metadataVisible() ? 1 : 0} paddingTop={1} gap={1} flexWrap="wrap">
                 <For each={files()}>
@@ -1992,7 +1995,7 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
       const parts = sync.data.part[message.id]
       // Missing parts cannot establish whether this is a real request.
       if (!parts) return undefined
-      if (isChatContinuation(parts)) return message.time.created
+      if (parts.some(isChatContinuationPart)) return message.time.created
       if (parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic && !part.ignored)))
         return message.time.created
       // Only known synthetic continuations may be crossed. Empty, ignored

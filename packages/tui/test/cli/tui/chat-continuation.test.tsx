@@ -115,3 +115,109 @@ test("reopening a session keeps the output and skips continuation records in the
   expect(exported.match(/^## User$/gm)).toHaveLength(1)
   expect(exported).toContain("Continued response.")
 })
+
+test("palette continuation sends only the marker and leaves draft text and clipboard attachment in the editor", async () => {
+  const session = sessionInfo(sessionID)
+  const user = userMessage("msg_user", sessionID)
+  const png = "iVBORw0KGgo="
+  const harness = await mountSessionRoute({
+    width: 100,
+    height: 32,
+    sessions: [session],
+    messages: { [sessionID]: [{ info: user, parts: [textPart("prt_original", user, "Original request.")] }] },
+    clipboard: { read: async () => ({ mime: "image/png", data: png }) },
+    respond: (request) =>
+      request.method === "POST" && request.pathname === `/session/${sessionID}/message`
+        ? json({ info: user, parts: [] })
+        : undefined,
+  })
+  const pending = () =>
+    harness.requests.filter((r) => r.method === "POST" && r.pathname === `/session/${sessionID}/message`)
+  const frame = () => harness.app.captureCharFrame()
+  await waitFor(harness.app, () => frame().includes("Original request.") || undefined)
+  await harness.app.mockInput.typeText("Saved draft text. ")
+  harness.app.mockInput.pressKey("v", { ctrl: true })
+  await waitFor(harness.app, () => frame().includes("[Image 1]") || undefined)
+  harness.keymap().dispatchCommand("command.palette.show")
+  await waitFor(harness.app, () => (frame().includes("Commands") && frame().includes("Search")) || undefined)
+  await harness.app.mockInput.typeText("Continue conversation")
+  await waitFor(harness.app, () => frame().includes("Continue conversation") || undefined)
+  harness.app.mockInput.pressEnter()
+  await waitFor(harness.app, () => pending().length === 1 || undefined)
+  expect(JSON.parse(pending()[0].body ?? "{}").parts).toEqual([chatContinuationPart("command")])
+  await waitFor(
+    harness.app,
+    () => (frame().includes("Saved draft text.") && frame().includes("[Image 1]")) || undefined,
+  )
+  expect(pending()).toHaveLength(1)
+
+  harness.app.mockInput.pressEnter()
+  await waitFor(harness.app, () => pending().length === 2 || undefined)
+  const parts = JSON.parse(pending()[1].body ?? "{}").parts
+  expect(parts).toHaveLength(2)
+  expect(parts).toContainEqual({ type: "text", text: expect.stringContaining("Saved draft text.") })
+  expect(parts).toContainEqual(
+    expect.objectContaining({
+      type: "file",
+      mime: "image/png",
+      url: `data:image/png;base64,${png}`,
+    }),
+  )
+})
+
+test("a continuation with plugin-provided text and a file only hides its markers from render and export", async () => {
+  const session = sessionInfo(sessionID)
+  const user = userMessage("msg_000_user", sessionID)
+  const mixed = userMessage("msg_001_mixed", sessionID, { time: { created: user.time.created + 60_000 } })
+  const attachmentOnly = userMessage("msg_002_attachment", sessionID, { time: { created: user.time.created + 61_000 } })
+  const file = (msg: typeof user, name: string) => ({
+    id: `prt_${name}`,
+    sessionID,
+    messageID: msg.id,
+    type: "file" as const,
+    filename: name,
+    mime: "application/pdf",
+    url: "data:application/pdf;base64,AA==",
+  })
+  const marker = (msg: typeof user) => ({
+    id: `prt_marker_${msg.id}`,
+    sessionID,
+    messageID: msg.id,
+    ...chatContinuationPart("dot"),
+  })
+  const rows = [
+    { info: user, parts: [textPart("prt_000_user", user, "Original request.")] },
+    {
+      info: mixed,
+      parts: [
+        marker(mixed),
+        textPart("prt_plugin", mixed, "Plugin context remains visible."),
+        file(mixed, "notes.pdf"),
+      ],
+    },
+    { info: attachmentOnly, parts: [marker(attachmentOnly), file(attachmentOnly, "appendix.pdf")] },
+  ]
+  const harness = await mountSessionRoute({
+    width: 100,
+    height: 34,
+    sessions: [session],
+    messages: { [sessionID]: rows },
+  })
+  const frame = await waitFor(harness.app, () => {
+    const value = harness.app.captureCharFrame()
+    return ["Original request.", "Plugin context remains visible.", "notes.pdf", "appendix.pdf"].every((text) =>
+      value.includes(text),
+    )
+      ? value
+      : undefined
+  })
+  expect(frame).not.toContain("silvercode.chat-continuation")
+  expect(harness.sync.data.part[mixed.id]).toEqual(rows[1].parts)
+  const exported = formatTranscript(session, rows, { thinking: false, toolDetails: false, assistantMetadata: false })
+  expect(exported.match(/^## User$/gm)).toHaveLength(3)
+  expect(exported).toContain("Plugin context remains visible.")
+  expect(exported).toContain("Attachment: notes.pdf")
+  expect(exported).toContain("Attachment: appendix.pdf")
+  expect(exported).not.toContain("data:application/pdf")
+  expect(exported).not.toContain("silvercode.chat-continuation")
+})
