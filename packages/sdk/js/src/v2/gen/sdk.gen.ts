@@ -3430,11 +3430,11 @@ export class Provider extends HeyApiClient {
    * Set Free Mode
    */
   public setFreeMode<ThrowOnError extends boolean = false>(
-    parameters?: {
+    parameters: {
       directory?: string
       workspace?: string
-      enabled?: boolean
-      pins?: Array<string>
+      enabled: boolean
+      pins: Array<string>
     },
     options?: Options<never, ThrowOnError>,
   ) {

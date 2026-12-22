@@ -9543,7 +9543,7 @@ export type ProviderFreeModeResponses = {
 export type ProviderFreeModeResponse = ProviderFreeModeResponses[keyof ProviderFreeModeResponses]
 
 export type ProviderSetFreeModeData = {
-  body?: {
+  body: {
     enabled: boolean
     pins: Array<string>
   }
@@ -9620,7 +9620,7 @@ export type ProviderTtftResponses = {
     latest: number
     median: number
     samples: number
-  }
+  } | null
 }
 
 export type ProviderTtftResponse = ProviderTtftResponses[keyof ProviderTtftResponses]

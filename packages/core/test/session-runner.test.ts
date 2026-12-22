@@ -1,4 +1,5 @@
 import { mkdtempSync } from "node:fs"
+import { writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { describe, expect } from "bun:test"
@@ -19,6 +20,8 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode-ai/core/effect/app-node-platform"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2 } from "@opencode-ai/core/event"
+import { Global } from "@opencode-ai/core/global"
+import { Hash } from "@opencode-ai/core/util/hash"
 import { PermissionV2 } from "@opencode-ai/core/permission"
 import { PluginInternal } from "@opencode-ai/core/plugin/internal"
 import { EventTable } from "@opencode-ai/core/event/sql"
@@ -678,6 +681,27 @@ describe("SessionRunnerLLM", () => {
       const result = yield* Effect.exit(session.resume(sessionID))
       expect(Exit.isFailure(result)).toBe(true)
       if (Exit.isFailure(result)) expect(String(Cause.squash(result.cause))).toContain("No inference request sent")
+      expect(requests).toHaveLength(0)
+    }),
+  )
+
+  it.effect("distinguishes unreadable Free Mode settings from Free Mode being active", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const session = yield* SessionV2.Service
+      requests.length = 0
+      const resolved = path.resolve(projectDir)
+      const key = process.platform === "win32" ? resolved.toLowerCase() : resolved
+      const target = path.join(Global.Path.state, "free-mode", `${Hash.sha256(key)}.json`)
+      yield* Effect.acquireRelease(
+        Effect.promise(() => FreeModePreference.set(projectDir, false, [])),
+        () => Effect.promise(() => FreeModePreference.set(projectDir, false, [])),
+      )
+      yield* Effect.promise(() => writeFile(target, "not JSON"))
+      yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Do not send" }), resume: false })
+      const result = yield* Effect.exit(session.resume(sessionID))
+      expect(Exit.isFailure(result)).toBe(true)
+      if (Exit.isFailure(result)) expect(String(Cause.squash(result.cause))).toContain("Could not check Free Mode settings")
       expect(requests).toHaveLength(0)
     }),
   )

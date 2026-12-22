@@ -43,38 +43,41 @@ export function DialogModel(props: { providerID?: string }) {
     const options = sync.data.provider
       .flatMap((provider) => {
         if (props.providerID && provider.id !== props.providerID) return []
-        return Object.values(provider.models)
-          .filter(
-            (model) => model.status !== "deprecated" && !(provider.id === "opencode" && model.id.includes("-nano")),
-          )
-          .map((model) => {
-            const key = routeKey(provider.id, model.id)
-            const health = pinned.has(key)
-              ? local.model.health({ providerID: provider.id, modelID: model.id }).status
+        return Object.values(provider.models).flatMap((model) => {
+          const key = routeKey(provider.id, model.id)
+          const disabled = provider.id === "opencode" && model.id.includes("-nano")
+          const savedOnly = disabled || model.status === "deprecated"
+          if (savedOnly && !pinned.has(key) && !recent.has(key)) return []
+          const health = pinned.has(key)
+            ? local.model.health({ providerID: provider.id, modelID: model.id }).status
+            : undefined
+          const free = isFreeModel(provider.id, model)
+          const status = health
+            ? `● ${health}${free && provider.id === "freeai" ? " Free" : ""}`
+            : free
+              ? "Free"
               : undefined
-            const free = isFreeModel(provider.id, model)
-            const status = health
-              ? `● ${health}${free && provider.id === "freeai" ? " Free" : ""}`
-              : free
-                ? "Free"
-                : undefined
-            return {
+          return [
+            {
               key,
               title: model.name ?? model.id,
               provider: provider.name,
-              status,
-              health,
+              status: disabled ? "Unavailable" : status,
+              health: disabled ? undefined : health,
+              disabled,
+              savedOnly,
               pinned: pinned.has(key),
               recent: recent.has(key),
-              releaseDate: model.release_date,
+              releaseDate: typeof model.release_date === "string" ? model.release_date : "",
               providerID: provider.id,
               modelID: model.id,
-            }
-          })
+            },
+          ]
+        })
       })
       .sort(
         (left, right) =>
-          Number(right.status === "Free") - Number(left.status === "Free") ||
+          (props.providerID ? 0 : Number(right.status === "Free") - Number(left.status === "Free")) ||
           right.releaseDate.localeCompare(left.releaseDate) ||
           left.title.localeCompare(right.title),
       )
@@ -144,7 +147,7 @@ export function DialogModel(props: { providerID?: string }) {
 
   function use(row: PickerRow) {
     const model = rowRef(row)
-    if (!model) return
+    if (!model || model.disabled) return
     local.model.set({ providerID: model.providerID, modelID: model.modelID }, { recent: true })
     const list = local.model.variant.list()
     const cur = local.model.variant.selected()
@@ -163,10 +166,16 @@ export function DialogModel(props: { providerID?: string }) {
       freeMode={mode()?.enabled ?? false}
       busy={mode.loading || writing()}
       modeUnavailable={!mode.loading && !mode()}
-      title={props.providerID ? sync.data.provider.find((item) => item.id === props.providerID)?.name : undefined}
+      title={
+        props.providerID && !mode()?.enabled
+          ? sync.data.provider.find((item) => item.id === props.providerID)?.name
+          : undefined
+      }
       current={current() ? routeKey(current()!.providerID, current()!.modelID) : undefined}
       toggleMode={() => void setMode(!mode()?.enabled)}
-      refresh={() => void setMode(true)}
+      refresh={() => {
+        if (!mode.loading && !writing()) void actions.refetch()
+      }}
       connect={() => dialog.replace(() => <DialogProvider />)}
       use={use}
       pin={(row) => {

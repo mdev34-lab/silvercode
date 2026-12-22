@@ -886,7 +886,8 @@ describe("session.llm.stream", () => {
         if (url.pathname === "/api/v1/byok" || url.pathname === "/api/v1/routing/shadow-rules") {
           expect(headers.get("Authorization")).toBe("Bearer fixture-policy")
           expect(url.searchParams.get("workspace_id")).toBe(workspace)
-          return Response.json({ data: byok && url.pathname.endsWith("/byok") ? [{ disabled: false }] : [] })
+          const data = byok && url.pathname.endsWith("/byok") ? [{ id: "active", disabled: false }] : []
+          return Response.json({ data, total_count: data.length })
         }
         expect(url.pathname).toBe("/api/v1/chat/completions")
         expect(headers.get("Authorization")).toBe("Bearer fixture-inference")

@@ -472,11 +472,13 @@ const layer = Layer.effect(
       }) {
         const controller = new AbortController()
         const release = yield* FreeModeRuntime.manualLease(() => controller.abort()).pipe(
-          Effect.orElseSucceed(() => undefined),
+          Effect.mapError(
+            (cause) => new FreeMode.NoRouteError("Could not check Free Mode settings. No inference request sent.", { cause }),
+          ),
         )
         if (!release)
           return yield* Effect.fail(
-            new FreeMode.NoRouteError("Agent generation is unavailable with Free Mode on. No inference request sent."),
+            new FreeMode.NoRouteError("Agent generation is unavailable while Free Mode is on or changing. No inference request sent."),
           )
         const cfg = yield* config.get()
         const model = input.model ?? (yield* provider.defaultModel())

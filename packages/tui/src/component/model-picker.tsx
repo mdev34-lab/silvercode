@@ -1,5 +1,6 @@
 import { MouseButton, TextAttributes, type InputRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/solid"
+import * as fuzzysort from "fuzzysort"
 import { batch, createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show } from "solid-js"
 import { selectedForeground, useTheme } from "../context/theme"
 import { useDialog } from "../ui/dialog"
@@ -15,6 +16,7 @@ export type PickerRow = {
   health?: "working" | "unknown" | "degraded" | "failing"
   pinned?: boolean
   recent?: boolean
+  savedOnly?: boolean
 }
 export type PickerStats = { latest: number; median: number; samples: number }
 const tabs = ["All models", "Pinned", "Recent"] as const
@@ -59,12 +61,14 @@ export function ModelPicker(props: {
   const [stats] = createResource(view, (row) => props.stats(row).catch(() => undefined))
   const unavailable = () => props.freeMode && !props.busy && !props.automatic
   const visibleRows = createMemo(() => {
-    const q = query().trim().toLocaleLowerCase()
-    return props.rows.filter(
-      (row) =>
-        (props.freeMode || tab() === 0 || (tab() === 1 ? row.pinned : row.recent)) &&
-        (!q || `${row.title} ${row.provider}`.toLocaleLowerCase().includes(q)),
+    const q = query().trim()
+    const rows = props.rows.filter(
+      (row) => props.freeMode || (tab() === 0 ? !row.savedOnly : tab() === 1 ? row.pinned : row.recent),
     )
+    if (!q) return rows
+    if (props.freeMode)
+      return rows.filter((row) => `${row.title} ${row.provider}`.toLocaleLowerCase().includes(q.toLocaleLowerCase()))
+    return fuzzysort.go(q, rows, { keys: ["title", "provider"] }).map((result) => result.obj)
   })
   const first = () => (props.freeMode || height() < 14 ? 6 : 7)
   const capacity = () => Math.max(1, height() - 3 - first())
@@ -90,6 +94,7 @@ export function ModelPicker(props: {
       () => props.freeMode,
       () => {
         setQuery("")
+        setView(undefined)
         setStart(0)
         setSelected(undefined)
         setFocus("search")
@@ -311,9 +316,18 @@ export function ModelPicker(props: {
               <Show
                 when={windowRows().length > 0}
                 fallback={
-                  <text fg={theme.textMuted} marginLeft={2}>
-                    No matching models
-                  </text>
+                  <Show
+                    when={!props.freeMode && tab() === 0 && !props.rows.some((row) => !row.savedOnly)}
+                    fallback={
+                      <text fg={theme.textMuted} marginLeft={2}>
+                        No matching models
+                      </text>
+                    }
+                  >
+                    <text fg={theme.primary} marginLeft={2} onMouseUp={props.connect}>
+                      Connect a provider
+                    </text>
+                  </Show>
                 }
               >
                 <For each={windowRows()}>
@@ -321,7 +335,14 @@ export function ModelPicker(props: {
                     const picked = () => active()?.key === row.key
                     const foreground = () => (picked() ? selectedForeground(theme) : theme.text)
                     const providerWidth = () => (width() >= 80 ? 18 : width() >= 54 ? 14 : 0)
-                    const statusWidth = () => (row.health && row.status?.endsWith(" Free") ? 15 : row.health ? 10 : 9)
+                    const statusWidth = () =>
+                      row.health && row.status?.endsWith(" Free")
+                        ? 15
+                        : row.health
+                          ? 10
+                          : row.status === "Unavailable"
+                            ? 11
+                            : 9
                     const statusColor = () =>
                       row.status === "Cooldown" || row.health === "degraded"
                         ? theme.warning

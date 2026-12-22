@@ -293,6 +293,12 @@ describe("provider HttpApi", () => {
       const initial = yield* status()
       expect(initial.status).toBe(200)
       expect(yield* initial.json).toEqual({ enabled: false, candidates: [] })
+      const absentTTFT = yield* requestInDirectory(
+        "/provider/ttft?providerID=unknown-ttft-provider&modelID=unknown-model",
+        directory,
+      )
+      expect(absentTTFT.status).toBe(200)
+      expect(yield* absentTTFT.json).toBeNull()
       const busy = yield* Effect.scoped(
         Effect.gen(function* () {
           const release = yield* Effect.acquireRelease(

@@ -104,7 +104,8 @@ test("requires one unambiguous endpoint and uses the smaller catalog and endpoin
 test("validates separate inference and policy keys against the same workspace and refuses unknown side routes", async () => {
   const workspace = "00000000-1234-1234-1234-000000000000"
   const hits: string[] = []
-  let byok: unknown = []
+  let byok: { disabled: boolean }[] = []
+  let malformedSecondPage: "duplicate" | "count" | undefined
   let shadow: unknown = []
   let deployments: unknown = []
   let privateStatus = 200
@@ -121,7 +122,17 @@ test("validates separate inference and policy keys against the same workspace an
     if (url.pathname === "/api/v1/private-endpoints")
       return Response.json({ data: deployments }, { status: privateStatus })
     expect(url.searchParams.get("workspace_id")).toBe(workspace)
-    if (url.pathname === "/api/v1/byok") return Response.json({ data: byok })
+    if (url.pathname === "/api/v1/byok") {
+      const offset = Number(url.searchParams.get("offset"))
+      const limit = Number(url.searchParams.get("limit"))
+      return Response.json({
+        total_count: byok.length + Number(offset > 0 && malformedSecondPage === "count"),
+        data: byok.slice(offset, offset + limit).map((item, index) => ({
+          id: String(offset > 0 && malformedSecondPage === "duplicate" ? index : offset + index),
+          ...item,
+        })),
+      })
+    }
     return Response.json({ data: shadow }, { status: shadowStatus })
   }) as typeof fetch
   expect(await FreeMode.verifyAccount("inference", undefined, fetcher)).toBe(false)
@@ -134,6 +145,17 @@ test("validates separate inference and policy keys against the same workspace an
     "/api/v1/private-endpoints",
     "/api/v1/routing/shadow-rules",
   ])
+  byok = Array.from({ length: 101 }, () => ({ disabled: true }))
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(true)
+  malformedSecondPage = "count"
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
+  malformedSecondPage = "duplicate"
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
+  malformedSecondPage = undefined
+  byok[100] = { disabled: false }
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
+  byok = Array.from({ length: 501 }, () => ({ disabled: true }))
+  expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
   byok = [{ disabled: false }]
   expect(await FreeMode.verifyAccount("inference", "policy", fetcher)).toBe(false)
   byok = [{ disabled: true }]

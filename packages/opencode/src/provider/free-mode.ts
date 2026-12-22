@@ -58,8 +58,8 @@ export function eligibility(catalog: unknown): Route[] {
 }
 
 export class NoRouteError extends Error {
-  constructor(message = "No eligible free model is available. No inference request sent.") {
-    super(message)
+  constructor(message = "No eligible free model is available. No inference request sent.", options?: ErrorOptions) {
+    super(message, options)
     this.name = "FreeModeNoRouteError"
   }
 }
@@ -138,6 +138,41 @@ export async function discover(fetcher: typeof fetch = fetch): Promise<Route[]> 
   return verified.filter((route) => route !== undefined)
 }
 
+// A full page is not proof that all credentials are disabled. Require the
+// provider's count and unique IDs to cover the entire list, within a small
+// read budget; abort rather than infer on incomplete or inconsistent data.
+async function verifyBYOK(workspace: string, fetcher: typeof fetch, key: string, signal: AbortSignal) {
+  const limit = 100
+  const maxPages = 5
+  const ids = new Set<string>()
+  let total: number | undefined
+  for (let offset = 0; offset < limit * maxPages; offset += limit) {
+    const query = new URLSearchParams({ workspace_id: workspace, limit: String(limit), offset: String(offset) })
+    const page = object(await metadata(`${OPENROUTER}/byok?${query}`, fetcher, key, signal))
+    const count = page?.total_count
+    const credentials = page?.data
+    if (
+      typeof count !== "number" ||
+      !Number.isSafeInteger(count) ||
+      count < 0 ||
+      count > limit * maxPages ||
+      (total !== undefined && count !== total) ||
+      !Array.isArray(credentials) ||
+      credentials.length !== Math.min(limit, count - offset)
+    )
+      return false
+    total = count
+    for (const value of credentials) {
+      const item = object(value)
+      if (!item || item.disabled !== true || typeof item.id !== "string" || item.id.length === 0 || ids.has(item.id))
+        return false
+      ids.add(item.id)
+    }
+    if (ids.size === total) return true
+  }
+  return false
+}
+
 /** Catalog/price checks alone do not constrain BYOK, shadow copies, or private endpoints. */
 export async function verifyAccount(
   inferenceKey: string,
@@ -147,7 +182,9 @@ export async function verifyAccount(
 ) {
   if (!policyKey || policyKey === inferenceKey) return false
   try {
-    const key = object(object(await metadata(`${OPENROUTER}/key`, fetcher, inferenceKey, signal))?.data)
+    const budget = AbortSignal.timeout(8000)
+    const combined = signal ? AbortSignal.any([signal, budget]) : budget
+    const key = object(object(await metadata(`${OPENROUTER}/key`, fetcher, inferenceKey, combined))?.data)
     if (
       !key ||
       key.is_management_key !== false ||
@@ -158,21 +195,14 @@ export async function verifyAccount(
       return false
     const workspace = new URLSearchParams({ workspace_id: key.workspace_id })
     const [byok, shadow, privateEndpoints] = await Promise.all([
-      metadata(`${OPENROUTER}/byok?${workspace}&limit=100`, fetcher, policyKey, signal),
-      metadata(`${OPENROUTER}/routing/shadow-rules?${workspace}`, fetcher, policyKey, signal),
-      metadata(`${OPENROUTER}/private-endpoints`, fetcher, policyKey, signal),
+      verifyBYOK(key.workspace_id, fetcher, policyKey, combined),
+      metadata(`${OPENROUTER}/routing/shadow-rules?${workspace}`, fetcher, policyKey, combined),
+      metadata(`${OPENROUTER}/private-endpoints`, fetcher, policyKey, combined),
     ])
-    const credentials = object(byok)?.data
     const rules = object(shadow)?.data
     const deployments = object(privateEndpoints)?.data
-    // No active BYOK at all. A full page may conceal more configurations.
-    if (
-      !Array.isArray(credentials) ||
-      credentials.length >= 100 ||
-      !credentials.every((item) => object(item)?.disabled === true)
-    )
-      return false
     return (
+      byok &&
       Array.isArray(rules) &&
       rules.every((item) => object(item)?.enabled === false) &&
       Array.isArray(deployments) &&

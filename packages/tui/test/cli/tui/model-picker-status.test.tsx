@@ -95,6 +95,7 @@ const providersPayload = {
       options: {},
       models: Object.fromEntries(
         [
+          { ...testModel({ id: "deprecated/model", name: "Deprecated fixture", input: 1, output: 1, context: 4096 }), status: "deprecated" },
           testModel({ id: SHORT_ID, name: SHORT_NAME, input: 0.15, output: 0.9, context: 1_050_000 }),
           testModel({ id: LONG_ID, name: LONG_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({ id: NEBULAR_ID, name: NEBULAR_NAME, input: 0.1, output: 0.1, context: 128_000 }),
@@ -118,6 +119,10 @@ const providersPayload = {
       env: [],
       options: {},
       models: {
+        "fixture-nano": {
+          ...testModel({ id: "fixture-nano", name: "Nano fixture", input: 0, output: 0, context: 4096 }),
+          providerID: "opencode",
+        },
         "seaglass-alpha": {
           ...testModel({ id: "seaglass-alpha", name: "Seaglass Alpha 1.4", input: 0, output: 0, context: 128_000 }),
           providerID: "opencode",
@@ -223,6 +228,7 @@ function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error">
   return {
     events,
     fetch: calls.fetch,
+    requests: calls.requests,
     hideCatalog: () => {
       catalog = false
     },
@@ -235,6 +241,7 @@ type Harness = {
   local: ReturnType<typeof useLocal>
   dispose: () => Promise<void>
   hideCatalog: () => void
+  modeMethods: () => string[]
 }
 
 async function mountModelDialog(
@@ -262,7 +269,7 @@ async function mountModelDialog(
       coupled: {},
     }),
   )
-  const { events, fetch, hideCatalog } = createHarnessFetch(seed.probes, seed.includeFreeAI)
+  const { events, fetch, hideCatalog, requests } = createHarnessFetch(seed.probes, seed.includeFreeAI)
   const config = createTuiResolvedConfig({})
   let captured: Pick<Harness, "dialog" | "local"> | undefined
   let done!: () => void
@@ -353,6 +360,7 @@ async function mountModelDialog(
     dialog: captured.dialog,
     local: captured.local,
     hideCatalog,
+    modeMethods: () => requests.filter((request) => request.pathname === "/provider/free-mode").map((request) => request.method),
     async dispose() {
       app.renderer.destroy()
       await tmp[Symbol.asyncDispose]()
@@ -481,6 +489,36 @@ describe("model picker status cell", () => {
       await harness?.dispose()
     }
   }, 30_000)
+
+  test("keeps saved deprecated and disabled models accessible without adding them to the catalog", async () => {
+    const harness = await mountModelDialog(88, 18, {
+      favorite: [
+        { providerID: "pollinations", modelID: "deprecated/model" },
+        { providerID: "opencode", modelID: "fixture-nano" },
+      ],
+      recent: [{ providerID: "pollinations", modelID: SHORT_ID }],
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      await waitFor(harness.app, () => harness.app.captureCharFrame().includes("Free Mode off") ? true : undefined)
+      const before = await captureFrame(harness.app)
+      expect(before).not.toContain("Deprecated fixture")
+      expect(before).not.toContain("Nano fixture")
+      const rows = before.split("\n")
+      const tabs = rows.findIndex((line) => line.includes("Pinned"))
+      await harness.app.mockMouse.click(rows[tabs]!.indexOf("Pinned") + 1, tabs)
+      const saved = await waitFor(harness.app, () => {
+        const text = harness.app.captureCharFrame()
+        return text.includes("Nano fixture") && text.includes("Deprecated fixture") ? text : undefined
+      })
+      expect(rowOf(saved, "Nano fixture")).toContain("Unavailable")
+      const nano = saved.split("\n").findIndex((line) => line.includes("Nano fixture"))
+      await harness.app.mockMouse.click(saved.split("\n")[nano]!.indexOf("Nano fixture"), nano)
+      expect(harness.local.model.current()?.modelID).not.toBe("fixture-nano")
+    } finally {
+      await harness.dispose()
+    }
+  })
 
   test("shows Free for each discovered FreeAI route and named model", async () => {
     const harness = await mountModelDialog(100, 40, { favorite: [], includeFreeAI: true })
@@ -633,12 +671,12 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
     }
   }
   try {
-    harness.dialog.replace(() => <DialogModel />)
+    harness.dialog.replace(() => <DialogModel providerID="pollinations" />)
     await wait("Free Mode off")
     await save("88x18-manual")
     app.resize(64, 14)
     await wait("Search model or provider")
-    await app.mockInput.typeText("Starlight")
+    await app.mockInput.typeText("strlght")
     await wait("› Starlight")
     await save("64x14-manual")
     app.mockInput.pressTab()
@@ -652,6 +690,7 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
     await click("Free Mode off")
     await wait("Free Mode on")
     await wait("Auto: Auto Code")
+    expect(await captureFrame(app)).toContain("Select model")
     await save("64x14-auto")
     // Switch clears view state but must not silently rewrite the manual model.
     expect(harness.local.model.current()?.providerID).not.toBe("openrouter")
@@ -668,6 +707,10 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
     const footer = lines.findIndex((line) => line.includes("Esc Close"))
     expect(footer).toBe(8)
     expect(lines[9]?.trim()).toBe("")
+    const beforeRefresh = harness.modeMethods()
+    await click("Check again")
+    await waitUntil(() => harness.modeMethods().length > beforeRefresh.length)
+    expect(harness.modeMethods().slice(beforeRefresh.length)).toEqual(["GET"])
   } finally {
     await harness.dispose()
   }

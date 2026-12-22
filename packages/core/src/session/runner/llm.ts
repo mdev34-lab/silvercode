@@ -116,6 +116,8 @@ const layer = Layer.effect(
     const snapshots = yield* Snapshot.Service
     const db = (yield* Database.Service).db
     const documents = yield* config.entries()
+    const blocked = (message: string) =>
+      new LLMError({ module: "SessionRunner", method: "stream", reason: new InvalidRequestReason({ message }) })
     const stream: typeof llm.stream = (request) =>
       Stream.scoped(
         Stream.unwrap(
@@ -124,18 +126,15 @@ const layer = Layer.effect(
               Effect.try({
                 try: () => FreeModePreference.enterManual(location.directory),
                 catch: (error) => error,
-              }).pipe(Effect.orElseSucceed(() => undefined)),
+              }).pipe(
+                Effect.tapError((cause) => Effect.logWarning("Could not check Free Mode settings", cause)),
+                Effect.mapError(() => blocked("Could not check Free Mode settings. No inference request sent.")),
+              ),
               (release) => Effect.sync(() => release?.()),
             )
             if (!release)
               return Stream.fail(
-                new LLMError({
-                  module: "SessionRunner",
-                  method: "stream",
-                  reason: new InvalidRequestReason({
-                    message: "The experimental v2 runner is unavailable with Free Mode on. No inference request sent.",
-                  }),
-                }),
+                blocked("The experimental v2 runner is unavailable while Free Mode is on or changing. No inference request sent."),
               )
             return llm.stream(request)
           }),

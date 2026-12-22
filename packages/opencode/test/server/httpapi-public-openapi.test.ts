@@ -69,6 +69,16 @@ function isBuiltInEndpointError(name: string) {
   return name.startsWith("EffectHttpApiError") || name.startsWith("effect_HttpApiError_")
 }
 
+test("documents the nullable TTFT response and requires the Free Mode request body", () => {
+  const spec = OpenApi.fromApi(PublicApi) as OpenApiSpec
+  const schema = spec.paths["/provider/ttft"]?.get?.responses?.["200"]?.content?.["application/json"]?.schema
+  expect(schema?.anyOf).toEqual([
+    expect.objectContaining({ type: "object", required: ["latest", "median", "samples"] }),
+    { type: "null" },
+  ])
+  expect(spec.paths["/provider/free-mode"]?.put?.requestBody?.required).toBe(true)
+})
+
 describe("PublicApi OpenAPI v2 errors", () => {
   test("includes plugin-facing core schemas", () => {
     const spec = OpenApi.fromApi(PublicApi) as OpenApiSpec
