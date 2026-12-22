@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { toolDisplayMetadata, webSearchProviderLabel } from "../../src/util/tool-display"
+import { cleanMemoryTopic, toolDisplayMetadata, webSearchProviderLabel } from "../../src/util/tool-display"
 
 describe("webSearchProviderLabel", () => {
   test("labels known providers", () => {
@@ -37,4 +37,10 @@ describe("toolDisplayMetadata", () => {
     expect(toolDisplayMetadata({ status: "completed", structured: [] })).toEqual({})
     expect(toolDisplayMetadata(undefined)).toEqual({})
   })
+})
+
+test("memory topic removes invisible formatting without breaking joiners", () => {
+  expect(cleanMemoryTopic("\x1b[31medi\u200btor\u2060\x1b[0m_👩\u200d💻_می\u200cروم_\u202eend\nrow")).toBe(
+    "editor 👩\u200d💻 می\u200cروم end row",
+  )
 })

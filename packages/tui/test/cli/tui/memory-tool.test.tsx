@@ -102,3 +102,20 @@ test("long memory topics stay compact at narrow terminal widths", async () => {
   if (process.env.MEMORY_TOOL_CAPTURE)
     await Bun.write(`${process.env.MEMORY_TOOL_CAPTURE}-narrow.json`, JSON.stringify(await captureSpans(app)))
 })
+
+test("memory topics strip invisible formatting but preserve joined graphemes", async () => {
+  const { app } = await mountMemoryTools(78, [
+    {
+      name: "memory_save",
+      input: {
+        topic: "edi\u200btor\u2060_👩\u200d💻_می\u200cروم_\u202eend",
+        category: "preference",
+      },
+    },
+  ])
+  const frame = await waitFor(app, () => {
+    const painted = app.captureCharFrame()
+    return painted.includes("Save memory") ? painted : undefined
+  })
+  expect(frame).toContain("Save memory · Preference / editor 👩\u200d💻 می\u200cروم end")
+})

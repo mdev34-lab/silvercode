@@ -49,7 +49,7 @@ import { ReviewReport } from "@opencode-ai/core/review-report"
 import { isChatContinuation, isChatContinuationPart } from "@opencode-ai/schema/chat-continuation"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
-import { webSearchProviderLabel } from "../../util/tool-display"
+import { cleanMemoryTopic, webSearchProviderLabel } from "../../util/tool-display"
 import { useRenderer, type JSX } from "@opentui/solid"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import { useSDK } from "../../context/sdk"
@@ -4147,10 +4147,7 @@ function MemoryTool(props: ToolProps) {
   const label = createMemo(() => {
     if (props.tool !== "memory_save") return action()
     const category = stringValue(props.input.category) ?? ""
-    const topic = stripAnsi(stringValue(props.input.topic) ?? "")
-      .replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}_]+/gu, " ")
-      .replace(/\s+/gu, " ")
-      .trim()
+    const topic = cleanMemoryTopic(stringValue(props.input.topic) ?? "")
     const detail = [Object.hasOwn(memoryCategories, category) ? memoryCategories[category] : undefined, topic]
       .filter(Boolean)
       .join(" / ")

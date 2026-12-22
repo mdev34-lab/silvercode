@@ -80,9 +80,23 @@ it.instance("work memory use does not ask by default except to archive", () =>
     expect(Permission.evaluate("memory_save", "user:preferred_name", work.permission).action).toBe("allow")
     expect(Permission.evaluate("memory_update", "mem_sample", work.permission).action).toBe("allow")
     expect(Permission.evaluate("memory_delete", "archive:mem_sample", work.permission).action).toBe("ask")
-    const explore = yield* load((svc) => svc.get("explore"))
-    expect(Permission.evaluate("memory_save", "user:preferred_name", explore.permission).action).toBe("deny")
   }),
+)
+
+it.instance(
+  "only Work allows memory writes without asking by default",
+  () =>
+    Effect.gen(function* () {
+      for (const name of ["think", "review", "code", "general", "custom"]) {
+        const agent = yield* load((svc) => svc.get(name))
+        expect(Permission.evaluate("memory_save", "user:preferred_name", agent.permission).action, name).toBe("ask")
+        expect(Permission.evaluate("memory_update", "mem_sample", agent.permission).action, name).toBe("ask")
+      }
+      const explore = yield* load((svc) => svc.get("explore"))
+      expect(Permission.evaluate("memory_save", "user:preferred_name", explore.permission).action).toBe("deny")
+      expect(Permission.evaluate("memory_update", "mem_sample", explore.permission).action).toBe("deny")
+    }),
+  { config: { agent: { custom: { description: "Custom fixture" } } } },
 )
 
 it.instance(
@@ -92,9 +106,10 @@ it.instance(
       const work = yield* load((svc) => svc.get("work"))
       expect(Permission.evaluate("memory_read", "mem_sample", work.permission).action).toBe("deny")
       expect(Permission.evaluate("memory_save", "user:preferred_name", work.permission).action).toBe("ask")
+      expect(Permission.evaluate("memory_update", "mem_sample", work.permission).action).toBe("deny")
       expect(Permission.evaluate("memory_delete", "archive:mem_sample", work.permission).action).toBe("allow")
     }),
-  { config: { permission: { memory_read: "deny", memory_save: "ask", memory_delete: "allow" } } },
+  { config: { permission: { memory_read: "deny", memory_save: "ask", memory_update: "deny", memory_delete: "allow" } } },
 )
 
 it.instance("plan agent denies edits except .opencode/plans/*", () =>
