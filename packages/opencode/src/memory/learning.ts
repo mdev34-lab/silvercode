@@ -33,7 +33,7 @@ export function feedback(input: {
   const correction =
     /^(?:no[,.]|nao[,.]|correcao\s*:|correction\s*:|actually\b|na verdade\b|em vez d[eo]\b|instead of\b)/u.test(phrase)
   const imperative =
-    /\b(?:use|reuse|keep|avoid|do not|don['’]t|always|never|prefer|reutilize|reaproveite|mantenha|evite|nao use|nao abra|prefiro|sempre|nunca)\b/u.test(
+    /\b(?:use|reuse|keep|avoid|do not|don['’]t|always|never|prefer|reutilize|reaproveite|mantenha|evite|nao use|nao abra|prefiro|sempre|nunca)\b/u.exec(
       phrase,
     )
   const project =
@@ -56,8 +56,16 @@ export function feedback(input: {
     phrase.replace(/^(?:no|nao)[,.]\s*/u, ""),
   )
   const explicitPolicy = durable || /^(?:i prefer|eu prefiro|prefiro)\b/u.test(phrase)
+  // "No" directly before an imperative could negate it or introduce a correction.
+  const ambiguousLeadingNo = imperative && phrase.slice(0, imperative.index) === "no "
   const actionable = (declared || correction || (project && imperative)) && imperative && words(phrase).length >= 4
-  if (actionable && !temporary && (project || personal || durable) && (!negative || explicitPolicy)) {
+  if (
+    actionable &&
+    !temporary &&
+    !ambiguousLeadingNo &&
+    (project || personal || durable) &&
+    (!negative || explicitPolicy)
+  ) {
     return {
       scope: personal ? "user" : "project",
       category: "preference",
