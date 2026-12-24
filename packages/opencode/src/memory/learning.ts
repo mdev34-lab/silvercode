@@ -57,7 +57,8 @@ export function feedback(input: {
   )
   const explicitPolicy = durable || /^(?:i prefer|eu prefiro|prefiro)\b/u.test(phrase)
   // Keep bare "no" before an imperative ambiguous. For indirect forms, keep
-  // existing handling of punctuated phrases, including any spaced ASCII hyphen.
+    // existing handling of punctuated phrases; a spaced ASCII hyphen (" - ") is
+    // excluded from ambiguous handling and stays confirmed.
   const indirectLeadingNo =
     project?.groups?.english && /^no [^,.;:!\u2013\u2014]+[.!]*$/u.test(phrase) && !phrase.includes(" - ")
   const ambiguousLeadingNo = imperative && (phrase.slice(0, imperative.index) === "no " || indirectLeadingNo)
