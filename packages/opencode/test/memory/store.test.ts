@@ -407,10 +407,11 @@ test("ambiguous negatives preserve user provenance without becoming automatic co
   expect(temporary.source.signal).toBe("user")
 })
 
-test.each([
+const projectFeedbackCases = [
   ["no use this project for smoke tests.", "episodic", "observed"],
   ["No need to use this project for smoke tests.", "episodic", "observed"],
   ["No one should use this project for smoke tests.", "episodic", "observed"],
+  ["No one should use this project for smoke-tests.", "episodic", "observed"],
   ["don't use this project for smoke tests.", "episodic", "observed"],
   ["use this project for smoke tests.", "preference", "confirmed"],
   ["No, use this project for smoke tests.", "preference", "confirmed"],
@@ -418,17 +419,45 @@ test.each([
   ["No exceptions: always use this project for smoke tests.", "preference", "confirmed"],
   ["No problem, use this project for smoke tests.", "preference", "confirmed"],
   ["No problem; use this project for smoke tests.", "preference", "confirmed"],
+  ["No problem - use this project for smoke tests.", "preference", "confirmed"],
+  ["No problem - for this project use the old runner.", "preference", "confirmed"],
+  ["No matter which runner you use - always use this project for smoke tests.", "preference", "confirmed"],
   ["No problem\u2014use this project for smoke tests.", "preference", "confirmed"],
   ["No matter which runner you use, always use this project for smoke tests.", "preference", "confirmed"],
   ["No início de cada sessão neste projeto sempre reutilize as abas abertas.", "preference", "confirmed"],
-] as const)("classifies project feedback %j as %s and %s", (text, category, status) => {
+  // Baseline behavior intentionally retained for spaced ASCII hyphens, even for ambiguous negatives.
+  ["No one should use this project for smoke tests - even maintainers.", "preference", "confirmed"],
+  ["No need to use this project for smoke tests - CI already runs them.", "preference", "confirmed"],
+  ["No one should use this project for smoke tests - keep the old setup.", "preference", "confirmed"],
+  ["No one should - ever - use this project for smoke tests.", "preference", "confirmed"],
+  ["No need to run anything - CI will use this project for smoke tests.", "preference", "confirmed"],
+  ["No one ought to - use this project for smoke tests.", "preference", "confirmed"],
+  ["No matter which runner you can use - always use this project for smoke tests.", "preference", "confirmed"],
+] as const
+
+test.each(projectFeedbackCases)("classifies project feedback %j as %s and %s", (text, category, status) => {
   const store = open()
   const note = feedback({ text, source: source("smoke-test-feedback") })!
   expect(note.content).toBe(text)
   expect(note.category).toBe(category)
   const saved = store.save("a", note)
   expect(saved.status).toBe(status)
-  const recalled = recall(store, task("a", "new", "Run smoke tests in this project"))
-  if (status === "observed") expect(recalled).toBeUndefined()
-  else expect(recalled).toContain(text)
 })
+
+test.each(projectFeedbackCases.filter(([, , status]) => status === "observed").map(([text]) => text))(
+  "keeps observed project feedback %j out of passive recall",
+  (text) => {
+    const store = open()
+    store.save("a", feedback({ text, source: source("smoke-test-feedback") })!)
+    expect(recall(store, task("a", "new", "Run smoke tests in this project"))).toBeUndefined()
+  },
+)
+
+test.each(projectFeedbackCases.filter(([, , status]) => status === "confirmed").map(([text]) => text))(
+  "includes confirmed project feedback %j verbatim in passive recall",
+  (text) => {
+    const store = open()
+    store.save("a", feedback({ text, source: source("smoke-test-feedback") })!)
+    expect(recall(store, task("a", "new", "Run smoke tests in this project"))).toContain(text)
+  },
+)

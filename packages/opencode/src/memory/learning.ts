@@ -56,12 +56,11 @@ export function feedback(input: {
     phrase.replace(/^(?:no|nao)[,.]\s*/u, ""),
   )
   const explicitPolicy = durable || /^(?:i prefer|eu prefiro|prefiro)\b/u.test(phrase)
-  // Keep bare "no" before an imperative ambiguous. For indirect forms, only handle
-  // a single clause with an English project marker, not punctuated introductions.
-  const ambiguousLeadingNo =
-    imperative &&
-    (phrase.slice(0, imperative.index) === "no " ||
-      (project?.groups?.english && /^no [^,.;:!\u2013\u2014]+[.!]*$/u.test(phrase)))
+  // Keep bare "no" before an imperative ambiguous. For indirect forms, keep
+  // existing handling of punctuated phrases, including any spaced ASCII hyphen.
+  const indirectLeadingNo =
+    project?.groups?.english && /^no [^,.;:!\u2013\u2014]+[.!]*$/u.test(phrase) && !phrase.includes(" - ")
+  const ambiguousLeadingNo = imperative && (phrase.slice(0, imperative.index) === "no " || indirectLeadingNo)
   const actionable = (declared || correction || (project && imperative)) && imperative && words(phrase).length >= 4
   if (
     actionable &&
