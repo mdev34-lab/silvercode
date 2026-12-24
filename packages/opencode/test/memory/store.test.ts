@@ -409,12 +409,18 @@ test("ambiguous negatives preserve user provenance without becoming automatic co
 
 test.each([
   ["no use this project for smoke tests.", "episodic", "observed"],
+  ["No need to use this project for smoke tests.", "episodic", "observed"],
+  ["No one should use this project for smoke tests.", "episodic", "observed"],
   ["don't use this project for smoke tests.", "episodic", "observed"],
   ["use this project for smoke tests.", "preference", "confirmed"],
   ["No, use this project for smoke tests.", "preference", "confirmed"],
   ["No preference on the runner, use this project for smoke tests.", "preference", "confirmed"],
   ["No exceptions: always use this project for smoke tests.", "preference", "confirmed"],
   ["No problem, use this project for smoke tests.", "preference", "confirmed"],
+  ["No problem; use this project for smoke tests.", "preference", "confirmed"],
+  ["No problem\u2014use this project for smoke tests.", "preference", "confirmed"],
+  ["No matter which runner you use, always use this project for smoke tests.", "preference", "confirmed"],
+  ["No início de cada sessão neste projeto sempre reutilize as abas abertas.", "preference", "confirmed"],
 ] as const)("classifies project feedback %j as %s and %s", (text, category, status) => {
   const store = open()
   const note = feedback({ text, source: source("smoke-test-feedback") })!
@@ -422,7 +428,7 @@ test.each([
   expect(note.category).toBe(category)
   const saved = store.save("a", note)
   expect(saved.status).toBe(status)
-  if (status === "observed") {
-    expect(recall(store, task("a", "new", "Run smoke tests in this project"))).toBeUndefined()
-  }
+  const recalled = recall(store, task("a", "new", "Run smoke tests in this project"))
+  if (status === "observed") expect(recalled).toBeUndefined()
+  else expect(recalled).toContain(text)
 })

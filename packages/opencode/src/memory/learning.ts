@@ -37,7 +37,7 @@ export function feedback(input: {
       phrase,
     )
   const project =
-    /\b(?:(?:this|the current|our) (?:project|repo|repository|codebase)|nest[ea] (?:projeto|repo|repositorio|base de codigo)|nesse (?:projeto|repo|repositorio)|deste (?:projeto|repo|repositorio))\b/u.test(
+    /\b(?:(?<english>(?:this|the current|our) (?:project|repo|repository|codebase))|nest[ea] (?:projeto|repo|repositorio|base de codigo)|nesse (?:projeto|repo|repositorio)|deste (?:projeto|repo|repositorio))\b/u.exec(
       phrase,
     )
   const temporary =
@@ -56,8 +56,12 @@ export function feedback(input: {
     phrase.replace(/^(?:no|nao)[,.]\s*/u, ""),
   )
   const explicitPolicy = durable || /^(?:i prefer|eu prefiro|prefiro)\b/u.test(phrase)
-  // "No" directly before an imperative could negate it or introduce a correction.
-  const ambiguousLeadingNo = imperative && phrase.slice(0, imperative.index) === "no "
+  // Keep bare "no" before an imperative ambiguous. For indirect forms, only handle
+  // a single clause with an English project marker, not punctuated introductions.
+  const ambiguousLeadingNo =
+    imperative &&
+    (phrase.slice(0, imperative.index) === "no " ||
+      (project?.groups?.english && /^no [^,.;:!\u2013\u2014]+[.!]*$/u.test(phrase)))
   const actionable = (declared || correction || (project && imperative)) && imperative && words(phrase).length >= 4
   if (
     actionable &&
