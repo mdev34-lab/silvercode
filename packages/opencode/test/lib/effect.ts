@@ -1,3 +1,4 @@
+import { enabled, mark } from "./ci-timeout-probe"
 import { beginOwned, ownedFor, runOwned, validateOwnedDeadline, type OwnedDeadline } from "./owned-deadline"
 import { test, type TestOptions } from "bun:test"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
@@ -34,9 +35,31 @@ function instanceArgs<E, R>(
 
 const body = <A, E, R>(value: Body<A, E, R>) => Effect.suspend(() => (typeof value === "function" ? value() : value))
 
-type Runner = <A, E, R, E2>(value: Body<A, E, R | Scope.Scope>, layer: Layer.Layer<R, E2>, deadline?: OwnedDeadline) => Promise<A>
+type Probe = (phase: string) => void
 
-const runExecution = <A, E>(scoped: Effect.Effect<A, E>, deadline?: OwnedDeadline): Promise<A> =>
+const probeLabels = new Map([
+  ["close capability and close request", "acp-close"],
+  ["loadSession capability and load request return session config options", "acp-load"],
+  ["list request includes a live ACP-created session", "acp-list"],
+  ["global tmp directory children are allowed for external_directory", "agent-global-tmp"],
+  ["project reference directories are allowed for external_directory", "agent-reference-control"],
+  ["defaultAgent returns work when no default_agent config", "agent-default"],
+  ["defaultInfo returns resolved work agent when no default_agent config", "agent-info-control"],
+])
+
+const beginProbed = <A>(name: string, start: (probe?: Probe) => Promise<A>) => {
+  const label = enabled ? probeLabels.get(name) : undefined
+  const probe: Probe | undefined = label ? (phase) => mark(label, phase) : undefined
+  probe?.("pre-body:test-callback")
+  return beginOwned(() => {
+    probe?.("pre-body:setup-start")
+    return start(probe)
+  })
+}
+
+type Runner = <A, E, R, E2>(value: Body<A, E, R | Scope.Scope>, layer: Layer.Layer<R, E2>, deadline?: OwnedDeadline, probe?: Probe) => Promise<A>
+
+const runExecution = <A, E>(scoped: Effect.Effect<A, E>, deadline?: OwnedDeadline, probe?: Probe): Promise<A> =>
   runOwned(
     Effect.gen(function* () {
       const exit = yield* Effect.exit(scoped)
@@ -48,16 +71,17 @@ const runExecution = <A, E>(scoped: Effect.Effect<A, E>, deadline?: OwnedDeadlin
       return yield* exit
     }),
     deadline,
+    probe,
   )
 
-const isolatedRun: Runner = (value, layer, deadline) =>
-  runExecution(body(value).pipe(Effect.scoped, Effect.provide(layer)), deadline)
+const isolatedRun: Runner = (value, layer, deadline, probe) =>
+  runExecution(body(value).pipe(Effect.scoped, Effect.provide(layer)), deadline, probe)
 
 // Builds the test layer through the shared process-wide memoMap so cached
 // services (Bus, Session, …) match Server.Default's instances. Use for tests
 // that publish to an in-process HTTP server and need pub/sub identity with
 // the server's handlers.
-const sharedRun: Runner = (value, layer, deadline) =>
+const sharedRun: Runner = (value, layer, deadline, probe) =>
   runExecution(
     Effect.acquireUseRelease(
       Scope.make(),
@@ -69,6 +93,7 @@ const sharedRun: Runner = (value, layer, deadline) =>
       (scope, exit) => Scope.close(scope, exit),
     ),
     deadline,
+    probe,
   )
 
 const make = <R, E>(testLayer: Layer.Layer<R, E>, liveLayer: Layer.Layer<R, E>, run: Runner = isolatedRun) => {
@@ -82,7 +107,7 @@ const make = <R, E>(testLayer: Layer.Layer<R, E>, liveLayer: Layer.Layer<R, E>, 
     test.skip(name, () => beginOwned(() => run(value, testLayer)), opts)
 
   const live = <A, E2>(name: string, value: Body<A, E2, R | Scope.Scope>, opts?: number | TestOptions) =>
-    test(name, () => beginOwned(() => run(value, liveLayer, ownedFor(opts))), opts)
+    test(name, () => beginProbed(name, (probe) => run(value, liveLayer, ownedFor(opts), probe)), opts)
 
   live.only = <A, E2>(name: string, value: Body<A, E2, R | Scope.Scope>, opts?: number | TestOptions) =>
     test.only(name, () => beginOwned(() => run(value, liveLayer, ownedFor(opts))), opts)
@@ -99,7 +124,7 @@ const make = <R, E>(testLayer: Layer.Layer<R, E>, liveLayer: Layer.Layer<R, E>, 
     const args = instanceArgs(options, opts)
     return test(
       name,
-      () => beginOwned(() => run(body(value).pipe(withTmpdirInstance(args.instanceOptions)), liveLayer, ownedFor(args.testOptions))),
+      () => beginProbed(name, (probe) => run(body(value).pipe(withTmpdirInstance(args.instanceOptions)), liveLayer, ownedFor(args.testOptions), probe)),
       args.testOptions,
     )
   }

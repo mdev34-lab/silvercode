@@ -6,6 +6,7 @@ import type {
   ResumeSessionResponse,
 } from "@agentclientprotocol/sdk"
 import { Duration, Effect } from "effect"
+import { phase } from "../../lib/ci-timeout-probe"
 import { cliIt } from "../../lib/cli-process"
 import { expectOk, selectConfigOption } from "./acp-test-client"
 import { createAcpClient, initialize, newSession, verifierConfig } from "./helpers"
@@ -33,12 +34,19 @@ describe("opencode acp lifecycle subprocess", () => {
         const acp = yield* createAcpClient(
           { opencode },
           { OPENCODE_CONFIG_CONTENT: JSON.stringify(verifierConfig(llm.url)) },
+          "acp-close",
         )
-        const initialized = yield* initialize(acp)
+        const initialized = yield* phase("acp-close", "rpc.initialize", initialize(acp))
         expect(initialized.agentCapabilities?.sessionCapabilities?.close).toEqual({})
 
-        const session = yield* newSession(acp, home)
-        expectOk(yield* acp.request<CloseSessionResponse>("session/close", { sessionId: session.sessionId }))
+        const session = yield* phase("acp-close", "rpc.session/new", newSession(acp, home))
+        expectOk(
+          yield* phase(
+            "acp-close",
+            "rpc.session/close",
+            acp.request<CloseSessionResponse>("session/close", { sessionId: session.sessionId }),
+          ),
+        )
       }),
     60_000,
   )
@@ -50,16 +58,21 @@ describe("opencode acp lifecycle subprocess", () => {
         const acp = yield* createAcpClient(
           { opencode },
           { OPENCODE_CONFIG_CONTENT: JSON.stringify(verifierConfig(llm.url)) },
+          "acp-load",
         )
-        const initialized = yield* initialize(acp)
+        const initialized = yield* phase("acp-load", "rpc.initialize", initialize(acp))
         expect(initialized.agentCapabilities?.loadSession).toBe(true)
-        const session = yield* newSession(acp, home)
+        const session = yield* phase("acp-load", "rpc.session/new", newSession(acp, home))
         const loaded = expectOk(
-          yield* acp.request<LoadSessionResponse>("session/load", {
-            cwd: home,
-            sessionId: session.sessionId,
-            mcpServers: [],
-          }),
+          yield* phase(
+            "acp-load",
+            "rpc.session/load",
+            acp.request<LoadSessionResponse>("session/load", {
+              cwd: home,
+              sessionId: session.sessionId,
+              mcpServers: [],
+            }),
+          ),
         )
 
         expect(selectConfigOption(loaded.configOptions, "model")?.category).toBe("model")
@@ -74,10 +87,17 @@ describe("opencode acp lifecycle subprocess", () => {
         const acp = yield* createAcpClient(
           { opencode },
           { OPENCODE_CONFIG_CONTENT: JSON.stringify(verifierConfig(llm.url)) },
+          "acp-list",
         )
-        yield* initialize(acp)
-        const session = yield* newSession(acp, home)
-        const listed = expectOk(yield* acp.request<ListSessionsResponse>("session/list", { cwd: home }))
+        yield* phase("acp-list", "rpc.initialize", initialize(acp))
+        const session = yield* phase("acp-list", "rpc.session/new", newSession(acp, home))
+        const listed = expectOk(
+          yield* phase(
+            "acp-list",
+            "rpc.session/list",
+            acp.request<ListSessionsResponse>("session/list", { cwd: home }),
+          ),
+        )
 
         expect(listed.sessions.some((item) => item.sessionId === session.sessionId)).toBe(true)
       }),
