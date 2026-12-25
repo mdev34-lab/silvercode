@@ -198,6 +198,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const global = yield* Global.Service
   const exit = {
     epilogue: undefined as string | undefined,
+    epilogueAtExit: undefined as string | undefined,
     reason: undefined as unknown,
     consoleLogs: "",
     intentional: false,
@@ -280,6 +281,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const
       const onSignal = (signal: NodeJS.Signals) => {
         exit.intentional = true
+        exit.epilogueAtExit = undefined
         if (exit.reason === undefined && (typeof process.exitCode !== "number" || process.exitCode === 0)) {
           const code = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 129
           process.exitCode = code
@@ -345,7 +347,11 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
             <ExitProvider
               exit={(reason) => {
                 if (renderer.isDestroyed) return
-                if (reason === undefined) exit.intentional = true
+                if (reason === undefined) {
+                  exit.intentional = true
+                  // Session cleanup clears the live epilogue when the renderer unmounts.
+                  exit.epilogueAtExit = exit.epilogue
+                }
                 exit.reason = reason
                 void destroyRenderer(renderer)
               }}
@@ -453,7 +459,11 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         }, renderer)
       })
       yield* Deferred.await(shutdown)
-      return { epilogue: exit.epilogue, reason: exit.reason, consoleLogs: exit.consoleLogs }
+      return {
+        epilogue: exit.reason === undefined ? exit.epilogueAtExit : undefined,
+        reason: exit.reason,
+        consoleLogs: exit.consoleLogs,
+      }
     }),
   )
   yield* Effect.sync(() => {
