@@ -1863,8 +1863,14 @@ const layer = Layer.effect(
         let ending: MessageID | undefined
         // Stream-interruption auto-resume is bounded per runLoop invocation.
         let resumeAttempts = 0
-        // Exhausted prepared context gets one automatic summary attempt per caller lineage.
-        // If compaction does not make the projection fit, dispatch once rather than looping.
+        // Automatic compaction gets one attempt per caller lineage per run, however
+        // it was triggered (exhausted prepared context or reported usage overflow).
+        // If the attempt does not make the next generation fit, surface the overflow
+        // once instead of stacking silent back-to-back compaction passes.
+        const autoCompactionAttempts = new Set<string>()
+        // Exhausted prepared context also marks the lineage for replay: only the
+        // escalation below adds here, so usage-triggered and manual compaction keep
+        // their existing non-replay behavior.
         const exhaustedCompactionAttempts = new Set<string>()
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
@@ -2306,8 +2312,10 @@ const layer = Layer.effect(
           if (
             lastFinished &&
             lastFinished.summary !== true &&
+            !autoCompactionAttempts.has(root) &&
             (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model }))
           ) {
+            autoCompactionAttempts.add(root)
             yield* compaction.create({ sessionID, agent: lastUser.agent, model: selection, auto: true })
             continue
           }
@@ -2537,8 +2545,9 @@ const layer = Layer.effect(
               !view.some(
                 (message) => isCompactionTask(message) && compactionPromptID(view, message.info.id) === root,
               ) &&
-              !exhaustedCompactionAttempts.has(root)
+              !autoCompactionAttempts.has(root)
             ) {
+              autoCompactionAttempts.add(root)
               exhaustedCompactionAttempts.add(root)
               yield* compaction.create({
                 sessionID,
@@ -2711,6 +2720,33 @@ const layer = Layer.effect(
               return "break" as const
             }
             if (result === "compact") {
+              // This lineage already spent its one automatic compaction (above or
+              // at the loop top). A second pass re-summarizes the same history and,
+              // in replay, brings the same oversized request back, so the passes
+              // stack back-to-back without converging.
+              if (autoCompactionAttempts.has(root)) {
+                const overflow = handle.overflowError
+                if (!overflow) {
+                  // No provider rejection: only the local usage threshold tripped
+                  // again on an answered generation. Keep the turn working instead
+                  // of compacting the same history twice.
+                  yield* Effect.logWarning("skipping repeated automatic compaction for an answered prompt", {
+                    "session.id": sessionID,
+                    messageID: handle.message.id,
+                    promptID: root,
+                  })
+                  return "continue" as const
+                }
+                // The provider rejected the request outright after a fresh
+                // compaction: a real dead end. The processor already published
+                // this exact error; persist the same payload without a second event.
+                handle.message.error = overflow
+                handle.message.finish = "error"
+                handle.message.time.completed = Date.now()
+                yield* sessions.updateMessage(handle.message)
+                return "break" as const
+              }
+              autoCompactionAttempts.add(root)
               // Compaction runs as the next provider task, so it samples the
               // selection now instead of using this turn's snapshot: a change
               // that landed while this turn was streaming is already active.
@@ -2720,7 +2756,9 @@ const layer = Layer.effect(
                 agent: lastUser.agent,
                 model: latestSelection,
                 auto: true,
-                overflow: !handle.message.finish,
+                // The processor's own outcome, not the finish marker: a completed
+                // earlier step leaves finish set when a later step hard-overflows.
+                overflow: handle.overflowError !== undefined,
               })
             }
             return "continue" as const
