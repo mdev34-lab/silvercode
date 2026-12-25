@@ -1,4 +1,4 @@
-import { expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
@@ -7,6 +7,16 @@ import { Global } from "@opencode-ai/core/global"
 import { waitFor } from "./fixture/frame"
 import { createTuiResolvedConfig } from "./fixture/tui-runtime"
 import { createEventSource, createFetch, directory, json } from "./fixture/tui-sdk"
+
+let previousExitCode: typeof process.exitCode
+beforeEach(() => {
+  previousExitCode = process.exitCode
+  process.exitCode = 0
+})
+afterEach(() => {
+  // Bun ignores assigning undefined, which would let a test's signal code leak.
+  process.exitCode = previousExitCode ?? 0
+})
 
 test("SIGHUP clears title and disposes scoped resources once", async () => {
   const setup = await createTestRenderer({ width: 80, height: 24 })
@@ -21,14 +31,12 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
   const listeners = new Set(process.listeners("SIGHUP"))
   const events = createEventSource()
   const calls = createFetch()
-  const prevExitCode = process.exitCode
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
   let disposes = 0
 
-  process.exitCode = undefined
   try {
     const { run } = await import("../src/app")
     const task = Effect.runPromise(
@@ -59,7 +67,6 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
     expect(process.exitCode as unknown).toBe(129)
     expect(process.listeners("SIGHUP").every((listener) => listeners.has(listener))).toBe(true)
   } finally {
-    process.exitCode = prevExitCode
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
   }
@@ -79,14 +86,12 @@ test("SIGTERM tears down the renderer for attach-style signal handling", async (
   const events = createEventSource()
   const calls = createFetch()
   const originalWrite = process.stderr.write.bind(process.stderr)
-  const prevExitCode = process.exitCode
   let stderr = ""
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
 
-  process.exitCode = undefined
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -126,7 +131,6 @@ test("SIGTERM tears down the renderer for attach-style signal handling", async (
     expect(stderr).not.toContain("renderer destroyed unexpectedly")
     expect(stderr).not.toContain("Renderer console cache:")
   } finally {
-    process.exitCode = prevExitCode
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -140,14 +144,12 @@ test("intentional SIGHUP exit does not dump renderer console cache", async () =>
   const events = createEventSource()
   const calls = createFetch()
   const originalWrite = process.stderr.write.bind(process.stderr)
-  const prevExitCode = process.exitCode
   let stderr = ""
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
 
-  process.exitCode = undefined
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -181,7 +183,6 @@ test("intentional SIGHUP exit does not dump renderer console cache", async () =>
     expect(stderr).not.toContain("noise that should not be printed on clean exit")
     expect(process.exitCode as unknown).toBe(129)
   } finally {
-    process.exitCode = prevExitCode
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -248,14 +249,12 @@ test("unexpected renderer destroy reports cached console logs instead of exiting
   const events = createEventSource()
   const calls = createFetch()
   const originalWrite = process.stderr.write.bind(process.stderr)
-  const prevExitCode = process.exitCode
   let stderr = ""
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
 
-  process.exitCode = undefined
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -293,7 +292,6 @@ test("unexpected renderer destroy reports cached console logs instead of exiting
     expect(stderr).toContain("native session closed unexpectedly")
     expect(process.exitCode as unknown).toBe(1)
   } finally {
-    process.exitCode = prevExitCode
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -307,7 +305,6 @@ test("unexpected renderer destroy waits for renderer.closed before resolving", a
   const events = createEventSource()
   const calls = createFetch()
   const originalWrite = process.stderr.write.bind(process.stderr)
-  const prevExitCode = process.exitCode
   let stderr = ""
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
@@ -318,7 +315,6 @@ test("unexpected renderer destroy waits for renderer.closed before resolving", a
     settleClosed = resolve
   })
 
-  process.exitCode = undefined
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -369,7 +365,6 @@ test("unexpected renderer destroy waits for renderer.closed before resolving", a
     expect(stderr).toContain("Renderer console cache:")
     expect(process.exitCode as unknown).toBe(1)
   } finally {
-    process.exitCode = prevExitCode
     process.stderr.write = originalWrite
     settleClosed?.()
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
