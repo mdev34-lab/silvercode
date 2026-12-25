@@ -176,6 +176,30 @@ describe("subprocess diagnostics", () => {
     }
   })
 
+  test("cleanup evidence differentiates empty, missing, and unreadable paths", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "silvercode-subprocess-fixture-"))
+    const file = path.join(dir, "not-a-directory")
+    const missing = path.join(dir, "absent")
+    const fail = async () => {
+      throw new Error("injected removal failure")
+    }
+    const originalError = console.error
+    console.error = () => {}
+    try {
+      await removeFixture(dir, fail)
+      expect(() => assertNoCleanupFailures()).toThrow("directory still exists and is empty")
+      await removeFixture(missing, fail)
+      expect(() => assertNoCleanupFailures()).toThrow("directory is absent at inspection")
+      await Bun.write(file, "not a directory")
+      await removeFixture(file, fail)
+      expect(() => assertNoCleanupFailures()).toThrow("could not list entries")
+    } finally {
+      console.error = originalError
+      await removeFixture(dir)
+      assertNoCleanupFailures()
+    }
+  })
+
   test("classify separates startup faults, runtime faults and Ctrl+C", () => {
     const text = (exitCode: number) => describeSubprocess(record({ exitCode, ok: false }))
     expect(text(-1073741502)).toContain("process-startup fault")
