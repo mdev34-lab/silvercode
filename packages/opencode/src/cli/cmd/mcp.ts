@@ -426,9 +426,11 @@ async function addMcpToConfig(name: string, mcpConfig: ConfigMCPV1.Info, configP
   return configPath
 }
 
-export const McpAddCommand = effectCmd({
+export const McpAddCommand = effectCmd<{ name?: string; url?: string; env?: string[]; header?: string[] }, void>({
   command: "add [name]",
   describe: "add an MCP server",
+  // Named adds write global config only. The interactive wizard needs the project context.
+  instance: (args) => !args.name,
   builder: (yargs) =>
     yargs
       .positional("name", {
@@ -450,9 +452,8 @@ export const McpAddCommand = effectCmd({
         array: true,
       }),
   handler: Effect.fn("Cli.mcp.add")(function* (args) {
-    const maybeCtx = yield* InstanceRef
-    if (!maybeCtx) return yield* Effect.die("InstanceRef not provided")
-    const ctx = maybeCtx
+    const ctx = args.name ? undefined : yield* InstanceRef
+    if (!args.name && !ctx) return yield* Effect.die("InstanceRef not provided")
     yield* Effect.promise(async () => {
       const command = args["--"] ?? []
       if (!args.name && (args.url || args.env?.length || args.header?.length || command.length)) {
@@ -503,6 +504,7 @@ export const McpAddCommand = effectCmd({
       UI.empty()
       prompts.intro("Add MCP server")
 
+      if (!ctx) throw new Error("InstanceRef not provided")
       const project = ctx.project
 
       // Resolve config paths eagerly for hints
