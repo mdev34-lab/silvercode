@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Store, type Source } from "../../src/memory/store"
 import { feedback } from "../../src/memory/learning"
 import { render, unapplied } from "../../src/memory/notice"
+import { mutation } from "../../src/tool/memory"
 
 function open() {
   return new Store(":memory:")
@@ -32,7 +33,8 @@ const cases = [
   ["Retifico: neste projeto a indentação é de 2 espaços, não de 4.", "preference", "confirmed"],
   ["O correto neste projeto é a indentação de 2 espaços, não de 4.", "preference", "confirmed"],
   ["No, neste projeto a indentação é de 2 espaços, não de 4.", "preference", "confirmed"],
-  ["Corrigindo: neste projeto use dois espaços para indentação, não quatro.", "preference", "confirmed"],
+  // Only the prepositional contrast names the old value; a bare "não quatro" no longer confirms.
+  ["Corrigindo: neste projeto use dois espaços para indentação, não quatro.", "episodic", "observed"],
   // Weak openers keep needing an imperative.
   ["Na verdade, neste projeto a indentação é de 2 espaços.", "episodic", "observed"],
   ["Na verdade, neste projeto a indentação é de 2 espaços, não de 4.", "episodic", "observed"],
@@ -51,6 +53,8 @@ const cases = [
   ["Corrigindo: neste projeto não use tabs.", "episodic", "observed"],
   ["Corrigindo: neste projeto não use tabs, use espaços.", "episodic", "observed"],
   ["Corrigindo: neste projeto evite tabs, não de 4.", "episodic", "observed"],
+  ["Corrigindo: neste projeto a indentação é de 2 espaços, não sei por quê.", "episodic", "observed"],
+  ["Corrigindo: neste projeto use 2 espaços, não feche o arquivo.", "episodic", "observed"],
   // #925 and #936 rows.
   ["No need to use this project for smoke tests.", "episodic", "observed"],
   ["no use this project for smoke tests.", "episodic", "observed"],
@@ -176,5 +180,37 @@ describe("a model write", () => {
 
   test("reports a missing memory instead of reading as saved", () => {
     expect(unapplied(undefined)).toStartWith("Not saved:")
+  })
+
+  test("the tool path keeps the notice while the write stays unapplied", () => {
+    const store = open()
+    const saved = store.save(
+      "a",
+      feedback({ text: "Não, neste projeto use dois espaços para indentação.", source: source("one") })!,
+    )
+    const agent = { session: "later", message: "m1", signal: "agent" as const, event: "m1:c1" }
+    store.update("a", saved.id, "Neste projeto use quatro espaços para indentação.", agent)
+    const refused = mutation(store, "a", saved, agent)
+    expect(refused.applied).toBe(false)
+    expect(refused.notice).toStartWith("Not applied:")
+    expect(refused.record?.content).toContain("dois espaços")
+
+    const user = { session: "later", message: "m2", signal: "user" as const, event: "m2:c1" }
+    store.update("a", saved.id, "Neste projeto use quatro espaços para indentação.", user)
+    const accepted = mutation(store, "a", saved, user)
+    expect(accepted.applied).toBe(true)
+    expect(accepted.notice).toBeUndefined()
+  })
+
+  test("a refused write against an obsolete memory does not claim a confirmed memory", () => {
+    const store = open()
+    const saved = store.save(
+      "a",
+      feedback({ text: "Não, neste projeto use dois espaços para indentação.", source: source("one") })!,
+    )
+    store.archive("a", saved.id, source("two"))
+    const notice = unapplied(store.read("a", saved.id)!.record)
+    expect(notice).toContain("obsolete")
+    expect(notice).not.toContain("cannot override a confirmed user memory")
   })
 })

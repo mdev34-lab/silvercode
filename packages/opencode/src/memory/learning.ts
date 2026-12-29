@@ -61,8 +61,11 @@ export function feedback(input: {
     /^(?:no[,.]|nao[,.]|correcao\s*:|correction\s*:|corrig(?:indo|e|o|ir)\b|corrijo\b|retific(?:ando|o)\b|o correto\b)/u.test(
       phrase,
     )
-  const contrast =
-    /\s*[,;]\s*n[aã]o\s+(?!(?:use|usar|reutilize|reaproveite|mantenha|evite|abra|prefira|sempre|nunca|do not|don['’]t)\b)[^,.;!?]*/u
+  // The contrast has to name the value being replaced: the prepositional form after the
+  // comma (", não de 4", ", não de dois espaços"), short and ending its clause. A bare
+  // "não <verb>" ("…, não sei por quê") or a prohibition that follows the comma
+  // (", não feche o arquivo") is not a contrast, so it cannot confirm a preference.
+  const contrast = /\s*[,;]\s*n[aã]o\s+d[eoa]s?\s+[^,.;!?\s][^,.;!?]{0,40}(?=[.!?;]|$)/u
   const restated = explicit && contrast.test(phrase)
   // The contrast after the comma names the value being replaced rather than forbidding an
   // action, so it is dropped before the negation guard runs. A negation of the action
