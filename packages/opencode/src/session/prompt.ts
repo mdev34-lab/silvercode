@@ -300,7 +300,26 @@ const generationTarget = (
   // Compaction is runner-owned work for the current execution. It must remain
   // visible even when a finished nudge or tool step would otherwise keep the
   // older prompt selected.
-  const compactionTask = users.findLast((message) => isCompactionTask(message) && !answered(messages, message.info.id))
+  // A compaction task only continues work that is still owed. When the turn it
+  // belongs to already completed (its finish call ran), the task is dead
+  // weight: selecting it makes the run re-derive that finished turn, exit on
+  // the completed finish, and leave a newer waiting prompt unanswered - which
+  // the caller then surfaces as "the session made no progress". A waiting
+  // prompt owns the next generation in that case.
+  const compactionTask = users.findLast((message) => {
+    if (!isCompactionTask(message) || answered(messages, message.info.id)) return false
+    const owner = compactionPromptID(messages, message.info.id) ?? lineage(message.info.id)
+    const finished = messages.some(
+      (candidate) =>
+        candidate.info.role === "assistant" &&
+        candidate.info.parentID !== undefined &&
+        lineage(candidate.info.parentID) === owner &&
+        candidate.parts.some(
+          (part) => part.type === "tool" && part.tool === FinishTool.id && part.state.status === "completed",
+        ),
+    )
+    return !finished
+  })
   if (compactionTask) return compactionTask
   // A retained queued input must not displace the interrupted execution while
   // its caller is still waiting for the replay to settle. The agent's finish
