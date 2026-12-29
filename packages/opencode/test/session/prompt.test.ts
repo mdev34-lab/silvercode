@@ -11746,3 +11746,55 @@ it.instance(
   { config: cfg },
   30_000,
 )
+
+// ---------------------------------------------------------------------------
+// Owner report 2026-12-29: after a turn completed, two "The session made no
+// progress and could not answer this prompt. Please retry." errors appeared in
+// the session. The turn that created an automatic compaction task then
+// finished; the compaction task outranked the next waiting prompt, the run
+// re-derived the finished turn, exited on its completed finish, and the caller
+// was stamped with the terminal guard error. The waiting prompt must own the
+// next generation instead.
+// ---------------------------------------------------------------------------
+
+it.instance(
+  "a new prompt after a completed turn is answered while a dead compaction task is pending",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        agent: { work: { finishTool: true } },
+      }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({
+        title: "over limit then prompt",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      yield* llm.push(reply().tool("finish", { reason: "success", result: "first done" }).usage({ input: 200_000, output: 100 }))
+      const first = yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "work",
+        model: ref,
+        parts: [{ type: "text", text: "P1" }],
+      })
+      expectCompletedFinish(first)
+
+      yield* llm.push(
+        reply().text("summary").stop(),
+        reply().text("post compaction").tool("finish", { reason: "success", result: "second done" }),
+      )
+      const second = yield* prompt.prompt({
+        sessionID: chat.id,
+        agent: "work",
+        model: ref,
+        parts: [{ type: "text", text: "P2" }],
+      })
+      expect(second.info.role).toBe("assistant")
+      if (second.info.role === "assistant") expect(second.info.error).toBeUndefined()
+      const stored = yield* sessions.messages({ sessionID: chat.id })
+      const errors = stored.filter((message) => message.info.role === "assistant" && message.info.error !== undefined)
+      expect(errors.map((message) => (message.info.role === "assistant" ? message.info.error?.name : ""))).toEqual([])
+    }),
+  { timeout: 60_000 },
+)
