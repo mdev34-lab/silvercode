@@ -64,3 +64,14 @@ export function contextUsage(input: {
     exhausted: false,
   }
 }
+
+/**
+ * One quiet line for the prompt, from the point where a compaction is close
+ * enough to matter. Warning only: nothing is blocked, sent, or compacted.
+ */
+export const COMPACTION_HINT_PERCENT = 85
+
+export function compactionHint(percent: number | undefined): string | undefined {
+  if (percent === undefined || percent < COMPACTION_HINT_PERCENT) return
+  return `Context ${percent}% · /compact`
+}
