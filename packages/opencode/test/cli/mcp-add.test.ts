@@ -5,6 +5,26 @@ import { cliIt } from "../lib/cli-process"
 
 describe("opencode mcp add (non-interactive subprocess)", () => {
   cliIt.concurrent(
+    "the config mcp add writes is the config the runtime accepts",
+    ({ home, opencode }) =>
+      Effect.gen(function* () {
+        const added = yield* opencode.spawn(["mcp", "add", "rokumcp", "--", "npx", "-y", "roku-mcp"])
+        opencode.expectExit(added, 0)
+
+        // The writer and the validator must agree: resolving the configuration is
+        // exactly the step that rejected the file in the reported bug.
+        const resolved = yield* opencode.spawn(["debug", "config"])
+        opencode.expectExit(resolved, 0)
+        expect(resolved.stdout).not.toContain("Configuration is invalid")
+
+        const config = JSON.parse(resolved.stdout) as { mcp?: Record<string, unknown> }
+        expect(config.mcp?.rokumcp).toMatchObject({ type: "local", command: ["npx", "-y", "roku-mcp"] })
+        expect(config.mcp).not.toHaveProperty("servers")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
     "adds a remote server with HTTP headers",
     ({ home, opencode }) =>
       Effect.gen(function* () {
