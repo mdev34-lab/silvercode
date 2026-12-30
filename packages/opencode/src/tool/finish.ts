@@ -214,7 +214,7 @@ export const FinishTool = Tool.define(
                 new ToolFailure({
                   message: [
                     `Review finish rejected: ${delivery.failure.message}.`,
-                    `The review run cannot complete until finish is called with a result containing a valid <${ReviewReport.TAG}> report envelope: {"version": 1, "revision": string, "assessment": "approved" | "needs-fixes", "summary": string, "findings": [{"severity": "critical" | "important" | "minor", "title": string}]}.`,
+                    `The review run cannot complete until finish is called with a result containing a valid <${ReviewReport.TAG}> report envelope: ${ReviewReport.SCHEMA_HINT}.`,
                     `Emit the envelope and call finish again; the review continues.`,
                   ].join(" "),
                 }),
