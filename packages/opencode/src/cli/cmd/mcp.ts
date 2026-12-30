@@ -17,7 +17,7 @@ import { InstanceRef } from "@/effect/instance-ref"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
-import { modify, applyEdits, parse } from "jsonc-parser"
+import { modify, applyEdits, parse, type ParseError } from "jsonc-parser"
 import { isNestedServerMap } from "@opencode-ai/core/config/normalize"
 import { Filesystem } from "@/util/filesystem"
 import { Effect } from "effect"
@@ -423,16 +423,18 @@ function flattenNestedServers(text: string) {
   // rewriting it as a wrapper would delete it.
   if (!isNestedServerMap(nested)) return text
   // Edit each entry in place instead of replacing the whole `mcp` node, so comments
-  // inside the block survive the rewrite.
-  const edits = [
-    ...modify(text, ["mcp", "servers"], undefined, { formattingOptions: { tabSize: 2, insertSpaces: true } }),
-    ...Object.entries(nested).flatMap(([key, value]) =>
-      modify(text, ["mcp", key], liftNestedEntry(value), {
-        formattingOptions: { tabSize: 2, insertSpaces: true },
-      }),
-    ),
-  ]
-  return applyEdits(text, edits)
+  // inside the block survive the rewrite. One edit at a time: removing `servers` produces
+  // a document-wide edit, and a later edit on the same text overlaps it, which
+  // applyEdits refuses.
+  const formatting = { tabSize: 2, insertSpaces: true }
+  let next = applyEdits(text, modify(text, ["mcp", "servers"], undefined, { formattingOptions: formatting }))
+  for (const [key, value] of Object.entries(nested)) {
+    next = applyEdits(
+      next,
+      modify(next, ["mcp", key], liftNestedEntry(value), { formattingOptions: formatting }),
+    )
+  }
+  return next
 }
 
 function liftNestedEntry(value: unknown) {
@@ -454,8 +456,11 @@ async function addMcpToConfig(name: string, mcpConfig: ConfigMCPV1.Info, configP
   })
   const result = applyEdits(text, edits)
   // Refuse to write a file the next command could not load: the config gates every
-  // command, so a broken write would be repaired only by hand.
-  if (parse(result, [], { allowTrailingComma: true }) === undefined) {
+  // command, so a broken write would be repaired only by hand. parse() is best-effort and
+  // still returns a value for broken text, so the errors are what decides.
+  const parseErrors: ParseError[] = []
+  parse(result, parseErrors, { allowTrailingComma: true })
+  if (parseErrors.length) {
     throw new Error(`refusing to write ${configPath}: the edited config no longer parses`)
   }
 

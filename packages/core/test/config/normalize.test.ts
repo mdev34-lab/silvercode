@@ -18,12 +18,27 @@ describe("config normalization: nested mcp servers", () => {
     expect(lifted.mcp.off).toEqual({ type: "local", command: ["x"], enabled: false })
   })
 
-  test("a nested entry keeps its siblings and the rest of the mcp block", () => {
+  test("a nested entry keeps its siblings", () => {
+    const lifted = liftNestedMcp({
+      mcp: { servers: { a: { type: "local", command: ["a"] }, b: { type: "remote", url: "https://x" } } },
+    }) as { mcp: Record<string, unknown> }
+    expect(lifted.mcp.a).toEqual({ type: "local", command: ["a"] })
+    expect(lifted.mcp.b).toEqual({ type: "remote", url: "https://x" })
+  })
+
+  test("a numeric mcp.timeout is dropped, because v1 cannot decode one there", () => {
     const lifted = liftNestedMcp({
       mcp: { timeout: 5000, servers: { a: { type: "local", command: ["a"] } } },
     }) as { mcp: Record<string, unknown> }
-    expect(lifted.mcp.timeout).toBe(5000)
+    expect(lifted.mcp).not.toHaveProperty("timeout")
     expect(lifted.mcp.a).toEqual({ type: "local", command: ["a"] })
+  })
+
+  test("a nested server literally named timeout survives as a server", () => {
+    const lifted = liftNestedMcp({
+      mcp: { servers: { timeout: { type: "local", command: ["x"] } } },
+    }) as { mcp: Record<string, unknown> }
+    expect(lifted.mcp.timeout).toEqual({ type: "local", command: ["x"] })
   })
 
   test("a v2 object-form timeout is dropped instead of leaving the file unloadable", () => {

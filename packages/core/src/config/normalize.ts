@@ -22,9 +22,11 @@ export function liftNestedMcp(input: unknown): unknown {
     ...rest,
     ...Object.fromEntries(Object.entries(servers).map(([name, value]) => [name, liftEntry(value)])),
   }
-  // v2's object-form timeout is not a v1 duration, and the point of the lift is that the
-  // file loads at all: drop the setting rather than leave the CLI unable to start.
-  if (lifted.timeout !== undefined && !isPositiveInt(lifted.timeout)) delete lifted.timeout
+  // v1 cannot decode a number or a v2 object in `mcp.timeout` (it reads the block as a map
+  // of server entries), so anything that is not itself a server keeps the file from loading.
+  // Dropping it loses the setting and keeps the CLI alive, which is the point of the lift.
+  // A server that happens to be named `timeout` is a server entry, so it survives.
+  if (lifted.timeout !== undefined && !isServerEntry(lifted.timeout)) delete lifted.timeout
   return { ...input, mcp: lifted }
 }
 
@@ -35,7 +37,12 @@ export function liftNestedMcp(input: unknown): unknown {
  */
 export function isNestedServerMap(value: unknown): value is Record<string, unknown> {
   if (!isRecord(value)) return false
-  return Object.values(value).every((entry) => isRecord(entry) && (entry.type === "local" || entry.type === "remote"))
+  return Object.values(value).every(isServerEntry)
+}
+
+/** A single MCP server config: `{ type: "local" | "remote", ... }`. */
+export function isServerEntry(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && (value.type === "local" || value.type === "remote")
 }
 
 function liftEntry(value: unknown) {
@@ -45,9 +52,6 @@ function liftEntry(value: unknown) {
   return { ...entry, enabled: disabled !== true }
 }
 
-function isPositiveInt(value: unknown) {
-  return typeof value === "number" && Number.isInteger(value) && value > 0
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
