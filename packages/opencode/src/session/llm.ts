@@ -285,6 +285,9 @@ export type StreamInput = {
   messages: ModelMessage[]
   small?: boolean
   tools: Record<string, Tool>
+  // Tool names that exist in `tools` but stay out of the request's advertised list until
+  // the model discovers them (see SessionTools.resolve).
+  deferredTools?: readonly string[]
   retries?: number
   toolChoice?: "auto" | "required" | "none"
   onRoute?: (model: Provider.Model) => Effect.Effect<void>
@@ -377,6 +380,9 @@ const live: Layer.Layer<
           format: input.user.format?.type,
         }),
       })
+      // Deferred tools are callable but unadvertised: keep them out of the request's tool
+      // list (and its context accounting) while `prepared.tools` can still execute them.
+      const deferred = new Set(input.deferredTools ?? [])
       const summarizedReasoning = ReasoningWatchdog.hasSummary(prepared.params.options, input.model)
       // Hard application-level cap for a single generation stream. The
       // provider request already carries maxOutputTokens, but a pathological
@@ -611,11 +617,18 @@ const live: Layer.Layer<
                 toolName: lower,
               }
             }
-            // A deferred tool called by its exact name: the tool exists but was never loaded,
-            // so the model has no way to know it is available. Discover it for this session
-            // and tell the model to retry — it is in the very next request. Any catalog
-            // failure falls through to the generic repair, so this can never make a call
-            // worse than it was.
+            // A deferred tool called by its exact name: it is built and callable in this
+            // request but was never advertised, so the model had no way to know it exists.
+            // Discover it for this session so later requests list it, and run the call now
+            // rather than bouncing the model back with a retry instruction.
+            if (deferred.has(failed.toolCall.toolName) && prepared.tools[failed.toolCall.toolName]) {
+              await bridge.promise(catalog.discover(input.sessionID, [failed.toolCall.toolName])).catch(() => undefined)
+              return failed.toolCall
+            }
+            // A deferred tool the request could not carry (permission-filtered out): discover
+            // it for this session and tell the model to retry — it is in the very next
+            // request. Any catalog failure falls through to the generic repair, so this can
+            // never make a call worse than it was.
             if (!prepared.tools[failed.toolCall.toolName]) {
               const entry = await bridge
                 .promise(catalog.get(failed.toolCall.toolName, input.sessionID))
@@ -656,7 +669,7 @@ const live: Layer.Layer<
             input.small,
             input.sessionID,
           ),
-          activeTools: Object.keys(prepared.tools).filter((x) => x !== "invalid"),
+          activeTools: Object.keys(prepared.tools).filter((x) => x !== "invalid" && !deferred.has(x)),
           tools: prepared.tools,
           toolChoice: input.toolChoice,
           maxOutputTokens: prepared.params.maxOutputTokens,

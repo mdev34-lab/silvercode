@@ -1953,7 +1953,7 @@ it.instance(
 )
 
 withMcpTools.instance(
-  "calling a deferred tool by name discovers it and reports it is now loaded",
+  "calling a deferred tool by name runs it and discovers it for later requests",
   () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig(providerCfg)
@@ -1976,18 +1976,20 @@ withMcpTools.instance(
       const result = yield* prompt.loop({ sessionID: session.id })
       const hits = yield* llm.hits
 
-      // the repair routed to `invalid` with a message that the tool now exists
+      // The call ran on the spot: the deferred tool is callable, just unadvertised, so the
+      // model is never bounced back with a "call it again" placeholder.
       const messages = yield* sessions.messages({ sessionID: session.id })
       const call = messages
         .flatMap((message) => message.parts)
-        .find((part) => part.type === "tool" && part.tool === "invalid")
+        .find((part) => part.type === "tool" && part.tool === "notes_search_notes")
       expect(call).toBeDefined()
       if (call?.type === "tool") {
         expect(call.state.status).toBe("completed")
-        if (call.state.status === "completed") {
-          expect(call.state.output).toContain("notes_search_notes exists and has been loaded")
-        }
+        if (call.state.status === "completed") expect(call.state.output).toContain("buy milk")
       }
+      expect(
+        messages.flatMap((message) => message.parts).find((part) => part.type === "tool" && part.tool === "invalid"),
+      ).toBeUndefined()
 
       // the repair discovered the tool, so the next request carries it
       expect(toolNames(hits[0]?.body)).not.toContain("notes_search_notes")
@@ -7049,7 +7051,7 @@ withMcpTools.instance(
       const seeded = yield* seed(chat.id)
       yield* user(chat.id, "Research notes and write a report")
       const { SessionTools } = yield* Effect.promise(() => import("../../src/session/tools"))
-      const tools = yield* SessionTools.resolve({
+      const { tools } = yield* SessionTools.resolve({
         agent: yield* agents.get("work"),
         model: yield* provider.getModel(ref.providerID, ref.modelID),
         session: chat,
@@ -7093,7 +7095,7 @@ withMcpTools.instance("an explicit permission deny still removes the MCP tool wh
     const seeded = yield* seed(chat.id)
     yield* user(chat.id, "Research notes and write a report")
     const { SessionTools } = yield* Effect.promise(() => import("../../src/session/tools"))
-    const tools = yield* SessionTools.resolve({
+    const { tools } = yield* SessionTools.resolve({
       agent: yield* agents.get("work"),
       model: yield* provider.getModel(ref.providerID, ref.modelID),
       session: chat,
