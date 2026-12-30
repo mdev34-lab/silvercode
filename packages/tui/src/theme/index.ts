@@ -295,7 +295,19 @@ export function resolveTheme(theme: ThemeJson, mode: "dark" | "light") {
     if (typeof c === "number") {
       return ansiToRgba(c)
     }
-    return resolveColor(c[mode], chain)
+    if (typeof c === "object" && c !== null) {
+      // A variant that omits the active mode used to index `undefined` here and
+      // surface as "undefined is not an object (evaluating 'c[mode]')" from the
+      // renderer, taking the whole TUI down. A single-variant theme is usable in
+      // either mode, so fall back to the other variant; only a variant with
+      // neither value is an error, and it names the mode.
+      const other = mode === "dark" ? "light" : "dark"
+      const variant = (c as Partial<Variant>)[mode] ?? (c as Partial<Variant>)[other]
+      if (variant === undefined)
+        throw new Error(`Color variant has neither a "${mode}" nor a "${other}" value: ${JSON.stringify(c)}`)
+      return resolveColor(variant, chain)
+    }
+    throw new Error(`Invalid color value: ${JSON.stringify(c)}`)
   }
 
   const special = new Set<string>([
