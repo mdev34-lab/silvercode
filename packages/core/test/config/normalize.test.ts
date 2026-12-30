@@ -20,10 +20,30 @@ describe("config normalization: nested mcp servers", () => {
 
   test("a nested entry keeps its siblings and the rest of the mcp block", () => {
     const lifted = liftNestedMcp({
+      mcp: { timeout: 5000, servers: { a: { type: "local", command: ["a"] } } },
+    }) as { mcp: Record<string, unknown> }
+    expect(lifted.mcp.timeout).toBe(5000)
+    expect(lifted.mcp.a).toEqual({ type: "local", command: ["a"] })
+  })
+
+  test("a v2 object-form timeout is dropped instead of leaving the file unloadable", () => {
+    const lifted = liftNestedMcp({
       mcp: { timeout: { request: 5000 }, servers: { a: { type: "local", command: ["a"] } } },
     }) as { mcp: Record<string, unknown> }
-    expect(lifted.mcp.timeout).toEqual({ request: 5000 })
+    expect(lifted.mcp).not.toHaveProperty("timeout")
     expect(lifted.mcp.a).toEqual({ type: "local", command: ["a"] })
+  })
+
+  test("a server literally named servers is not mistaken for the wrapper", () => {
+    const flat = { mcp: { servers: { type: "local", command: ["x"] } } }
+    expect(liftNestedMcp(flat)).toBe(flat)
+  })
+
+  test("a wrapper holding anything that is not a server entry is not lifted", () => {
+    const mixed = { mcp: { servers: { a: { type: "local", command: ["a"] }, b: "nope" } } }
+    expect(liftNestedMcp(mixed)).toBe(mixed)
+    const disabledOnly = { mcp: { servers: { a: { command: ["a"] } } } }
+    expect(liftNestedMcp(disabledOnly)).toBe(disabledOnly)
   })
 
   test("a flat config is untouched", () => {

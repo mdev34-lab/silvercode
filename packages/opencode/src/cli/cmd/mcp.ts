@@ -18,6 +18,7 @@ import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
 import { modify, applyEdits, parse } from "jsonc-parser"
+import { isNestedServerMap } from "@opencode-ai/core/config/normalize"
 import { Filesystem } from "@/util/filesystem"
 import { Effect } from "effect"
 
@@ -418,19 +419,26 @@ async function resolveConfigPath(baseDir: string, global = false) {
 function flattenNestedServers(text: string) {
   const parsed = parse(text, [], { allowTrailingComma: true }) as { mcp?: Record<string, unknown> } | undefined
   const nested = parsed?.mcp?.servers
-  if (!nested || typeof nested !== "object" || Array.isArray(nested)) return text
-  const { servers, ...rest } = parsed?.mcp ?? {}
-  const lifted = Object.fromEntries(
-    Object.entries(nested as Record<string, unknown>).map(([key, value]) => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return [key, value]
-      const { disabled, ...entry } = value as Record<string, unknown>
-      return [key, disabled === undefined ? entry : { ...entry, enabled: disabled !== true }]
-    }),
-  )
-  return applyEdits(
-    text,
-    modify(text, ["mcp"], { ...rest, ...lifted }, { formattingOptions: { tabSize: 2, insertSpaces: true } }),
-  )
+  // Same guard as the loader: a server literally named `servers` is a flat entry, and
+  // rewriting it as a wrapper would delete it.
+  if (!isNestedServerMap(nested)) return text
+  // Edit each entry in place instead of replacing the whole `mcp` node, so comments
+  // inside the block survive the rewrite.
+  const edits = [
+    ...modify(text, ["mcp", "servers"], undefined, { formattingOptions: { tabSize: 2, insertSpaces: true } }),
+    ...Object.entries(nested).flatMap(([key, value]) =>
+      modify(text, ["mcp", key], liftNestedEntry(value), {
+        formattingOptions: { tabSize: 2, insertSpaces: true },
+      }),
+    ),
+  ]
+  return applyEdits(text, edits)
+}
+
+function liftNestedEntry(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value
+  const { disabled, ...entry } = value as Record<string, unknown>
+  return disabled === undefined ? entry : { ...entry, enabled: disabled !== true }
 }
 
 async function addMcpToConfig(name: string, mcpConfig: ConfigMCPV1.Info, configPath: string) {
@@ -445,6 +453,11 @@ async function addMcpToConfig(name: string, mcpConfig: ConfigMCPV1.Info, configP
     formattingOptions: { tabSize: 2, insertSpaces: true },
   })
   const result = applyEdits(text, edits)
+  // Refuse to write a file the next command could not load: the config gates every
+  // command, so a broken write would be repaired only by hand.
+  if (parse(result, [], { allowTrailingComma: true }) === undefined) {
+    throw new Error(`refusing to write ${configPath}: the edited config no longer parses`)
+  }
 
   await Filesystem.write(configPath, result)
 
