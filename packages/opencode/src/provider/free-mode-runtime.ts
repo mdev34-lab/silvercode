@@ -3,6 +3,7 @@ import { FreeModePreference } from "@opencode-ai/core/session/free-mode-preferen
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { FreeRoute } from "@opencode-ai/core/provider/free-route"
+import { FreeModeCooldown } from "./free-mode-cooldown"
 import { Database } from "@opencode-ai/core/database/database"
 import { Auth } from "@/auth"
 import { Config } from "@/config/config"
@@ -420,9 +421,19 @@ export const select = Effect.fn("FreeModeRuntime.select")(function* (pins: strin
         })
       }
       if (response.status === 429 || response.status >= 500) {
+        const now = Date.now()
+        // The refusal body says whether this recovers in seconds or only when a daily
+        // quota resets. Read a bounded copy; the response itself is handed back intact.
+        const body =
+          response.status === 429 ? await response.clone().text().then((text) => text.slice(0, 2000), () => "") : ""
+        const wait = FreeModeCooldown.forResponse({
+          status: response.status,
+          retryAfter: response.headers.get("retry-after"),
+          body,
+          now,
+        })
         const prior = cooldowns.get(directory) ?? new Map<string, number>()
-        const seconds = Number(response.headers.get("retry-after"))
-        prior.set(id, Date.now() + (Number.isFinite(seconds) && seconds > 0 ? Math.min(300, seconds) * 1000 : 15_000))
+        prior.set(id, now + wait)
         cooldowns.set(directory, prior)
       }
       return response
