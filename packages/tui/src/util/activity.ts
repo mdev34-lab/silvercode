@@ -2,15 +2,14 @@ import type { AssistantMessage, Message, Part, ReasoningPart, ToolPart } from "@
 
 const ACTIVITY_ID_PREFIX = "act-"
 
-// Orchestration/protocol tools — turn/task completion, todo-management
-// bookkeeping, and subagent delegation — represent control flow rather than
-// concrete user-facing work. They are not members of an activity group, so
-// they are excluded from activity counting and rendering: the "Working... N
+// Turn completion, todo bookkeeping, subagent delegation, and questions to
+// the user are transcript boundaries, not work to summarize. They are excluded
+// from activity counting and rendering: the "Working... N
 // tool calls" summary reflects meaningful work only. The transcript renders
 // every excluded call as its own native top-level row instead (see
 // computeActivityGroups), which keeps them available to the
 // transcript/session system and makes them boundaries of the run they land in.
-export const NON_WORK_TOOLS = new Set<string>(["finish", "todowrite", "todoread", "task"])
+export const NON_WORK_TOOLS = new Set<string>(["finish", "todowrite", "todoread", "task", "question"])
 
 export type ActivityItem = {
   message: AssistantMessage
@@ -64,7 +63,7 @@ export type ActivityRow = {
 // A group is a maximal run of tool and reasoning parts that belong to one
 // logical task in the conversation stream. The invariant is that a group only
 // spans the parts it owns: user messages, visible assistant text, and
-// orchestration/protocol tool calls (see NON_WORK_TOOLS) are rendered by the
+// non-work tool calls (see NON_WORK_TOOLS) are rendered by the
 // transcript as their own top-level rows, so any of them ends the run it lands
 // in instead of being nested inside it. A text part ends the run only when it
 // renders visible content: providers routinely persist empty text parts around

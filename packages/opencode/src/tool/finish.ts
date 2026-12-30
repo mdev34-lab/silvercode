@@ -19,6 +19,12 @@ import { Agent } from "../agent/agent"
 import { Permission } from "@/permission"
 import { resultChunks, textResult, TEXT_RESULT_TAG } from "@/session/subagent-result"
 
+export const STRICT_FINISH_DESCRIPTION =
+  "End your turn by reporting the outcome. You MUST call this tool exactly once at the end of every reply; text alone does not complete the turn. Call it last, never for partial progress or to ask a question."
+
+export const CONVERSATIONAL_FINISH_DESCRIPTION =
+  "For a direct answer, including after tool discovery or reading saved memory, reply in text; no finish call is needed. For work using other tools, call finish last with the user-facing outcome, not a recap of tool calls."
+
 const DeclaredReasons = ["success", "waiting_for_subagent", "subagent_wait", "failure"] as const
 
 export const Reason = Schema.Literals(DeclaredReasons)
@@ -162,7 +168,7 @@ export const FinishTool = Tool.define(
     const permission = yield* Permission.Service
 
     return {
-      description: DESCRIPTION,
+      description: `${STRICT_FINISH_DESCRIPTION}\n\n${DESCRIPTION}`,
       parameters: Parameters,
       execute: (
         params: Schema.Schema.Type<typeof Parameters>,

@@ -37,7 +37,7 @@ const AgentSchema = Schema.StructWithRest(
     maxSteps: Schema.optional(PositiveInt).annotate({ description: "@deprecated Use 'steps' field instead." }),
     finishTool: Schema.optional(Schema.Boolean).annotate({
       description:
-        "Require the finish tool to complete a task (default: true). When false, tasks also end whenever the model stops responding.",
+        "Require explicit finish at the end of every turn when true; hide finish and allow ordinary end-of-stream when false. By default, top-level Work can end with a clean direct text reply; other work and subagents use explicit finish.",
     }),
     background: Schema.optional(Schema.Boolean).annotate({
       description:

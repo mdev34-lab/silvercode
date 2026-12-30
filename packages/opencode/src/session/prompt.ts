@@ -20,6 +20,11 @@ import { Plugin } from "../plugin"
 import { MAX_STEPS_PROMPT } from "@opencode-ai/core/session/runner/max-steps"
 import { ToolRegistry } from "@/tool/registry"
 import { ToolCatalog } from "@/tool/catalog"
+import { TuiEvent } from "@/server/tui-event"
+import { MemoryRuntime } from "@/memory/runtime"
+import { feedback as memoryFeedback } from "@/memory/learning"
+import { RecallDrain } from "@/memory/recall"
+import { search as searchMemory } from "@/memory/semantic"
 import { MCP } from "../mcp"
 import { LSP } from "@/lsp/lsp"
 import { ulid } from "ulid"
@@ -73,6 +78,8 @@ import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { FinishTool, readTermination } from "@/tool/finish"
 import PROMPT_REVIEW_LOOP from "./prompt/review-loop.txt"
 import { declaresFileWrites } from "@opencode-ai/core/review-loop"
+import { conversationalFinish, canEndWithText } from "./finish-policy"
+import SESSION_CONTINUITY from "./prompt/session-continuity.txt"
 
 // The todo scope contract is always sent. The Review Loop policy and non-fast
 // effort blocks wait until the session has written files; fast work guidance is
@@ -293,7 +300,26 @@ const generationTarget = (
   // Compaction is runner-owned work for the current execution. It must remain
   // visible even when a finished nudge or tool step would otherwise keep the
   // older prompt selected.
-  const compactionTask = users.findLast((message) => isCompactionTask(message) && !answered(messages, message.info.id))
+  // A compaction task only continues work that is still owed. When the turn it
+  // belongs to already completed (its finish call ran), the task is dead
+  // weight: selecting it makes the run re-derive that finished turn, exit on
+  // the completed finish, and leave a newer waiting prompt unanswered - which
+  // the caller then surfaces as "the session made no progress". A waiting
+  // prompt owns the next generation in that case.
+  const compactionTask = users.findLast((message) => {
+    if (!isCompactionTask(message) || answered(messages, message.info.id)) return false
+    const owner = compactionPromptID(messages, message.info.id) ?? lineage(message.info.id)
+    const finished = messages.some(
+      (candidate) =>
+        candidate.info.role === "assistant" &&
+        candidate.info.parentID !== undefined &&
+        lineage(candidate.info.parentID) === owner &&
+        candidate.parts.some(
+          (part) => part.type === "tool" && part.tool === FinishTool.id && part.state.status === "completed",
+        ),
+    )
+    return !finished
+  })
   if (compactionTask) return compactionTask
   // A retained queued input must not displace the interrupted execution while
   // its caller is still waiting for the replay to settle. The agent's finish
@@ -1619,6 +1645,12 @@ const layer = Layer.effect(
       return { info, parts }
     }, Effect.scoped)
 
+    const memoryWriteFailed = (message: string) =>
+      Effect.gen(function* () {
+        yield* Effect.logWarning(message)
+        yield* events.publish(TuiEvent.ToastShow, { variant: "warning", message, duration: 5000 }).pipe(Effect.ignore)
+      })
+
     const promptWithEpoch = Effect.fn("SessionPrompt.prompt")(function* (input: PromptInput, initialEpoch?: number) {
       // A prompt submitted right after ESC can race with the abort's epoch bump.
       // If a cancel is still settling, wait for it before capturing the epoch so
@@ -1629,7 +1661,33 @@ const layer = Layer.effect(
       const epoch = initialEpoch ?? (yield* state.cancelEpoch(input.sessionID))
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       yield* revert.cleanup(session)
+      const memoryText =
+        MemoryRuntime.enabled() && initialEpoch === undefined && !session.parentID && input.noReply !== true
+          ? MemoryRuntime.userText(input.parts)
+          : ""
+      const memoryWork =
+        memoryText && MemoryRuntime.needsWork(memoryText)
+          ? yield* sessions.messages({ sessionID: input.sessionID, limit: 24 }).pipe(
+              Effect.map(MemoryRuntime.priorWork),
+              Effect.catch(() => Effect.succeed(undefined)),
+            )
+          : undefined
       const message = yield* createUserMessage(input)
+      if (memoryText) {
+        const note = memoryFeedback({
+          text: memoryText,
+          work: memoryWork,
+          source: { session: session.id, message: message.info.id },
+        })
+        if (note) {
+          const key = MemoryRuntime.projectKey(session.projectID, session.directory)
+          yield* MemoryRuntime.access((store) => store.save(key, note)).pipe(
+            Effect.catch(() =>
+              memoryWriteFailed("Silvercode could not save the memory. The current task will continue."),
+            ),
+          )
+        }
+      }
       yield* sessions.touch(input.sessionID)
 
       const permissions: PermissionV1.Rule[] = []
@@ -1804,6 +1862,8 @@ const layer = Layer.effect(
       function* (sessionID: SessionID) {
         const ctx = yield* InstanceState.context
         let structured: unknown
+        const memorizedTasks = new Map<string, string>()
+        const memoryRecall = new RecallDrain()
         // Durable markers supply prompt-scoped budgets and re-entry state. The
         // local overlay only bridges a write that the next history read has not
         // observed yet; executionOrder resolves persisted clock rollback.
@@ -1991,11 +2051,8 @@ const layer = Layer.effect(
               (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
             ) ?? false
 
-          // Finish-tool gating: agents with finishTool enabled (the default) may
-          // only end their turn by calling the finish tool. Random end-of-stream
-          // stops are resisted — the model is nudged and the loop continues —
-          // until finish completes, an interrupt or error ends the turn, or the
-          // agent's step cap is reached.
+          // Keep explicit completion for work and subagents. Default top-level
+          // Work can also end a conversational turn on a clean text reply.
           const activeAgent = yield* agents.get(lastUser.agent)
           const finishRequired = activeAgent !== undefined && activeAgent.finishTool !== false
           const completedFinish = own
@@ -2068,6 +2125,7 @@ const layer = Layer.effect(
             if (
               finishRequired &&
               !completedFinish &&
+              !(conversationalFinish(activeAgent, session) && canEndWithText(lastAssistantMsg, own)) &&
               orphan === undefined &&
               lastAssistant.error === undefined &&
               step < (activeAgent?.steps ?? Infinity)
@@ -2337,6 +2395,7 @@ const layer = Layer.effect(
               session,
               model,
               processor: handle,
+              userTools: lastUser.tools,
               bypassAgentCheck,
               messages: request,
               promptOps,
@@ -2412,11 +2471,50 @@ const layer = Layer.effect(
             )
             const showEffortProcess =
               agent.name !== "think" && !isReviewAgent(agent.name) && (sessionWroteFiles || effort === "fast")
+            const memory =
+              MemoryRuntime.enabled() && !session.parentID
+                ? yield* Effect.gen(function* () {
+                    const fromView = request.find((item) => item.info.id === root)
+                    const current = MemoryRuntime.userText(fromView?.parts ?? [])
+                    if (current) memorizedTasks.set(root, current)
+                    if (!fromView && !memorizedTasks.has(root)) {
+                      // Compaction can move the original prompt out of the model projection.
+                      // Read its durable row once per run; never store the transcript here.
+                      const found = yield* sessions.findMessage(sessionID, (item) => item.info.id === root)
+                      const text = Option.isSome(found) ? MemoryRuntime.userText(found.value.parts) : ""
+                      memorizedTasks.set(root, text)
+                    }
+                    const project = MemoryRuntime.projectKey(session.projectID, session.directory)
+                    const task = memorizedTasks.get(root) || MemoryRuntime.userText(lastUserMsg?.parts ?? [])
+                    return yield* MemoryRuntime.access((store) =>
+                      memoryRecall.prepare(
+                        store,
+                        {
+                          root,
+                          project,
+                          session: sessionID,
+                          task,
+                          visible: [
+                            ...instructions,
+                            ...request.slice(-16).map((item) => MemoryRuntime.userText(item.parts).slice(0, 1500)),
+                          ].join("\n"),
+                        },
+                        (db, input) =>
+                          searchMemory(db, input.project, input.task, {
+                            confirmed: true,
+                            excludeSession: input.session,
+                          }),
+                      ),
+                    )
+                  }).pipe(Effect.catch(() => Effect.succeed(undefined)))
+                : undefined
             const system = [
               ...env,
               ...instructions,
+              ...(memory ? [memory.text] : []),
               ...(mcpInstructions ? [mcpInstructions] : []),
               ...(toolOverview ? [toolOverview] : []),
+              ...(!session.parentID && agent.name === "work" ? [SESSION_CONTINUITY] : []),
               ...(skills ? [skills] : []),
               ...(delegation ? [delegation] : []),
               ...(isDefaultPrimary ? [PROMPT_SCOPE_CONTRACT] : []),
@@ -2495,6 +2593,13 @@ const layer = Layer.effect(
               model,
               toolChoice: format.type === "json_schema" ? "required" : undefined,
             })
+
+            if (memory && !handle.message.error) {
+              const project = MemoryRuntime.projectKey(session.projectID, session.directory)
+              yield* MemoryRuntime.access((store) =>
+                memoryRecall.markUsed(store, project, `${sessionID}:${root}`, memory.ids),
+              ).pipe(Effect.ignore)
+            }
 
             if (handle.resuming) {
               resumeAttempts++
@@ -2639,7 +2744,7 @@ const layer = Layer.effect(
             }
             return "continue" as const
           }).pipe(
-            Effect.ensuring(instruction.clear(handle.message.id)),
+            Effect.ensuring(Effect.andThen(catalog.release(sessionID), instruction.clear(handle.message.id))),
             Effect.onInterrupt(() => finalizeInterruptedAssistant),
           )
           // This generation answered the continuation this run injected, when
@@ -2650,6 +2755,20 @@ const layer = Layer.effect(
             Effect.catch(() => Effect.succeed(undefined)),
           )
           if (generated) {
+            const notes = MemoryRuntime.enabled() && !session.parentID ? MemoryRuntime.toolNotes(generated) : []
+            const final =
+              MemoryRuntime.enabled() && !session.parentID
+                ? MemoryRuntime.finalizationNote(generated, memorizedTasks.get(root) ?? "")
+                : undefined
+            if (final) notes.push(final)
+            if (notes.length) {
+              const key = MemoryRuntime.projectKey(session.projectID, session.directory)
+              yield* MemoryRuntime.access((store) => notes.map((note) => store.save(key, note))).pipe(
+                Effect.catch(() =>
+                  memoryWriteFailed("Silvercode could not save all test observations. The current task will continue."),
+                ),
+              )
+            }
             local.set(msg.id, generated)
             unobserved.delete(msg.id)
           }
