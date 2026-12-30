@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Store } from "../../src/memory/store"
+import * as MemoryRuntime from "../../src/memory/runtime"
 
 const entry = fileURLToPath(new URL("../../src/index.ts", import.meta.url))
 const root = path.dirname(path.dirname(entry))
@@ -220,3 +221,12 @@ test("new runtime and model receive correction only in the same project", async 
     await fs.rm(home, { force: true, recursive: true })
   }
 }, 120_000)
+
+test("the runtime no longer turns a finished run into a memory row", () => {
+  // A finished run's outcome already lives in the transcript. Every finish used to
+  // store an episodic "finish <first words>" row carrying the agent-declared result,
+  // which buried the notes that came from observed signals (acceptance test Dec 29:
+  // three of four rows were finish noise at zero usage). Owner's decision, Dec 30:
+  // stop writing them. Guard the removal so the write path cannot come back silently.
+  expect(Object.keys(MemoryRuntime)).not.toContain("finalizationNote")
+})

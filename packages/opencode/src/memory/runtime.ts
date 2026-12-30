@@ -4,7 +4,7 @@ import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
-import { compact, words, type Note, type Store } from "./store"
+import { compact, type Note, type Store } from "./store"
 import { technical } from "./learning"
 import { ShellID } from "@/tool/shell/id"
 
@@ -133,26 +133,6 @@ export function toolNotes(message: SessionV1.WithParts) {
       return note ? [note] : []
     })
     .slice(0, 4)
-}
-
-export function finalizationNote(message: SessionV1.WithParts, task: string): Note | undefined {
-  const part = message.parts.findLast(
-    (entry) => entry.type === "tool" && entry.tool === "finish" && entry.state.status === "completed",
-  )
-  if (!task || part?.type !== "tool" || part.state.status !== "completed") return undefined
-  const reason = part.state.input.reason
-  const result = part.state.input.result
-  if (typeof result !== "string" || !["success", "failure", "subagent_wait", "waiting_for_subagent"].includes(reason))
-    return undefined
-  const text = compact(result, 210)
-  if (!text) return undefined
-  return {
-    scope: "project",
-    category: "episodic",
-    topic: `finish ${words(task).slice(0, 8).join(" ").slice(0, 85)}`,
-    content: `Agent-declared result (${reason}, not independently verified): ${text}`,
-    source: { session: message.info.sessionID, message: message.info.id, signal: "agent", event: part.id },
-  }
 }
 
 export * as MemoryRuntime from "./runtime"

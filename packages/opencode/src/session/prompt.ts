@@ -2755,12 +2755,12 @@ const layer = Layer.effect(
             Effect.catch(() => Effect.succeed(undefined)),
           )
           if (generated) {
+            // A finished run's outcome already lives in the transcript, so it is not
+            // copied into memory: an episodic "finish <first words>" row per run buried
+            // the notes that came from observed signals (acceptance test Dec 29: three
+            // of four rows were finish noise at zero usage). Only observed tool outcomes
+            // are recorded here.
             const notes = MemoryRuntime.enabled() && !session.parentID ? MemoryRuntime.toolNotes(generated) : []
-            const final =
-              MemoryRuntime.enabled() && !session.parentID
-                ? MemoryRuntime.finalizationNote(generated, memorizedTasks.get(root) ?? "")
-                : undefined
-            if (final) notes.push(final)
             if (notes.length) {
               const key = MemoryRuntime.projectKey(session.projectID, session.directory)
               yield* MemoryRuntime.access((store) => notes.map((note) => store.save(key, note))).pipe(
