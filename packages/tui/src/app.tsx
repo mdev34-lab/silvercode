@@ -1187,16 +1187,6 @@ function App(props: { onSnapshot?: () => Promise<string[]>; memory?: MemoryLoade
   // "?" is a printable key, so it only opens help when the prompt cannot take
   // it: unfocused, or focused and still empty. Typing a question mark mid-prompt
   // keeps going to the textarea.
-  useBindings(() => ({
-    mode: OPENCODE_BASE_MODE,
-    enabled: () => {
-      const current = promptRef.current
-      if (!current?.focused) return true
-      return current.current.input === ""
-    },
-    bindings: tuiConfig.keybinds.gather("app_help", ["help.show"]),
-  }))
-
   event.on("tui.command.execute", (evt, { workspace }) => {
     if (workspace !== project.workspace.current()) return
     keymap.dispatchCommand(evt.properties.command)
