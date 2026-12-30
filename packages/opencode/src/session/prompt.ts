@@ -2390,7 +2390,7 @@ const layer = Layer.effect(
             const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
             const promptOps = yield* ops()
 
-            const tools = yield* SessionTools.resolve({
+            const { tools, deferred } = yield* SessionTools.resolve({
               agent,
               session,
               model,
@@ -2539,10 +2539,12 @@ const layer = Layer.effect(
               messages: request,
               envelope: {
                 system,
-                tools: Object.entries(tools).map(([name, tool]) => ({
-                  name,
-                  description: (tool as { description?: string }).description,
-                })),
+                tools: Object.entries(tools)
+                  .filter(([name]) => !deferred.has(name))
+                  .map(([name, tool]) => ({
+                    name,
+                    description: (tool as { description?: string }).description,
+                  })),
                 extra: isLastStep ? [MAX_STEPS_PROMPT] : [],
               },
               model,
@@ -2590,6 +2592,7 @@ const layer = Layer.effect(
                 ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
               ],
               tools,
+              deferredTools: [...deferred],
               model,
               toolChoice: format.type === "json_schema" ? "required" : undefined,
             })
