@@ -424,8 +424,7 @@ export const select = Effect.fn("FreeModeRuntime.select")(function* (pins: strin
         const now = Date.now()
         // The refusal body says whether this recovers in seconds or only when a daily
         // quota resets. Read a bounded copy; the response itself is handed back intact.
-        const body =
-          response.status === 429 ? await response.clone().text().then((text) => text.slice(0, 2000), () => "") : ""
+        const body = response.status === 429 || response.status >= 500 ? await FreeModeCooldown.readBody(response) : ""
         const wait = FreeModeCooldown.forResponse({
           status: response.status,
           retryAfter: response.headers.get("retry-after"),

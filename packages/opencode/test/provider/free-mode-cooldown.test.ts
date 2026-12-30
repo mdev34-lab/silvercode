@@ -34,8 +34,25 @@ test("a quota refusal late in the day still holds for a usable floor", () => {
   )
 })
 
-test("a server error body that mentions quota stays on the transient path", () => {
-  expect(FreeModeCooldown.forResponse({ status: 500, body: "quota backend unavailable", now })).toBe(
-    FreeModeCooldown.TRANSIENT_MS,
-  )
+test("a 5xx reporting a spent allowance holds like a quota refusal", () => {
+  const body = JSON.stringify({ error: { message: "insufficient quota for this account" } })
+  expect(FreeModeCooldown.forResponse({ status: 503, body, now })).toBe(Date.UTC(2026, 11, 31) - now)
+})
+
+test("retry-after does not shorten a quota hold", () => {
+  const body = JSON.stringify({ error: { message: "free-models-per-day exceeded" } })
+  expect(FreeModeCooldown.forResponse({ status: 429, retryAfter: "60", body, now })).toBe(Date.UTC(2026, 11, 31) - now)
+})
+
+test("retry-after in HTTP-date form is honored", () => {
+  const until = new Date(now + 120_000).toUTCString()
+  expect(FreeModeCooldown.forResponse({ status: 429, retryAfter: until, now })).toBeGreaterThan(60_000)
+  expect(FreeModeCooldown.forResponse({ status: 429, retryAfter: until, now })).toBeLessThanOrEqual(121_000)
+})
+
+test("the refusal body read is bounded and leaves the response body intact", async () => {
+  const response = new Response("x".repeat(50_000))
+  const text = await FreeModeCooldown.readBody(response)
+  expect(text.length).toBeLessThanOrEqual(FreeModeCooldown.BODY_LIMIT)
+  expect((await response.text()).length).toBe(50_000)
 })
