@@ -69,6 +69,7 @@ import * as Model from "./util/model"
 import { ArgsProvider, useArgs, type Args } from "./context/args"
 import open from "open"
 import { PromptRefProvider, usePromptRef } from "./context/prompt"
+import { helpShortcutEnabled } from "./util/help-shortcut"
 import { TuiConfigProvider, useTuiConfig, type TuiConfig } from "./config"
 import { createTuiApiAdapters } from "./plugin/adapters"
 import { createTuiApi } from "./plugin/api"
@@ -1189,11 +1190,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; memory?: MemoryLoade
   // keeps going to the textarea.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: () => {
-      const current = promptRef.current
-      if (!current?.focused) return true
-      return current.current.input === ""
-    },
+    enabled: () => helpShortcutEnabled(promptRef.current),
     bindings: tuiConfig.keybinds.gather("app_help", ["help.show"]),
   }))
 
