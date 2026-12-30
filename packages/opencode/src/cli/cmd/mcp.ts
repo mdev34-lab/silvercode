@@ -18,7 +18,7 @@ import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
 import { modify, applyEdits, parse, type ParseError } from "jsonc-parser"
-import { isNestedServerMap } from "@opencode-ai/core/config/normalize"
+import { isNestedServerMap, isServerEntry } from "@opencode-ai/core/config/normalize"
 import { Filesystem } from "@/util/filesystem"
 import { Effect } from "effect"
 
@@ -433,6 +433,14 @@ function flattenNestedServers(text: string) {
       next,
       modify(next, ["mcp", key], liftNestedEntry(value), { formattingOptions: formatting }),
     )
+  }
+  // The loader drops a timeout v1 cannot decode only while the file still has a `servers`
+  // wrapper to trigger the lift. Once this rewrite removes the wrapper, nothing would drop
+  // it again and the file would stop loading, so apply the same rule here: a timeout that
+  // is not itself a server entry goes.
+  const current = parse(next, [], { allowTrailingComma: true }) as { mcp?: Record<string, unknown> } | undefined
+  if (current?.mcp?.timeout !== undefined && !isServerEntry(current.mcp.timeout)) {
+    next = applyEdits(next, modify(next, ["mcp", "timeout"], undefined, { formattingOptions: formatting }))
   }
   return next
 }
