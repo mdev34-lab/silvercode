@@ -1999,6 +1999,43 @@ withMcpTools.instance(
   20_000,
 )
 
+withMcpTools.instance(
+  "a denied deferred tool called by name is not discovered for later requests",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        permission: { "*": "allow", notes_search_notes: "deny" },
+      }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({ title: "Deferred denied" })
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        noReply: true,
+        parts: [{ type: "text", text: "list my notes" }],
+      })
+      // The model calls the deferred MCP tool by name even though it is denied.
+      yield* llm.tool("notes_search_notes", { query: "milk" })
+      yield* llm.text("done")
+
+      const result = yield* prompt.loop({ sessionID: session.id })
+      const hits = yield* llm.hits
+
+      // Denied: the call does not run, and the tool stays out of the next request.
+      const messages = yield* sessions.messages({ sessionID: session.id })
+      const call = messages
+        .flatMap((message) => message.parts)
+        .find((part) => part.type === "tool" && part.tool === "notes_search_notes")
+      expect(call).toBeUndefined()
+      expect(toolNames(hits[0]?.body)).not.toContain("notes_search_notes")
+      expect(toolNames(hits[1]?.body)).not.toContain("notes_search_notes")
+      expect(result.info.role).toBe("assistant")
+    }),
+  20_000,
+)
+
 it.instance(
   "three identical shell failures across separate generation steps reach the denied doom-loop permission",
   () =>

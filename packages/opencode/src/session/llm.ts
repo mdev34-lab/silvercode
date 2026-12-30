@@ -6,7 +6,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { Context, Effect, Layer } from "effect"
 import * as Stream from "effect/Stream"
-import { streamText, wrapLanguageModel, type ModelMessage, type Tool } from "ai"
+import { streamText, wrapLanguageModel, NoSuchToolError, type ModelMessage, type Tool } from "ai"
 import type { LLMEvent } from "@opencode-ai/llm"
 import { LLMClient } from "@opencode-ai/llm/route"
 import type { LLMClientService } from "@opencode-ai/llm/route"
@@ -383,6 +383,10 @@ const live: Layer.Layer<
       // Deferred tools are callable but unadvertised: keep them out of the request's tool
       // list (and its context accounting) while `prepared.tools` can still execute them.
       const deferred = new Set(input.deferredTools ?? [])
+      const advertised =
+        deferred.size === 0
+          ? prepared.tools
+          : Object.fromEntries(Object.entries(prepared.tools).filter(([name]) => !deferred.has(name)))
       const summarizedReasoning = ReasoningWatchdog.hasSummary(prepared.params.options, input.model)
       // Hard application-level cap for a single generation stream. The
       // provider request already carries maxOutputTokens, but a pathological
@@ -530,7 +534,9 @@ const live: Layer.Layer<
           auth: info,
           llmClient,
           messages: prepared.messages,
-          tools: prepared.tools,
+          // The native adapter advertises whatever it is handed, so deferred tools stay out
+          // of its list exactly as they stay out of the AI SDK request.
+          tools: advertised,
           toolChoice: input.toolChoice,
           temperature: prepared.params.temperature,
           topP: prepared.params.topP,
@@ -621,7 +627,11 @@ const live: Layer.Layer<
             // request but was never advertised, so the model had no way to know it exists.
             // Discover it for this session so later requests list it, and run the call now
             // rather than bouncing the model back with a retry instruction.
-            if (deferred.has(failed.toolCall.toolName) && prepared.tools[failed.toolCall.toolName]) {
+            if (
+              NoSuchToolError.isInstance(failed.error) &&
+              deferred.has(failed.toolCall.toolName) &&
+              prepared.tools[failed.toolCall.toolName]
+            ) {
               await bridge.promise(catalog.discover(input.sessionID, [failed.toolCall.toolName])).catch(() => undefined)
               return failed.toolCall
             }
@@ -633,7 +643,13 @@ const live: Layer.Layer<
               const entry = await bridge
                 .promise(catalog.get(failed.toolCall.toolName, input.sessionID))
                 .catch(() => undefined)
-              if (entry?.deferred) {
+              // A denied tool stays out of the request, so nothing here should unlock it:
+              // discovering it would only put it back in front of a model that cannot use it.
+              const denied = Permission.disabled(
+                [failed.toolCall.toolName],
+                Permission.merge(input.agent.permission ?? [], input.permission ?? []),
+              ).has(failed.toolCall.toolName)
+              if (entry?.deferred && !denied) {
                 await bridge.promise(catalog.discover(input.sessionID, [entry.id])).catch(() => undefined)
                 return {
                   ...failed.toolCall,

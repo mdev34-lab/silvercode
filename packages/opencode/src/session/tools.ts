@@ -149,15 +149,16 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         return run.promise(
           Effect.gen(function* () {
             const ctx = context(args, options)
-            // A deferred tool reached by its exact name runs here; unlocking it for the
-            // session means the next request advertises it like any other loaded tool.
-            if (entry.deferred) yield* catalog.discover(input.session.id, [item.id])
             yield* plugin.trigger(
               "tool.execute.before",
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
               { args },
             )
             const result = yield* item.execute(args, ctx)
+            // A deferred tool reached by its exact name ran here, so the session has it:
+            // the next request advertises it like any other loaded tool. Discovery comes
+            // after execution so a tool that was denied or failed is not unlocked.
+            if (entry.deferred) yield* catalog.discover(input.session.id, [item.id])
             const output = {
               ...result,
               attachments: result.attachments?.map((attachment) => ({
@@ -481,7 +482,6 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       run.promise(
         Effect.gen(function* () {
           const ctx = context(args, opts)
-          if (catalogEntry.deferred) yield* catalog.discover(input.session.id, [key])
           yield* plugin.trigger(
             "tool.execute.before",
             { tool: key, sessionID: ctx.sessionID, callID: opts.toolCallId },
@@ -500,6 +500,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               },
             }),
           )
+          if (catalogEntry.deferred) yield* catalog.discover(input.session.id, [key])
           yield* plugin.trigger(
             "tool.execute.after",
             { tool: key, sessionID: ctx.sessionID, callID: opts.toolCallId, args },
