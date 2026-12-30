@@ -17,7 +17,7 @@ import { InstanceRef } from "@/effect/instance-ref"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
-import { modify, applyEdits } from "jsonc-parser"
+import { modify, applyEdits, parse } from "jsonc-parser"
 import { Filesystem } from "@/util/filesystem"
 import { Effect } from "effect"
 
@@ -409,11 +409,36 @@ async function resolveConfigPath(baseDir: string, global = false) {
   return candidates[0]
 }
 
+/**
+ * A file written by a build that nested servers under `mcp.servers` still loads
+ * (the loader lifts them), but writing a new server into it would leave the old
+ * block on disk. Rewrite it flat so the file matches the schema it is validated
+ * against.
+ */
+function flattenNestedServers(text: string) {
+  const parsed = parse(text, [], { allowTrailingComma: true }) as { mcp?: Record<string, unknown> } | undefined
+  const nested = parsed?.mcp?.servers
+  if (!nested || typeof nested !== "object" || Array.isArray(nested)) return text
+  const { servers, ...rest } = parsed?.mcp ?? {}
+  const lifted = Object.fromEntries(
+    Object.entries(nested as Record<string, unknown>).map(([key, value]) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return [key, value]
+      const { disabled, ...entry } = value as Record<string, unknown>
+      return [key, disabled === undefined ? entry : { ...entry, enabled: disabled !== true }]
+    }),
+  )
+  return applyEdits(
+    text,
+    modify(text, ["mcp"], { ...rest, ...lifted }, { formattingOptions: { tabSize: 2, insertSpaces: true } }),
+  )
+}
+
 async function addMcpToConfig(name: string, mcpConfig: ConfigMCPV1.Info, configPath: string) {
   let text = "{}"
   if (await Filesystem.exists(configPath)) {
     text = await Filesystem.readText(configPath)
   }
+  text = flattenNestedServers(text)
 
   // Use jsonc-parser to modify while preserving comments
   const edits = modify(text, ["mcp", name], mcpConfig, {

@@ -27,6 +27,7 @@ import { ConfigToolOutput } from "./config/tool-output"
 import { ConfigWatcher } from "./config/watcher"
 import { ConfigV1 } from "./v1/config/config"
 import { ConfigMigrateV1 } from "./v1/config/migrate"
+import { liftNestedMcp } from "./config/normalize"
 
 export class Info extends Schema.Class<Info>("Config.Info")({
   $schema: Schema.optional(Schema.String).annotate({
@@ -163,8 +164,12 @@ const layer = Layer.effect(
       if (!text) return
 
       const errors: ParseError[] = []
-      const input: unknown = parse(text, errors, { allowTrailingComma: true })
+      const parsed: unknown = parse(text, errors, { allowTrailingComma: true })
       if (errors.length) return
+      // A file written with MCP servers nested under `mcp.servers` must still
+      // load: the configuration gates every command, so failing here would make
+      // the file unfixable from the CLI.
+      const input = liftNestedMcp(parsed)
 
       const info = Option.getOrUndefined(
         ConfigMigrateV1.isV1(input)

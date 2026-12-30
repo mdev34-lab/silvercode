@@ -1,0 +1,39 @@
+import { describe, expect, test } from "bun:test"
+import { liftNestedMcp } from "../../src/config/normalize"
+
+describe("config normalization: nested mcp servers", () => {
+  test("a nested server is lifted into the flat map", () => {
+    const lifted = liftNestedMcp({
+      $schema: "https://opencode.ai/config.json",
+      mcp: { servers: { rokumcp: { type: "local", command: ["npx", "-y", "roku-mcp"] } } },
+    }) as { mcp: Record<string, unknown> }
+    expect(lifted.mcp).toEqual({ rokumcp: { type: "local", command: ["npx", "-y", "roku-mcp"] } })
+    expect(lifted.mcp).not.toHaveProperty("servers")
+  })
+
+  test("a nested disabled flag becomes the flat enabled flag", () => {
+    const lifted = liftNestedMcp({ mcp: { servers: { off: { type: "local", command: ["x"], disabled: true } } } }) as {
+      mcp: Record<string, unknown>
+    }
+    expect(lifted.mcp.off).toEqual({ type: "local", command: ["x"], enabled: false })
+  })
+
+  test("a nested entry keeps its siblings and the rest of the mcp block", () => {
+    const lifted = liftNestedMcp({
+      mcp: { timeout: { request: 5000 }, servers: { a: { type: "local", command: ["a"] } } },
+    }) as { mcp: Record<string, unknown> }
+    expect(lifted.mcp.timeout).toEqual({ request: 5000 })
+    expect(lifted.mcp.a).toEqual({ type: "local", command: ["a"] })
+  })
+
+  test("a flat config is untouched", () => {
+    const flat = { mcp: { rokumcp: { type: "local", command: ["npx"] } } }
+    expect(liftNestedMcp(flat)).toBe(flat)
+  })
+
+  test("configs without mcp, or with a non-object mcp, pass through", () => {
+    expect(liftNestedMcp({ agent: {} })).toEqual({ agent: {} })
+    const scalar = { mcp: "nope" }
+    expect(liftNestedMcp(scalar)).toBe(scalar)
+  })
+})
