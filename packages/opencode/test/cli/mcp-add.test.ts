@@ -5,6 +5,92 @@ import { cliIt } from "../lib/cli-process"
 
 describe("opencode mcp add (non-interactive subprocess)", () => {
   cliIt.concurrent(
+    "adds a server to a file written with the nested mcp.servers shape",
+    ({ home, opencode }) =>
+      Effect.gen(function* () {
+        // Another build line wrote this shape; it must load, and adding to it must
+        // leave a file the schema accepts.
+        const configPath = path.join(home, ".config", "opencode", "opencode.json")
+        yield* Effect.promise(() =>
+          Bun.write(
+            configPath,
+            JSON.stringify({
+              $schema: "https://opencode.ai/config.json",
+              mcp: { servers: { rokumcp: { type: "local", command: ["npx", "-y", "roku-mcp"] } } },
+            }),
+          ),
+        )
+
+        const added = yield* opencode.spawn(["mcp", "add", "second", "--", "echo", "hi"])
+        opencode.expectExit(added, 0)
+
+        const resolved = yield* opencode.spawn(["debug", "config"])
+        opencode.expectExit(resolved, 0)
+        const config = JSON.parse(resolved.stdout) as { mcp?: Record<string, unknown> }
+        expect(config.mcp?.rokumcp).toMatchObject({ type: "local", command: ["npx", "-y", "roku-mcp"] })
+        expect(config.mcp?.second).toMatchObject({ type: "local", command: ["echo", "hi"] })
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "adding to a nested file drops a timeout v1 cannot decode instead of leaving it unloadable",
+    ({ home, opencode }) =>
+      Effect.gen(function* () {
+        const configPath = path.join(home, ".config", "opencode", "opencode.json")
+        for (const timeout of [{ request: 5000 }, 5000]) {
+          yield* Effect.promise(() =>
+            Bun.write(
+              configPath,
+              JSON.stringify({
+                $schema: "https://opencode.ai/config.json",
+                mcp: { timeout, servers: { rokumcp: { type: "local", command: ["npx", "-y", "roku-mcp"] } } },
+              }),
+            ),
+          )
+
+          const added = yield* opencode.spawn(["mcp", "add", "second", "--", "echo", "hi"])
+          opencode.expectExit(added, 0)
+
+          const resolved = yield* opencode.spawn(["debug", "config"])
+          opencode.expectExit(resolved, 0)
+          const config = JSON.parse(resolved.stdout) as { mcp?: Record<string, unknown> }
+          expect(config.mcp).not.toHaveProperty("timeout")
+          expect(config.mcp?.rokumcp).toMatchObject({ type: "local", command: ["npx", "-y", "roku-mcp"] })
+          expect(config.mcp?.second).toMatchObject({ type: "local", command: ["echo", "hi"] })
+        }
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "a server literally named servers survives an add instead of being read as a wrapper",
+    ({ home, opencode }) =>
+      Effect.gen(function* () {
+        const configPath = path.join(home, ".config", "opencode", "opencode.json")
+        yield* Effect.promise(() =>
+          Bun.write(
+            configPath,
+            JSON.stringify({
+              $schema: "https://opencode.ai/config.json",
+              mcp: { servers: { type: "local", command: ["npx", "-y", "roku-mcp"] } },
+            }),
+          ),
+        )
+
+        const added = yield* opencode.spawn(["mcp", "add", "second", "--", "echo", "hi"])
+        opencode.expectExit(added, 0)
+
+        const resolved = yield* opencode.spawn(["debug", "config"])
+        opencode.expectExit(resolved, 0)
+        const config = JSON.parse(resolved.stdout) as { mcp?: Record<string, unknown> }
+        expect(config.mcp?.servers).toMatchObject({ type: "local", command: ["npx", "-y", "roku-mcp"] })
+        expect(config.mcp?.second).toMatchObject({ type: "local", command: ["echo", "hi"] })
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
     "the config mcp add writes is the config the runtime accepts",
     ({ home, opencode }) =>
       Effect.gen(function* () {
