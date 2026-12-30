@@ -32,6 +32,10 @@ function slashNames(file: string): Set<string> {
   const names = new Set<string>()
   for (const match of src.matchAll(/slashName:\s*"([^"]+)"/g)) names.add(match[1])
   for (const match of src.matchAll(/slash:\s*\{\s*name:\s*"([^"]+)"/g)) names.add(match[1])
+  // Aliases are registered slash commands too: /continue resolves to /sessions.
+  for (const match of src.matchAll(/slashAliases:\s*\[([^\]]*)\]/g)) {
+    for (const alias of match[1].matchAll(/"([^"]+)"/g)) names.add(alias[1])
+  }
   return names
 }
 
