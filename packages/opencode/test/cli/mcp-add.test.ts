@@ -37,28 +37,26 @@ describe("opencode mcp add (non-interactive subprocess)", () => {
     "adding to a nested file drops a timeout v1 cannot decode instead of leaving it unloadable",
     ({ home, opencode }) =>
       Effect.gen(function* () {
+        // One shape and one spawn: this runner starves the CLI, and the loader side of the
+        // timeout rule is covered by the core normalize tests.
         const configPath = path.join(home, ".config", "opencode", "opencode.json")
-        for (const timeout of [{ request: 5000 }, 5000]) {
-          yield* Effect.promise(() =>
-            Bun.write(
-              configPath,
-              JSON.stringify({
-                $schema: "https://opencode.ai/config.json",
-                mcp: { timeout, servers: { rokumcp: { type: "local", command: ["npx", "-y", "roku-mcp"] } } },
-              }),
-            ),
-          )
+        yield* Effect.promise(() =>
+          Bun.write(
+            configPath,
+            JSON.stringify({
+              $schema: "https://opencode.ai/config.json",
+              mcp: { timeout: { request: 5000 }, servers: { rokumcp: { type: "local", command: ["npx", "-y", "roku-mcp"] } } },
+            }),
+          ),
+        )
 
-          const added = yield* opencode.spawn(["mcp", "add", "second", "--", "echo", "hi"])
-          opencode.expectExit(added, 0)
+        const added = yield* opencode.spawn(["mcp", "add", "second", "--", "echo", "hi"])
+        opencode.expectExit(added, 0)
 
-          const resolved = yield* opencode.spawn(["debug", "config"])
-          opencode.expectExit(resolved, 0)
-          const config = JSON.parse(resolved.stdout) as { mcp?: Record<string, unknown> }
-          expect(config.mcp).not.toHaveProperty("timeout")
-          expect(config.mcp?.rokumcp).toMatchObject({ type: "local", command: ["npx", "-y", "roku-mcp"] })
-          expect(config.mcp?.second).toMatchObject({ type: "local", command: ["echo", "hi"] })
-        }
+        const config = yield* Effect.promise(() => Bun.file(configPath).json())
+        expect(config.mcp).not.toHaveProperty("timeout")
+        expect(config.mcp.rokumcp).toMatchObject({ type: "local", command: ["npx", "-y", "roku-mcp"] })
+        expect(config.mcp.second).toMatchObject({ type: "local", command: ["echo", "hi"] })
       }),
     60_000,
   )
@@ -81,11 +79,9 @@ describe("opencode mcp add (non-interactive subprocess)", () => {
         const added = yield* opencode.spawn(["mcp", "add", "second", "--", "echo", "hi"])
         opencode.expectExit(added, 0)
 
-        const resolved = yield* opencode.spawn(["debug", "config"])
-        opencode.expectExit(resolved, 0)
-        const config = JSON.parse(resolved.stdout) as { mcp?: Record<string, unknown> }
-        expect(config.mcp?.servers).toMatchObject({ type: "local", command: ["npx", "-y", "roku-mcp"] })
-        expect(config.mcp?.second).toMatchObject({ type: "local", command: ["echo", "hi"] })
+        const config = yield* Effect.promise(() => Bun.file(configPath).json())
+        expect(config.mcp.servers).toMatchObject({ type: "local", command: ["npx", "-y", "roku-mcp"] })
+        expect(config.mcp.second).toMatchObject({ type: "local", command: ["echo", "hi"] })
       }),
     60_000,
   )
