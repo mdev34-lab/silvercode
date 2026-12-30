@@ -31,7 +31,7 @@ export function feedback(input: {
       phrase,
     )
   const correction =
-    /^(?:no[,.]|nao[,.]|correcao\s*:|correction\s*:|actually\b|na verdade\b|em vez d[eo]\b|instead of\b)/u.test(phrase)
+    /^(?:no[,.]|nao[,.]|correcao\s*:|correction\s*:|corrig\w*\b|retific\w*\b|o correto\b|actually\b|na verdade\b|em vez d[eo]\b|instead of\b)/u.test(phrase)
   const imperative =
     /\b(?:use|reuse|keep|avoid|do not|don['’]t|always|never|prefer|reutilize|reaproveite|mantenha|evite|nao use|nao abra|prefiro|sempre|nunca)\b/u.exec(
       phrase,
@@ -52,8 +52,26 @@ export function feedback(input: {
     /\b(?:always|never|from now on|going forward|project-wide|sempre|nunca|de agora em diante|daqui pra frente|a partir de agora)\b/u.test(
       phrase,
     )
+  // Only an explicit correction opener may confirm a declarative restatement, and only
+  // when it also names the superseded value after a comma ("a indentação é de 2 espaços,
+  // não de 4"). Weak openers ("actually", "na verdade", "em vez de") keep the older rule
+  // that needs an imperative, so descriptive sentences about something that broke stay
+  // unconfirmed.
+  const explicit =
+    /^(?:no[,.]|nao[,.]|correcao\s*:|correction\s*:|corrig(?:indo|e|o|ir)\b|corrijo\b|retific(?:ando|o)\b|o correto\b)/u.test(
+      phrase,
+    )
+  // The contrast has to name the value being replaced: the prepositional form after the
+  // comma (", não de 4", ", não de dois espaços"), short and ending its clause. A bare
+  // "não <verb>" ("…, não sei por quê") or a prohibition that follows the comma
+  // (", não feche o arquivo") is not a contrast, so it cannot confirm a preference.
+  const contrast = /\s*[,;]\s*n[aã]o\s+d[eoa]s?\s+[^,.;!?\s][^,.;!?]{0,40}(?=[.!?;]|$)/u
+  const restated = explicit && contrast.test(phrase)
+  // The contrast after the comma names the value being replaced rather than forbidding an
+  // action, so it is dropped before the negation guard runs. A negation of the action
+  // itself ("Corrigindo: neste projeto não use tabs") still counts.
   const negative = /\b(?:do not|don['’]t|avoid|never|nao|evite|nunca)\b/u.test(
-    phrase.replace(/^(?:no|nao)[,.]\s*/u, ""),
+    (restated ? phrase.replace(contrast, "") : phrase).replace(/^(?:no|nao)[,.]\s*/u, ""),
   )
   const explicitPolicy = durable || /^(?:i prefer|eu prefiro|prefiro)\b/u.test(phrase)
   // Keep bare "no" before an imperative ambiguous. For indirect forms, keep
@@ -62,7 +80,11 @@ export function feedback(input: {
   const indirectLeadingNo =
     project?.groups?.english && /^no [^,.;:!\u2013\u2014]+[.!]*$/u.test(phrase) && !phrase.includes(" - ")
   const ambiguousLeadingNo = imperative && (phrase.slice(0, imperative.index) === "no " || indirectLeadingNo)
-  const actionable = (declared || correction || (project && imperative)) && imperative && words(phrase).length >= 4
+  // An explicit correction carries the user's own authority and may state the new value
+  // declaratively, so it needs a scope and the old value, but not an imperative verb.
+  const corrective = restated && (project || personal || durable) && words(phrase).length >= 4
+  const actionable =
+    corrective || ((declared || correction || (project && imperative)) && imperative && words(phrase).length >= 4)
   if (
     actionable &&
     !temporary &&

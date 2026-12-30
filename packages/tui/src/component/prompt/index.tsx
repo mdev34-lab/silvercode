@@ -47,7 +47,7 @@ import { useRenderer, type JSX } from "@opentui/solid"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import type { FilePart, UserMessage } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
-import { contextUsage } from "../../util/context-usage"
+import { compactionHint as compactionHintText, contextUsage } from "../../util/context-usage"
 import { effortColor } from "../../util/agent-effort"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
@@ -335,9 +335,14 @@ export function Prompt(props: PromptProps) {
     return {
       context,
       cost: spent,
+      percent: measured.percent,
       urgent: measured.exhausted,
     }
   })
+
+  // One quiet line before the context is compacted under the user, not after.
+  // Warning only: nothing is blocked or sent.
+  const compactionHint = createMemo(() => compactionHintText(usage()?.percent))
 
   const [store, setStore] = createStore<{
     prompt: PromptInfo
@@ -1514,6 +1519,11 @@ export function Prompt(props: PromptProps) {
   return (
     <>
       <box ref={(r: BoxRenderable) => (anchor = r)} visible={props.visible !== false} width="100%">
+        <Show when={compactionHint()}>
+          <box paddingLeft={3}>
+            <text fg={theme.textMuted}>{compactionHint()}</text>
+          </box>
+        </Show>
         <box
           width="100%"
           border={["left"]}

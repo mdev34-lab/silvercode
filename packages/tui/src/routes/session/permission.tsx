@@ -443,6 +443,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               header={header()}
               body={current.body}
               options={{ once: "Allow once", always: "Allow always", reject: "Reject" }}
+              answerKeys={["once", "always", "reject"] as const}
               escapeKey="reject"
               fullscreen
               expiresAt={props.request.expiresAt}
@@ -569,6 +570,8 @@ function Prompt<const T extends Record<string, string>>(props: {
   header?: JSX.Element
   body: JSX.Element
   options: T
+  /** Options that get a number key, in order. Omitted means none. */
+  answerKeys?: readonly (keyof T)[]
   escapeKey?: keyof T
   fullscreen?: boolean
   expiresAt?: number
@@ -578,6 +581,10 @@ function Prompt<const T extends Record<string, string>>(props: {
   const tuiConfig = useTuiConfig()
   const dimensions = useTerminalDimensions()
   const keys = Object.keys(props.options) as (keyof T)[]
+  const number = (option: keyof T) => {
+    const index = (props.answerKeys ?? []).indexOf(option)
+    return index === -1 ? undefined : index
+  }
   const [store, setStore] = createStore({
     selected: keys[0],
     expanded: false,
@@ -654,6 +661,16 @@ function Prompt<const T extends Record<string, string>>(props: {
         group: "Permission",
         cmd: () => props.onSelect(store.selected),
       },
+      // The answers listed in answerKeys are one keystroke each. The chips
+      // carry the number, so the mapping is visible without a separate legend,
+      // and a prompt with different options (Always allow, which asks for a
+      // confirmation) gets no numbers of its own.
+      ...(props.answerKeys ?? []).map((option, index) => ({
+        key: String(index + 1),
+        desc: `Answer ${props.options[option]}`,
+        group: "Permission",
+        cmd: () => props.onSelect(option),
+      })),
       ...(props.escapeKey
         ? [
             {
@@ -723,7 +740,7 @@ function Prompt<const T extends Record<string, string>>(props: {
             visible at 80 columns instead of clipping at the right edge. */}
         <box flexDirection="row" gap={1} flexShrink={0}>
           <For each={keys}>
-            {(option) => (
+            {(option, index) => (
               <box
                 paddingLeft={1}
                 paddingRight={1}
@@ -735,7 +752,9 @@ function Prompt<const T extends Record<string, string>>(props: {
                 }}
               >
                 <text fg={option === store.selected ? selectedForeground(theme, theme.warning) : theme.textMuted}>
-                  {props.options[option]}
+                  {number(option) === undefined
+                    ? props.options[option]
+                    : `${number(option)! + 1} ${props.options[option]}`}
                 </text>
               </box>
             )}
