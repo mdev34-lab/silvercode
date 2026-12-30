@@ -700,14 +700,17 @@ export const ShellTool = Tool.define(
       if (meta.length > 0) {
         output += "\n\n<shell_metadata>\n" + meta.join("\n") + "\n</shell_metadata>"
       }
+      const before = snapshotBefore
+      const service = Option.getOrUndefined(snapshot)
       const wrote =
-        snapshotBefore === undefined || Option.isNone(snapshot)
+        before === undefined || service === undefined
           ? false
-          : yield* snapshot.value.track().pipe(
+          : yield* service.track().pipe(
               Effect.flatMap((after) =>
-                after === undefined ? Effect.succeed(false) : snapshot.value.diffFull(snapshotBefore, after),
+                after === undefined
+                  ? Effect.succeed(false)
+                  : service.diffFull(before, after).pipe(Effect.map((diff) => diff.length > 0)),
               ),
-              Effect.map((diff) => diff.length > 0),
               Effect.catch(() => Effect.succeed(false)),
             )
       return {
@@ -717,7 +720,7 @@ export const ShellTool = Tool.define(
           exit: code,
           truncated: cut,
           ...(cut && file ? { outputPath: file } : {}),
-          ...(wrote ? { reviewLoop: { writesFiles: true } } : {}),
+          reviewLoop: wrote ? { writesFiles: true } : undefined,
         },
         output,
       }
