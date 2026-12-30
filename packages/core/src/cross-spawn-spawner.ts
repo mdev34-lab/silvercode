@@ -454,7 +454,12 @@ export const make = Effect.gen(function* () {
             getOutputFd: fd.getOutputFd,
             isRunning: Effect.map(Deferred.isDone(exited), (done) => !done),
             exitCode: Effect.flatMap(Deferred.await(exited), ([code, signal]) => {
-              if (Predicate.isNotNull(code)) return Effect.succeed(ExitCode(code))
+              // Windows can deliver the exit event without a code for a child that
+              // finished normally; the handle still knows what it exited with. Read
+              // that before treating the process as signal-terminated, which would
+              // fail the command instead of reporting its result.
+              const known = Predicate.isNotNull(code) ? code : proc.exitCode
+              if (Predicate.isNotNull(known)) return Effect.succeed(ExitCode(known))
               return Effect.fail(
                 toPlatformError(
                   "exitCode",
