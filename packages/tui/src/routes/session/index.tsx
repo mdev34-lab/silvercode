@@ -227,6 +227,9 @@ const context = createContext<{
   tui: ReturnType<typeof useTuiConfig>
   activity: () => ActivityGroups
   reviewExecution?: () => ReturnType<typeof createExecutionReviewIndex>
+  // Shared run index: the collapse spans the whole transcript, so it is built
+  // once per reactive change rather than once per rendered row.
+  runIndex?: () => ReturnType<typeof messageRuns>
   activityAllExpanded: () => boolean
   activityExpanded: (groupID: string) => boolean
   toggleActivity: (groupID: string) => void
@@ -283,6 +286,7 @@ export function Session() {
   // The transcript is shared by every assistant row: discover its execution
   // boundaries once per reactive change, not once per rendered message.
   const reviewExecution = createMemo(() => createExecutionReviewIndex(messages(), sync.data.part))
+  const runIndex = createMemo(() => messageRuns({ messages: messages(), parts: (id) => sync.data.part[id] }))
   const messagesBeforeRevert = () => {
     const messageID = session()?.revert?.messageID
     if (!messageID) return messages()
@@ -1452,6 +1456,7 @@ export function Session() {
           tui: tuiConfig,
           activity,
           reviewExecution,
+          runIndex,
           activityAllExpanded,
           activityExpanded,
           toggleActivity,
@@ -1910,9 +1915,8 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
   // agent, a provider/model and a terminal state collapse into the last one's
   // footer, which is what makes three aborted retries read as one
   // `interrupted x3` instead of three separate interruptions (#972).
-  const runs = createMemo(() =>
-    messageRuns({ messages: messages(), parts: (id) => sync.data.part[id] }),
-  )
+  const localRuns = createMemo(() => (ctx.runIndex ? undefined : messageRuns({ messages: messages(), parts: (id) => sync.data.part[id] })))
+  const runs = createMemo(() => (ctx.runIndex ? ctx.runIndex() : localRuns())!)
   const run = createMemo(() => runs().get(props.message.id))
   // A run member that is not the last turn paints nothing: its footer is the
   // run's, and the run paints it once.
