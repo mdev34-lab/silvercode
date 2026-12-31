@@ -477,6 +477,66 @@ async function addMcpToConfig(name: string, mcpConfig: ConfigMCPV1.Info, configP
   return configPath
 }
 
+export type McpAddArgs = {
+  name?: string
+  url?: string
+  env?: string[]
+  header?: string[]
+  "--"?: string[]
+}
+
+/**
+ * Validate `mcp add` arguments and write the server into `configPath`.
+ *
+ * Everything after argv parsing lives here, so the writer's contract can be
+ * exercised without booting the CLI: yargs owns the argv shape (`--url`,
+ * repeated `--env`/`--header`, and the `--` passthrough this reads as `"--"`),
+ * and this owns what that argv turns into on disk.
+ */
+export async function addMcpServer(args: McpAddArgs, configPath: string) {
+  const command = args["--"] ?? []
+  if (!args.name) {
+    throw new Error("A server name is required for non-interactive MCP configuration")
+  }
+  if (!!args.url === !!command.length) {
+    throw new Error("Provide either --url <url> or a command after --")
+  }
+  if (args.url && !URL.canParse(args.url)) {
+    throw new Error(`Invalid URL: ${args.url}`)
+  }
+  if (args.url && args.env?.length) {
+    throw new Error("--env is only valid for local MCP servers")
+  }
+  if (command.length && args.header?.length) {
+    throw new Error("--header is only valid for remote MCP servers")
+  }
+
+  const entries = (values: string[], kind: string) =>
+    Object.fromEntries(
+      values.map((entry) => {
+        const index = entry.indexOf("=")
+        if (index < 1) throw new Error(`Invalid ${kind}: ${entry}. Expected KEY=VALUE`)
+        return [entry.slice(0, index), entry.slice(index + 1)]
+      }),
+    )
+  const environment = entries(args.env ?? [], "environment variable")
+  const headers = entries(args.header ?? [], "HTTP header")
+  const mcpConfig: ConfigMCPV1.Info = args.url
+    ? {
+        type: "remote",
+        url: args.url,
+        ...(Object.keys(headers).length ? { headers } : {}),
+      }
+    : {
+        type: "local",
+        command,
+        ...(Object.keys(environment).length ? { environment } : {}),
+      }
+
+  await addMcpToConfig(args.name, mcpConfig, configPath)
+  return mcpConfig
+}
+
 export const McpAddCommand = effectCmd({
   command: "add [name]",
   describe: "add an MCP server",
@@ -505,48 +565,9 @@ export const McpAddCommand = effectCmd({
     if (!maybeCtx) return yield* Effect.die("InstanceRef not provided")
     const ctx = maybeCtx
     yield* Effect.promise(async () => {
-      const command = args["--"] ?? []
-      if (!args.name && (args.url || args.env?.length || args.header?.length || command.length)) {
-        throw new Error("A server name is required for non-interactive MCP configuration")
-      }
-      if (args.name) {
-        if (!!args.url === !!command.length) {
-          throw new Error("Provide either --url <url> or a command after --")
-        }
-        if (args.url && !URL.canParse(args.url)) {
-          throw new Error(`Invalid URL: ${args.url}`)
-        }
-        if (args.url && args.env?.length) {
-          throw new Error("--env is only valid for local MCP servers")
-        }
-        if (command.length && args.header?.length) {
-          throw new Error("--header is only valid for remote MCP servers")
-        }
-
-        const entries = (values: string[], kind: string) =>
-          Object.fromEntries(
-            values.map((entry) => {
-              const index = entry.indexOf("=")
-              if (index < 1) throw new Error(`Invalid ${kind}: ${entry}. Expected KEY=VALUE`)
-              return [entry.slice(0, index), entry.slice(index + 1)]
-            }),
-          )
-        const environment = entries(args.env ?? [], "environment variable")
-        const headers = entries(args.header ?? [], "HTTP header")
-        const mcpConfig: ConfigMCPV1.Info = args.url
-          ? {
-              type: "remote",
-              url: args.url,
-              ...(Object.keys(headers).length ? { headers } : {}),
-            }
-          : {
-              type: "local",
-              command,
-              ...(Object.keys(environment).length ? { environment } : {}),
-            }
-
+      if (args.name || args.url || args.env?.length || args.header?.length || (args["--"] ?? []).length) {
         const configPath = await resolveConfigPath(Global.Path.config, true)
-        await addMcpToConfig(args.name, mcpConfig, configPath)
+        await addMcpServer(args, configPath)
         prompts.log.success(`MCP server "${args.name}" added to ${configPath}`)
         return
       }
