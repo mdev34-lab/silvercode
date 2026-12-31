@@ -35,6 +35,7 @@ import { ReasoningWatchdog } from "./llm/reasoning-watchdog"
 import { RepetitionGuard } from "./llm/repetition-guard"
 import { SystemPrompt } from "./system"
 import { ToolCatalog } from "@/tool/catalog"
+import { deferredRepair } from "./llm/deferred-repair"
 import { FreeModeRuntime } from "@/provider/free-mode-runtime"
 import { FreeMode } from "@/provider/free-mode"
 import { Database } from "@opencode-ai/core/database/database"
@@ -649,13 +650,28 @@ const live: Layer.Layer<
                 [failed.toolCall.toolName],
                 Permission.merge(input.agent.permission ?? [], input.permission ?? []),
               ).has(failed.toolCall.toolName)
-              if (entry?.deferred && !denied) {
-                await bridge.promise(catalog.discover(input.sessionID, [entry.id])).catch(() => undefined)
+              const decision = deferredRepair({
+                name: failed.toolCall.toolName,
+                deferred: entry?.deferred === true,
+                denied,
+                disabled: input.user.tools?.[failed.toolCall.toolName] === false,
+              })
+              // A tool the user disabled for this conversation is not discoverable: the
+              // next request drops it again, so asking for a retry would loop the model.
+              if (decision?.kind === "refuse") {
+                return {
+                  ...failed.toolCall,
+                  input: JSON.stringify({ tool: failed.toolCall.toolName, error: decision.message }),
+                  toolName: "invalid",
+                }
+              }
+              if (decision?.kind === "discover") {
+                await bridge.promise(catalog.discover(input.sessionID, [entry!.id])).catch(() => undefined)
                 return {
                   ...failed.toolCall,
                   input: JSON.stringify({
                     tool: failed.toolCall.toolName,
-                    error: `${entry.id} exists and has been loaded — call it again`,
+                    error: `${entry!.id} exists and has been loaded — call it again`,
                   }),
                   toolName: "invalid",
                 }
