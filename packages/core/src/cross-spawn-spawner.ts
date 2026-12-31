@@ -419,7 +419,7 @@ export const make = Effect.gen(function* () {
           const extra = fds(command.options)
           const dir = yield* cwd(command.options)
 
-          const [proc, exited] = yield* Effect.acquireRelease(
+          const [proc, exited, closed] = yield* Effect.acquireRelease(
             spawn(command, {
               cwd: dir,
               env: env(command.options),
@@ -453,28 +453,30 @@ export const make = Effect.gen(function* () {
             getInputFd: fd.getInputFd,
             getOutputFd: fd.getOutputFd,
             isRunning: Effect.map(Deferred.isDone(exited), (done) => !done),
-            exitCode: Effect.flatMap(Deferred.await(exited), ([code, signal]) =>
-              Effect.gen(function* () {
-                if (Predicate.isNotNull(code)) return ExitCode(code)
-                // Windows can deliver the exit event without a code for a child that
-                // finished normally, so nothing here may read that as a signal death
-                // yet. `close` carries the code the handle settled on; wait for it,
-                // but never past a detached descendant holding stdio open.
-                const settled = yield* Effect.raceFirst(
-                  Deferred.await(closed).pipe(Effect.map(([closedCode]) => closedCode)),
-                  Effect.sleep("2 seconds").pipe(Effect.as(null as number | null)),
-                )
-                const known = Predicate.isNotNull(settled) ? settled : proc.exitCode
-                if (Predicate.isNotNull(known)) return ExitCode(known)
-                return yield* Effect.fail(
-                  toPlatformError(
-                    "exitCode",
-                    new Error(`Process interrupted due to receipt of signal: '${signal}'`),
-                    command,
-                  ),
-                )
-              }),
-            ),
+            exitCode: Effect.flatMap(Deferred.await(exited), ([code, signal]) => {
+              if (Predicate.isNotNull(code)) return Effect.succeed(ExitCode(code))
+              // Windows can deliver the exit event without a code for a child that
+              // finished normally, so nothing here may read that as a signal death yet.
+              // `close` carries the code the process settled on; wait for it, but never
+              // past a detached descendant holding stdio open.
+              return Effect.flatMap(
+                Effect.timeoutOrElse(Deferred.await(closed), {
+                  duration: "2 seconds",
+                  orElse: () => Effect.succeed([null, null] as const),
+                }),
+                ([closedCode]) => {
+                  const known = Predicate.isNotNull(closedCode) ? closedCode : proc.exitCode
+                  if (Predicate.isNotNull(known)) return Effect.succeed(ExitCode(known))
+                  return Effect.fail(
+                    toPlatformError(
+                      "exitCode",
+                      new Error(`Process interrupted due to receipt of signal: '${signal}'`),
+                      command,
+                    ),
+                  )
+                },
+              )
+            }),
             kill: (opts?: ChildProcess.KillOptions) => terminate(command, proc, exited, opts),
             unref: Effect.sync(() => {
               if (ref) {
