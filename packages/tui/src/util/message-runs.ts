@@ -1,4 +1,4 @@
-import type { Message, Part } from "@opencode-ai/sdk/v2"
+import type { AssistantMessage, Message, Part } from "@opencode-ai/sdk/v2"
 
 // A run is the consecutive assistant turns that share one footer: same agent,
 // same provider/model and the same terminal state, with nothing between them
@@ -20,9 +20,10 @@ export type Run = {
   state: RunState
 }
 
-export function runState(message: Pick<Message, "error">): RunState {
-  if (!message.error) return "complete"
-  if (message.error.name === "MessageAbortedError") return "aborted"
+export function runState(message: { error?: AssistantMessage["error"] }): RunState {
+  const error = message.error
+  if (!error) return "complete"
+  if (error.name === "MessageAbortedError") return "aborted"
   return "error"
 }
 
@@ -31,7 +32,7 @@ function empty(parts: readonly Part[] | undefined) {
   return !parts.some((part) => part.type === "text" || part.type === "tool" || part.type === "reasoning")
 }
 
-function key(message: Extract<Message, { role: "assistant" }>) {
+function key(message: AssistantMessage) {
   return [message.agent ?? "", message.providerID ?? "", message.modelID ?? "", runState(message)].join("\u0000")
 }
 

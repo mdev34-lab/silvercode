@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import type { Message, Part } from "@opencode-ai/sdk/v2"
+import type { AssistantMessage, Message, Part } from "@opencode-ai/sdk/v2"
 import { messageRuns, runState } from "../../src/util/message-runs"
 
 const session = "ses_runs"
@@ -110,8 +110,8 @@ describe("message runs (#972)", () => {
   })
 
   test("runState reads the abort separately from other errors", () => {
-    expect(runState({} as Pick<Message, "error">)).toBe("complete")
-    expect(runState({ error: { name: "MessageAbortedError" } } as Pick<Message, "error">)).toBe("aborted")
-    expect(runState({ error: { name: "APIError" } } as Pick<Message, "error">)).toBe("error")
+    expect(runState({})).toBe("complete")
+    expect(runState({ error: { name: "MessageAbortedError" } as AssistantMessage["error"] })).toBe("aborted")
+    expect(runState({ error: { name: "APIError" } as AssistantMessage["error"] })).toBe("error")
   })
 })
