@@ -83,6 +83,7 @@ import { DialogExportOptions } from "../../ui/dialog-export-options"
 import * as Model from "../../util/model"
 import { pauseMarker } from "../../util/pause"
 import { elapsed, useClock } from "../../util/clock"
+import { messageRuns } from "../../util/message-runs"
 import { formatTranscriptPaged } from "../../util/transcript"
 import { formatGenerationMetrics } from "../../util/generation-metrics"
 import { sessionEpilogue } from "../../util/presentation"
@@ -1905,6 +1906,19 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
   const sync = useSync()
   const messages = createMemo(() => sync.data.message[props.message.sessionID] ?? [])
   const model = createMemo(() => Model.name(ctx.providers(), props.message.providerID, props.message.modelID))
+  // The footer belongs to a run, not to a turn: consecutive turns that share an
+  // agent, a provider/model and a terminal state collapse into the last one's
+  // footer, which is what makes three aborted retries read as one
+  // `interrupted x3` instead of three separate interruptions (#972).
+  const runs = createMemo(() =>
+    messageRuns({ messages: messages(), parts: (id) => sync.data.part[id] }),
+  )
+  const run = createMemo(() => runs().get(props.message.id))
+  // A run member that is not the last turn paints nothing: its footer is the
+  // run's, and the run paints it once.
+  const hiddenByRun = createMemo(() => run() !== undefined && !run()!.terminal)
+  const runCount = createMemo(() => run()?.count ?? 1)
+  const collapsedRun = createMemo(() => runCount() > 1)
   // Standalone row fixtures may omit the session index; the route supplies one
   // shared instance for all rows.
   const localReviewExecution = createMemo(() => ctx.reviewExecution ? undefined : createExecutionReviewIndex(messages(), sync.data.part))
@@ -2161,12 +2175,15 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
           </text>
         </box>
       </Show>
-      <Show when={props.message.error && props.message.error.name !== "MessageAbortedError"}>
-        <AssistantMessageError error={props.message.error} />
+      <Show when={props.message.error && props.message.error.name !== "MessageAbortedError" && !hiddenByRun()}>
+        <AssistantMessageError error={props.message.error} count={runCount()} />
       </Show>
       <Switch>
         <Match
-          when={((props.last || final()) && !isFinishOnly()) || props.message.error?.name === "MessageAbortedError"}
+          when={
+            !hiddenByRun() &&
+            (((props.last || final()) && !isFinishOnly()) || props.message.error?.name === "MessageAbortedError")
+          }
         >
           <box
             ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
@@ -2189,14 +2206,20 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
               </span>{" "}
               <span style={{ fg: theme.text }}>{Locale.titlecase(props.message.mode)}</span>
               <span style={{ fg: footerMuted() }}> · {model()}</span>
-              <Show when={liveDuration()}>
+              <Show when={run()?.state === "error"}>
+                <span style={{ fg: theme.error }}> · error</span>
+              </Show>
+              <Show when={collapsedRun() ? undefined : liveDuration()}>
                 <span style={{ fg: footerMuted() }}> · {liveDuration()}</span>
               </Show>
-              <Show when={duration()}>
+              <Show when={collapsedRun() ? undefined : duration()}>
                 <span style={{ fg: theme.textMuted }}> · {Locale.duration(duration())}</span>
               </Show>
               <Show when={props.message.error?.name === "MessageAbortedError"}>
-                <span style={{ fg: theme.textMuted }}> · interrupted</span>
+                <span style={{ fg: theme.textMuted }}>
+                  {" · interrupted"}
+                  {collapsedRun() ? ` x${runCount()}` : ""}
+                </span>
               </Show>
             </text>
             <Show when={metrics()}>
@@ -2211,7 +2234,7 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
   )
 }
 
-export function AssistantMessageError(props: { error: unknown }) {
+export function AssistantMessageError(props: { error: unknown; count?: number }) {
   const ctx = use()
   const { theme } = useTheme()
   const renderer = useRenderer()
@@ -2219,7 +2242,13 @@ export function AssistantMessageError(props: { error: unknown }) {
   const [expanded, setExpanded] = createSignal(false)
   const message = createMemo(() => errorMessage(props.error))
   const maxLines = COLLAPSED_TOOL_PREVIEW_LINES
-  const maxChars = createMemo(() => maxLines * Math.max(20, (ctx.assistantWidth ?? ctx.width) - 6))
+  // One error block covers the whole run, so the count of turns it stands for
+  // sits right-aligned on the block's own edge rather than inside the sentence.
+  const suffix = createMemo(() => (props.count !== undefined && props.count > 1 ? `· x${props.count}` : undefined))
+  const inner = createMemo(() => Math.max(20, (ctx.assistantWidth ?? ctx.width) - 6))
+  // Collapsing reserves the suffix width, so a truncated three-line error can
+  // never push the count off the edge.
+  const maxChars = createMemo(() => maxLines * inner() - (suffix()?.length ?? 0))
   const collapsed = createMemo(() => collapseToolOutput(message(), maxLines, maxChars()))
   const visible = createMemo(() => (expanded() || !collapsed().overflow ? message() : collapsed().output))
 
@@ -2243,7 +2272,17 @@ export function AssistantMessageError(props: { error: unknown }) {
         if (collapsed().overflow) setExpanded((prev) => !prev)
       }}
     >
-      <text fg={theme.textMuted}>{visible()}</text>
+      <Show
+        when={suffix()}
+        fallback={<text fg={theme.textMuted}>{visible()}</text>}
+      >
+        {(tail) => (
+          <box flexDirection="row" justifyContent="space-between" width="100%">
+            <text fg={theme.textMuted}>{visible()}</text>
+            <text fg={theme.textMuted}>{tail()}</text>
+          </box>
+        )}
+      </Show>
       <Show when={collapsed().overflow}>
         <text fg={theme.textMuted}>{expanded() ? "Click to collapse" : "Click to expand"}</text>
       </Show>
