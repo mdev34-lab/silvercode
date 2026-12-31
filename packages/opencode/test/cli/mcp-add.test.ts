@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Exit, Schema } from "effect"
+import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import path from "path"
 import { cliIt } from "../lib/cli-process"
 
@@ -93,13 +94,16 @@ describe("opencode mcp add (non-interactive subprocess)", () => {
         const added = yield* opencode.spawn(["mcp", "add", "rokumcp", "--", "npx", "-y", "roku-mcp"])
         opencode.expectExit(added, 0)
 
-        // The writer and the validator must agree: resolving the configuration is
-        // exactly the step that rejected the file in the reported bug.
-        const resolved = yield* opencode.spawn(["debug", "config"])
-        opencode.expectExit(resolved, 0)
-        expect(resolved.stdout).not.toContain("Configuration is invalid")
-
-        const config = JSON.parse(resolved.stdout) as { mcp?: Record<string, unknown> }
+        // The writer and the validator must agree: the file `mcp add` writes has to
+        // decode against the same v1 schema the loader uses, which is the step that
+        // rejected the file in the reported bug. Decoding it here keeps that property
+        // without a second CLI boot, which this runner cannot afford (#968 family).
+        const written = yield* Effect.promise(() =>
+          Bun.file(path.join(home, ".config", "opencode", "opencode.json")).json(),
+        )
+        const decoded = Schema.decodeUnknownExit(ConfigV1.Info)(written)
+        expect(Exit.isSuccess(decoded)).toBe(true)
+        const config = written as { mcp?: Record<string, unknown> }
         expect(config.mcp?.rokumcp).toMatchObject({ type: "local", command: ["npx", "-y", "roku-mcp"] })
         expect(config.mcp).not.toHaveProperty("servers")
       }),
