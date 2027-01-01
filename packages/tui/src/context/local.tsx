@@ -17,7 +17,7 @@ import { useTheme } from "./theme"
 import { useToast } from "../ui/toast"
 import { useRoute } from "./route"
 import { usePermission } from "./permission"
-import { supportsVision } from "../util/model"
+import { supportsAudio, supportsVision } from "../util/model"
 import {
   coupledThinking,
   defaultLevel,
@@ -355,9 +355,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         try {
           const result = await sdk.client.provider
             .probe({ providerID: target.providerID, modelID: target.modelID })
-            .then((response) => response.data?.outcome ?? ("transient" as const))
-            .catch(() => "transient" as const)
-          setHealth(key, ModelHealth.next(health[key], result, Date.now()))
+            .then((response) => response.data)
+            .catch(() => undefined)
+          // Free Mode blocks inference probes before contacting any provider.
+          // An intentional skip is not new health evidence or a failed probe.
+          if (result?.skipped) return
+          setHealth(key, ModelHealth.next(health[key], result?.outcome ?? "transient", Date.now()))
         } finally {
           probing = false
         }
@@ -388,6 +391,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               model: "No provider selected",
               reasoning: false,
               vision: false,
+              omni: false,
             }
           }
           const provider = sync.data.provider?.find((item) => item.id === value.providerID)
@@ -397,6 +401,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             model: info?.name ?? value.modelID,
             reasoning: info?.capabilities?.reasoning ?? false,
             vision: supportsVision(info),
+            omni: supportsAudio(info),
           }
         }),
         cycle(direction: 1 | -1) {

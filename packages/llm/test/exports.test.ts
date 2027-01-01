@@ -11,7 +11,7 @@ import {
   XAI,
 } from "@opencode-ai/llm/providers"
 import * as GitHubCopilot from "@opencode-ai/llm/providers/github-copilot"
-import { OpenAIChat, OpenAICompatibleChat, OpenAIResponses } from "@opencode-ai/llm/protocols"
+import { Gemini, GoogleInteractions, OpenAIChat, OpenAICompatibleChat, OpenAIResponses } from "@opencode-ai/llm/protocols"
 import * as AnthropicMessages from "@opencode-ai/llm/protocols/anthropic-messages"
 
 describe("public exports", () => {
@@ -21,6 +21,14 @@ describe("public exports", () => {
     expect(LLMClient.layer).toBeDefined()
     expect(Provider.make).toBeFunction()
     expect(ProviderSubpath.make).toBe(Provider.make)
+  })
+
+  test("protocol barrel exposes every implemented wire family", () => {
+    expect(Gemini.route.id).toBe("gemini")
+    expect(Gemini.protocol.id).toBe("gemini")
+    expect(GoogleInteractions.route.id).toBe("google-interactions")
+    expect(GoogleInteractions.protocol.id).toBe("google-interactions")
+    expect(GoogleInteractions.route.protocol).toBe(GoogleInteractions.protocol.id)
   })
 
   test("route barrel exposes route-authoring APIs", () => {

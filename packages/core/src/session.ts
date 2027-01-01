@@ -3,7 +3,7 @@ export * from "./session/schema"
 
 import { DateTime, Effect, Layer, Schema, Context, Stream, Option } from "effect"
 import { ListAnchor } from "@opencode-ai/schema/session"
-import { and, asc, desc, eq, gt, like, lt, or, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, gte, isNull, like, lt, lte, or, type SQL } from "drizzle-orm"
 import { ProjectV2 } from "./project"
 import { WorkspaceV2 } from "./workspace"
 import { ModelV2 } from "./model"
@@ -21,6 +21,7 @@ import { SessionSchema } from "./session/schema"
 import { AbsolutePath, PositiveInt, RelativePath } from "./schema"
 import { AgentV2 } from "./agent"
 import { SessionV1 } from "./v1/session"
+import { SessionTitle } from "./util/session-title"
 import { InstallationVersion } from "./installation/version"
 import { Slug } from "./util/slug"
 import { ProjectTable } from "./project/sql"
@@ -88,6 +89,31 @@ type CreateInput = {
 type CompactInput = {
   sessionID: SessionSchema.ID
   prompt?: Prompt
+}
+
+// Only sessions created around the same moment can already hold the fallback
+// title written for `time`, so a ±1-minute window is enough to detect a
+// collision. Manual titles never match, so a busy minute full of named sessions
+// does not push the new session into showing seconds.
+function fallbackTitle(db: Database.Interface["db"], input: { projectID: ProjectV2.ID; time: number }) {
+  const minute = 60 * 1000
+  const title = SessionTitle.fallback({ time: input.time })
+  return db
+    .select({ title: SessionTable.title })
+    .from(SessionTable)
+    .where(
+      and(
+        eq(SessionTable.project_id, input.projectID),
+        isNull(SessionTable.parent_id),
+        gte(SessionTable.time_created, input.time - minute),
+        lte(SessionTable.time_created, input.time + minute),
+      ),
+    )
+    .all()
+    .pipe(
+      Effect.orDie,
+      Effect.map((rows) => SessionTitle.fallback({ time: input.time, taken: rows.some((row) => row.title === title) })),
+    )
 }
 
 export class NotFoundError extends Schema.TaggedErrorClass<NotFoundError>()("Session.NotFoundError", {
@@ -229,7 +255,7 @@ const layer = Layer.effect(
           directory: input.location.directory,
           path: path.relative(project.directory, input.location.directory).replaceAll("\\", "/"),
           workspaceID: input.location.workspaceID ? WorkspaceV2.ID.make(input.location.workspaceID) : undefined,
-          title: `New session - ${new Date(now).toISOString()}`,
+          title: yield* fallbackTitle(db, { projectID: project.id, time: now }),
           agent: input.agent,
           model: input.model
             ? {

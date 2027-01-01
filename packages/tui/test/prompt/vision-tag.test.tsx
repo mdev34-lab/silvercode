@@ -4,7 +4,8 @@ import { testRender, useRenderer } from "@opentui/solid"
 import { describe, expect, test } from "bun:test"
 import { onCleanup, onMount } from "solid-js"
 import { tmpdir } from "../fixture/fixture"
-import { captureFrame } from "../fixture/frame"
+import { TextAttributes } from "@opentui/core"
+import { captureFrame, captureSpans } from "../fixture/frame"
 import { createFetch, directory, json } from "../fixture/tui-sdk"
 import { TestTuiContexts } from "../fixture/tui-environment"
 import { ArgsProvider } from "../../src/context/args"
@@ -59,6 +60,7 @@ describe("prompt vision tag", () => {
             "vision-model": {
               id: "vision-model",
               providerID: "test-provider",
+              api: { id: "vision-model", url: "https://test.invalid", npm: "@ai-sdk/google" },
               name: "VisionCapableModel",
               capabilities: {
                 temperature: true,
@@ -83,6 +85,7 @@ describe("prompt vision tag", () => {
             "text-model": {
               id: "text-model",
               providerID: "test-provider",
+              api: { id: "text-model", url: "https://test.invalid", npm: "@ai-sdk/google" },
               name: "TextOnlyModel",
               capabilities: {
                 temperature: true,
@@ -106,6 +109,7 @@ describe("prompt vision tag", () => {
             "unknown-caps-model": {
               id: "unknown-caps-model",
               providerID: "test-provider",
+              api: { id: "unknown-caps-model", url: "https://test.invalid", npm: "@ai-sdk/google" },
               name: "UnknownCapsModel",
               capabilities: {} as any,
               cost: { input: 1, output: 1, cache: { read: 0, write: 0 } },
@@ -339,6 +343,136 @@ describe("prompt vision tag", () => {
       expect(frame).toContain("No provider selected")
       expect(frame).not.toContain("vision")
       expect(setup.getLocal().model.parsed().vision).toBe(false)
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  function omniModelsPayload() {
+    const payload = createProvidersPayload()
+    const models = payload.providers[0]!.models as Record<string, any>
+    models["omni-model"] = {
+      ...models["vision-model"],
+      id: "omni-model",
+      name: "OmniModel",
+      api: { id: "omni-model", url: "https://test.invalid", npm: "@ai-sdk/google" },
+      capabilities: {
+        ...models["vision-model"].capabilities,
+        input: { text: true, audio: true, image: true, video: true, pdf: false },
+      },
+    }
+    // The catalog says audio, but the provider package has no audio lowering.
+    models["claimed-audio-model"] = {
+      ...models["vision-model"],
+      id: "claimed-audio-model",
+      name: "ClaimedAudioModel",
+      api: { id: "claimed-audio-model", url: "https://test.invalid", npm: "@ai-sdk/openai" },
+      capabilities: {
+        ...models["vision-model"].capabilities,
+        input: { text: true, audio: true, image: true, video: false, pdf: false },
+      },
+    }
+    // The route could carry audio, but the catalog does not advertise it.
+    models["silent-model"] = {
+      ...models["vision-model"],
+      id: "silent-model",
+      name: "SilentModel",
+      api: { id: "silent-model", url: "https://test.invalid", npm: "@ai-sdk/google" },
+      capabilities: {
+        ...models["vision-model"].capabilities,
+        input: { text: true, audio: false, image: true, video: false, pdf: false },
+      },
+    }
+    // Video support alone must never qualify.
+    models["video-only-model"] = {
+      ...models["vision-model"],
+      id: "video-only-model",
+      name: "VideoOnlyModel",
+      api: { id: "video-only-model", url: "https://test.invalid", npm: "@ai-sdk/google" },
+      capabilities: {
+        ...models["vision-model"].capabilities,
+        input: { text: true, audio: false, image: true, video: true, pdf: false },
+      },
+    }
+    return payload as { providers: any[]; default: Record<string, string> }
+  }
+
+  async function renderModel(id: string, payload = omniModelsPayload()) {
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/kv.json`, "{}")
+    const setup = setupHarness(payload)
+    const app = await testRender(() => (
+      <TestTuiContexts paths={{ state: tmp.path }}>
+        <ArgsProvider model={`test-provider/${id}`}>
+          <KVProvider>
+            <setup.Harness />
+          </KVProvider>
+        </ArgsProvider>
+      </TestTuiContexts>
+    ))
+    await setup.ready
+    await wait(() => setup.getSync().status === "complete")
+    await app.renderOnce()
+    return { app, setup, tmp }
+  }
+
+  test("shows the omni tag only when model and route both support audio", async () => {
+    {
+      const { app, setup } = await renderModel("omni-model")
+      try {
+        const frame = await captureFrame(app)
+        expect(frame).toContain("OmniModel")
+        expect(frame).toContain("omni")
+        expect(setup.getLocal().model.parsed().omni).toBe(true)
+      } finally {
+        app.renderer.destroy()
+      }
+    }
+    for (const id of ["claimed-audio-model", "silent-model", "video-only-model", "text-model"]) {
+      const { app, setup } = await renderModel(id)
+      try {
+        const frame = await captureFrame(app)
+        expect(frame.toLowerCase()).not.toContain("omni")
+        expect(setup.getLocal().model.parsed().omni).toBe(false)
+      } finally {
+        app.renderer.destroy()
+      }
+    }
+  })
+
+  test("styles the omni tag bold with a blue-to-violet gradient", async () => {
+    const { app } = await renderModel("omni-model")
+    try {
+      const spans = await captureSpans(app)
+      const rgb = (span: { fg: { r: number; g: number; b: number } }) => [
+        Math.round(span.fg.r * 255),
+        Math.round(span.fg.g * 255),
+        Math.round(span.fg.b * 255),
+      ]
+      // Find the footer row that carries the tag, and the run of single-character
+      // spans that spell it. Nothing else on the row is four one-letter spans.
+      const row = spans.lines.find((line) => line.spans.map((span) => span.text).join("").includes("omni"))
+      expect(row).toBeDefined()
+      const texts = row!.spans.map((span) => span.text)
+      const at = texts.join("").indexOf("omni")
+      let offset = 0
+      let start = 0
+      for (let index = 0; index < texts.length; index++) {
+        if (offset === at) {
+          start = index
+          break
+        }
+        offset += texts[index]!.length
+      }
+      const tag = row!.spans.slice(start, start + 4)
+      expect(tag.map((span) => span.text).join("")).toBe("omni")
+      for (const span of tag) expect((span.attributes & TextAttributes.BOLD) === TextAttributes.BOLD).toBe(true)
+      expect(rgb(tag[0]!)).toEqual([0x63, 0xa7, 0xff])
+      expect(rgb(tag[3]!)).toEqual([0xbb, 0xa1, 0xff])
+      // A gradient, not one flat color: each stop moves toward the violet end.
+      expect(rgb(tag[1]!)[0]).toBeGreaterThan(rgb(tag[0]!)[0])
+      expect(rgb(tag[2]!)[0]).toBeGreaterThan(rgb(tag[1]!)[0])
+      expect(rgb(tag[1]!)[2]).toBeGreaterThanOrEqual(rgb(tag[0]!)[2])
     } finally {
       app.renderer.destroy()
     }

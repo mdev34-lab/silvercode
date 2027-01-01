@@ -3,6 +3,7 @@ import { mergeDeep, unique } from "remeda"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import type * as Provider from "./provider"
 import type * as ModelsDev from "@opencode-ai/core/models-dev"
+import { Media } from "@opencode-ai/schema/media"
 import { iife } from "@/util/iife"
 import { reasoningVariants as qwenWebReasoningVariants } from "./qwen-web/catalog"
 
@@ -433,6 +434,23 @@ function unsupportedParts(msgs: ModelMessage[], model: Provider.Model): ModelMes
       const filename = part.type === "file" ? part.filename : undefined
       const modality = mimeToModality(mime)
       if (!modality) return part
+      // Audio and video need the catalog claim *and* a provider implementation
+      // that carries the payload. The package naming the wire family is the
+      // same fact the V2 request path uses, so both surfaces agree.
+      if (modality === "audio" || modality === "video") {
+        if (
+          Media.effective(
+            { capabilities: { input: model.capabilities.input }, adapter: Media.forPackage(model.api.npm) },
+            modality,
+          )
+        )
+          return part
+        const name = filename ? `"${filename}"` : modality
+        return {
+          type: "text" as const,
+          text: `ERROR: Cannot read ${name} (this provider route does not support ${modality} input). Inform the user.`,
+        }
+      }
       if (model.capabilities.input[modality]) return part
 
       const name = filename ? `"${filename}"` : modality

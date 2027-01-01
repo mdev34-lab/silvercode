@@ -20,8 +20,8 @@ import { captureSpans } from "../../fixture/frame"
 
 // Activity block spacing contract: one blank terminal row between activity
 // blocks; in an expanded block that mixes Thought and tool details, one blank
-// row between successive semantic units. A header stays joined to its first
-// detail row, tool-only blocks stay compact, and preview/body lines keep their
+// row between successive semantic units. Every expanded header has one blank row
+// before its first detail, tool-only details stay compact, and preview/body lines keep their
 // own anatomy. Every detail line shares one compact two-column inner indent
 // under the header. Rows outside a block (a lone tool call, a non-work call,
 // assistant text) keep the transcript's own spacing.
@@ -160,9 +160,8 @@ function mountProposal(size: keyof typeof SIZES, options: Partial<MountOptions> 
   return mountSessionRoute({ ...SIZES[size], sessions: [session], messages, ...options })
 }
 
-// Read-then-edit: two blocks whose last detail row is a single line, which is
-// the case where a stray row above the detail would push the header away from
-// its own call, and a missing row below would glue that call to the next header.
+// Read-then-edit: two blocks whose last detail row is a single line. Both the
+// header gap and the boundary below each detail must remain exactly one row.
 function mountReadThenEdit(size: keyof typeof SIZES, filePath = "src/app.py") {
   const session = sessionInfo(SESSION, { title: "Fix the App class" })
   const user = userMessage("msg_00_user", SESSION)
@@ -290,7 +289,7 @@ function failedToolPart(
   }
 }
 
-function mountMixedActivity(size: keyof typeof MIXED_SIZES, expanded: boolean) {
+function mountMixedActivity(size: keyof typeof MIXED_SIZES, expanded: boolean, toolFirst = false) {
   const session = sessionInfo(SESSION, { title: "Keep activity detail spacing readable" })
   const user = userMessage("msg_00_user", SESSION)
   const work = assistantMessage("msg_01_work", SESSION, { time: { created: at(1), completed: at(8) } })
@@ -320,7 +319,7 @@ function mountMixedActivity(size: keyof typeof MIXED_SIZES, expanded: boolean) {
   const messages: NonNullable<MountOptions["messages"]> = {
     [SESSION]: [
       { info: user, parts: [textPart("prt_user", user, "Keep the detail spacing readable")] },
-      { info: work, parts },
+      { info: work, parts: toolFirst ? [parts[1], parts[0], ...parts.slice(2)] : parts },
     ],
   }
   return mountSessionRoute({
@@ -483,7 +482,7 @@ function mountReadLoaded(size: keyof typeof SIZES, insideBlock: boolean) {
   })
 }
 
-function mountQuestions(size: keyof typeof SIZES, insideBlock: boolean) {
+function mountQuestions(size: keyof typeof SIZES, withFollowingWork: boolean) {
   const session = sessionInfo(SESSION, { title: "Fix the App class" })
   const user = userMessage("msg_00_user", SESSION)
   const work = assistantMessage("msg_01_work", SESSION, { time: { created: at(1), completed: at(6) } })
@@ -496,9 +495,13 @@ function mountQuestions(size: keyof typeof SIZES, insideBlock: boolean) {
     at(1),
     at(2),
   )
-  const parts: Part[] = insideBlock
-    ? [question, toolPart("prt_read", work.id, "read", { filePath: "src/app.py" }, {}, at(2), at(3))]
-    : [question]
+  const parts: Part[] = [question]
+  if (withFollowingWork) {
+    parts.push(
+      toolPart("prt_read", work.id, "read", { filePath: "src/app.py" }, {}, at(2), at(3)),
+      toolPart("prt_read_2", work.id, "read", { filePath: "src/widget.py" }, {}, at(3), at(4)),
+    )
+  }
   const messages: NonNullable<MountOptions["messages"]> = {
     [SESSION]: [
       { info: user, parts: [textPart("prt_user", user, "Fix the App class")] },
@@ -509,13 +512,11 @@ function mountQuestions(size: keyof typeof SIZES, insideBlock: boolean) {
     ...SIZES[size],
     sessions: [session],
     messages,
-    kv: insideBlock ? { activity_groups_expanded: true } : {},
   })
 }
 
-// Tools the transcript renders outside any activity block: a single call is not
-// a run, and a non-work call ends the run it lands in. Their rows must keep the
-// spacing the transcript draws for itself.
+// Transcript-level tools include non-work calls and single non-shell calls.
+// Shell calls use activity blocks even when they are the only work call.
 function mountOutsideBlock() {
   const session = sessionInfo(SESSION, { title: "Sequencing the parser" })
   const user = userMessage("msg_00_user", SESSION)
@@ -631,10 +632,8 @@ function expectOneBlankRowBetween(frame: string, anchor: string, upper: string, 
   expect({ upper, lower, rows: between(rowsOf(frame, anchor), upper, lower) }).toEqual({ upper, lower, rows: [""] })
 }
 
-// No blank row between two rows of the same block — including a row that draws
-// nothing but the panel's border. The rule is "a blank row only between blocks",
-// so any empty content row between a header and its tool call, or between two
-// rows inside a panel, is a violation however it is decorated.
+// No blank row between compact rows inside a panel, including a row that draws
+// nothing but the panel's border.
 function expectNoBlankRowBetween(frame: string, anchor: string, upper: string, lower: string) {
   expect({ upper, lower, rows: between(rowsOf(frame, anchor), upper, lower) }).toEqual({
     upper,
@@ -694,10 +693,10 @@ describe("activity block spacing", () => {
     await capture(app, "issue816-mixed-normal-expanded")
 
     const anchor = `− ${MIXED_HEADER}`
-    // Header-first remains compact; after that every Thought/tool unit has one
+    // Header-first and every subsequent Thought/tool unit have one
     // blank terminal row. The write panel's own title, three preview rows and
     // affordance stay consecutive.
-    expectNoBlankRowBetween(frame, anchor, anchor, MIXED_THOUGHTS[0]!)
+    expectOneBlankRowBetween(frame, anchor, anchor, MIXED_THOUGHTS[0]!)
     expectOneBlankRowBetween(frame, anchor, MIXED_THOUGHTS[0]!, MIXED_WRITE_TITLE)
     expectNoBlankRowBetween(frame, anchor, MIXED_WRITE_TITLE, MIXED_WRITE_FIRST)
     expectNoBlankRowBetween(frame, anchor, MIXED_WRITE_THIRD, "Click to expand")
@@ -720,7 +719,7 @@ describe("activity block spacing", () => {
     await settle(app)
     frame = await settledFrame(app, MIXED_WRITE_LAST)
     expect(frame).toContain("Click to collapse")
-    expectOneBlankRowBetween(frame, anchor, "Click to collapse", MIXED_THOUGHTS[1]!)
+    expectOneBlankRowBetween(frame, MIXED_WRITE_TITLE, "Click to collapse", MIXED_THOUGHTS[1]!)
 
     rows = frame.split("\n")
     row = rows.findIndex((line) => line.includes("Click to collapse"))
@@ -769,7 +768,7 @@ describe("activity block spacing", () => {
     await capture(app, "issue816-mixed-narrow-expanded")
 
     const anchor = `− ${MIXED_HEADER}`
-    expectNoBlankRowBetween(frame, anchor, anchor, MIXED_THOUGHTS[0]!)
+    expectOneBlankRowBetween(frame, anchor, anchor, MIXED_THOUGHTS[0]!)
     expectOneBlankRowBetween(frame, anchor, MIXED_THOUGHTS[0]!, MIXED_WRITE_TITLE)
     expectNoBlankRowBetween(frame, anchor, MIXED_WRITE_TITLE, MIXED_WRITE_FIRST)
     expectNoBlankRowBetween(frame, anchor, MIXED_WRITE_THIRD, "Click to expand")
@@ -783,6 +782,21 @@ describe("activity block spacing", () => {
     expect(columnOf(frame, `+ ${MIXED_THOUGHTS[0]!}`)).toBe(columnOf(frame, anchor) + 2)
     expect(columnOf(frame, MIXED_EDIT)).toBe(columnOf(frame, anchor) + 2)
   })
+
+  for (const size of ["normal", "narrow"] as const) {
+    test(`${size}: a tool-first mixed block separates its header and subsequent thought`, async () => {
+      const { app } = await mountMixedActivity(size, true, true)
+      await settle(app)
+      const frame = await settledFrame(app, MIXED_THOUGHTS[2])
+      const anchor = `− ${MIXED_HEADER}`
+
+      expectOneBlankRowBetween(frame, anchor, anchor, MIXED_WRITE_TITLE)
+      expectNoBlankRowBetween(frame, anchor, MIXED_WRITE_TITLE, MIXED_WRITE_FIRST)
+      expectOneBlankRowBetween(frame, anchor, "Click to expand", MIXED_THOUGHTS[0])
+      expectOneBlankRowBetween(frame, anchor, MIXED_THOUGHTS[0], MIXED_THOUGHTS[1])
+      expect(columnOf(frame, MIXED_WRITE_TITLE)).toBe(columnOf(frame, anchor) + 2)
+    })
+  }
 
   for (const size of ["normal", "narrow"] as const) {
     test(`${size}: collapsed blocks keep one blank row between them`, async () => {
@@ -800,20 +814,17 @@ describe("activity block spacing", () => {
       expect(frame).not.toContain("$ rg -n")
     })
 
-    test(`${size}: a detail row starts directly under its block header`, async () => {
+    test(`${size}: a blank row separates the header from its detail`, async () => {
       const { app } = await mountReadThenEdit(size)
       await settle(app)
       const frame = await settledFrame(app, "Edited 1 file")
       await capture(app, `activity-padding-read-edit-${size}`)
 
       // Expanded: the read row is the whole detail area of the block above. It
-      // follows its header with no blank row, and the next block still keeps
+      // follows its header with one blank row, and the next block still keeps
       // exactly one blank row below it.
-      expectNoBlankRowBetween(frame, "− Explored 1 file", "− Explored 1 file", READ_ROW_INPUT)
-      expectNoBlankRowBetween(frame, "− Edited 1 file", "− Edited 1 file", EDIT_ROW)
-      // Each block is header + one detail row, and nothing blank in between.
-      expectNoBlankRows(frame, "− Explored 1 file", "− Explored 1 file", READ_ROW_INPUT)
-      expectNoBlankRows(frame, "− Edited 1 file", "− Edited 1 file", EDIT_ROW)
+      expectOneBlankRowBetween(frame, "− Explored 1 file", "− Explored 1 file", READ_ROW_INPUT)
+      expectOneBlankRowBetween(frame, "− Edited 1 file", "− Edited 1 file", EDIT_ROW)
       expectOneBlankRowBetween(frame, "− Explored 1 file", READ_ROW_INPUT, "− Edited 1 file")
       // The compact two-column inner indent holds in both directions.
       expect(columnOf(frame, READ_ROW_CELL)).toBe(columnOf(frame, "− Explored 1 file") + 2)
@@ -830,7 +841,7 @@ describe("activity block spacing", () => {
   }
 
   // A long read argument wraps inside its row. The wrapped row still counts as
-  // one detail line: it starts directly after the same header, its wrapped text
+  // one detail line: it starts one row after the header, its wrapped text
   // stays on the row's text column, and exactly one blank row follows its last
   // line. The separator spelling comes from `path.sep`, so the needle matches
   // the native rendering on Windows and POSIX alike.
@@ -856,10 +867,8 @@ describe("activity block spacing", () => {
     expect(tail).toBeGreaterThan(first)
     expect(edited).toBeGreaterThan(tail)
 
-    // The wrap paints over rows of its own, so measure on the content rows:
-    // every row between the header and the wrapped text is the detail's own,
-    // and the block boundary below the tail is exactly one blank row.
-    expect(rows.slice(header + 1, first)).toEqual([])
+    // The header gap and the boundary below the wrapped detail are each one row.
+    expect(rows.slice(header + 1, first)).toEqual([""])
     expect({ rows: rows.slice(tail + 1, edited) }).toEqual({ rows: [""] })
     // The wrapped text keeps the row's own text column instead of drifting.
     expect(columnOf(frame, wrappedTail)).toBe(columnOf(frame, wrappedHead))
@@ -874,9 +883,9 @@ describe("activity block spacing", () => {
     await capture(app, "activity-padding-expanded-normal")
 
     const anchor = "− Ran 1 command"
-    // Header-first stays compact; the Thought and command panel are separate
+    // The header and first Thought, and the Thought and command panel, are separate
     // semantic units, so they get exactly one blank terminal row.
-    expectNoBlankRowBetween(frame, anchor, "− Ran 1 command", "+ Thought: Planning the edit")
+    expectOneBlankRowBetween(frame, anchor, "− Ran 1 command", "+ Thought: Planning the edit")
     expectOneBlankRowBetween(frame, anchor, "+ Thought: Planning the edit", "$ rg -n")
     // The panel itself remains compact: command, output and affordance are
     // consecutive content rows, with no extra blank row in the preview.
@@ -884,9 +893,9 @@ describe("activity block spacing", () => {
     expectNoBlankRowBetween(frame, anchor, "30:        self.name = name", "…")
     expectNoBlankRowBetween(frame, anchor, "…", "Click to expand")
     expectNoBlankRows(frame, anchor, "$ rg -n", "Click to expand")
-    // Tool-only blocks still join each header directly to its detail.
-    expectNoBlankRowBetween(frame, anchor, "− Explored 1 file", READ_ROW_INPUT)
-    expectNoBlankRowBetween(frame, anchor, "− Edited 1 file", EDIT_ROW)
+    // Tool-only blocks also separate each header from its first detail.
+    expectOneBlankRowBetween(frame, anchor, "− Explored 1 file", READ_ROW_INPUT)
+    expectOneBlankRowBetween(frame, anchor, "− Edited 1 file", EDIT_ROW)
     // Between blocks: the panel's bottom padding row is the row after it, so a
     // margin here would draw two.
     expectOneBlankRowBetween(frame, anchor, "Click to expand", "− Explored 1 file")
@@ -895,7 +904,7 @@ describe("activity block spacing", () => {
   })
 
   // Two command panels are one block's detail rows: the block stays compact
-  // inside (no blank row between the panels, none above the first) and the
+  // inside (no blank row between the panels, one above the first) and the
   // boundary below the last panel is still exactly one blank row.
   test("normal: a block of two panels stays compact inside and separated outside", async () => {
     const { app } = await mountTwoPanels()
@@ -904,13 +913,13 @@ describe("activity block spacing", () => {
     await capture(app, "activity-padding-two-panels-normal")
 
     const anchor = "− Ran 2 commands"
-    expectNoBlankRowBetween(frame, anchor, "− Ran 2 commands", '$ rg -n "class App" src')
+    expectOneBlankRowBetween(frame, anchor, "− Ran 2 commands", '$ rg -n "class App" src')
     expectNoBlankRowBetween(frame, anchor, '$ rg -n "class App" src', "12:class App:")
     expectNoBlankRowBetween(frame, anchor, "12:class App:", "$ ls -la src")
     expectNoBlankRowBetween(frame, anchor, "$ ls -la src", "widget.py")
-    expectNoBlankRowBetween(frame, anchor, "− Explored 1 file", READ_ROW)
+    expectOneBlankRowBetween(frame, anchor, "− Explored 1 file", READ_ROW)
     // Both panels and the seam between them: no blank row anywhere inside.
-    expectNoBlankRows(frame, anchor, "− Ran 2 commands", "widget.py")
+    expectNoBlankRows(frame, anchor, '$ rg -n "class App" src', "widget.py")
     // The last panel's own bottom padding row is the block boundary row.
     expectOneBlankRowBetween(frame, anchor, "widget.py", "− Explored 1 file")
     // Panel content keeps the shared two-column inner indent.
@@ -943,15 +952,15 @@ describe("activity block spacing", () => {
   // A narrow terminal scrolls the head of the run out of one 24-row frame, so
   // the measurements use the rows that are on screen: the panel tail and the
   // typed blocks below it.
-  test("narrow: expanded blocks keep one blank row between them and none before their details", async () => {
+  test("narrow: expanded blocks keep one blank row between them and before their details", async () => {
     const { app } = await mountProposal("narrow", { kv: { activity_groups_expanded: true } })
     await settle(app)
     const frame = await settledFrame(app, "Edited 1 file")
     await capture(app, "activity-padding-expanded-narrow")
 
     const anchor = "− Explored 1 file"
-    expectNoBlankRowBetween(frame, anchor, "− Explored 1 file", READ_ROW_INPUT)
-    expectNoBlankRowBetween(frame, anchor, "− Edited 1 file", EDIT_ROW)
+    expectOneBlankRowBetween(frame, anchor, "− Explored 1 file", READ_ROW_INPUT)
+    expectOneBlankRowBetween(frame, anchor, "− Edited 1 file", EDIT_ROW)
     // The visible panel tail is consecutive content rows too.
     expectNoBlankRowBetween(frame, anchor, "…", "Click to expand")
     expectOneBlankRowBetween(frame, anchor, "Click to expand", "− Explored 1 file")
@@ -1039,7 +1048,7 @@ describe("activity block spacing", () => {
     const frame = await settledFrame(app, THOUGHT_LAST)
     await capture(app, "activity-padding-nested-body-narrow")
 
-    const anchor = "− Explored 1 file"
+    const anchor = THOUGHT_TITLE
     expectNoBlankRowBetween(frame, anchor, THOUGHT_TITLE, THOUGHT_PARA)
     expectOneBlankRowBetween(frame, anchor, THOUGHT_LAST, READ_ROW_INPUT)
     expect({ rows: between(rowsOf(frame, anchor), THOUGHT_PARA, "```python") }).toEqual({ rows: [""] })
@@ -1118,27 +1127,26 @@ describe("activity block spacing", () => {
     })
   })
 
-  // An answered question panel stacks its groups with a blank row at transcript
-  // level. Inside a block that row would be a blank row inside the block, so
-  // the groups follow each other directly.
+  // The native Questions panel keeps its transcript spacing even when
+  // neighboring work is collapsed. Only ordinary calls count in that block.
   for (const size of ["normal", "narrow"] as const) {
-    test(`${size}: question groups have no decorative blank row inside a block`, async () => {
+    test(`${size}: Questions keep transcript spacing next to collapsed work`, async () => {
       const { app } = await mountQuestions(size, true)
       await settle(app)
-      const frame = await settledFrame(app, QUESTION_LIST[1]!)
+      const work = "+ Explored 2 files"
+      const frame = await settledFrame(app, work)
       await capture(app, `activity-padding-questions-${size}`)
 
-      const rows = rowsOf(frame, "− Worked for")
-      const first = rowOf(rows, QUESTION_LIST[0]!)
-      const answer = rowOf(rows, "src/app.py")
-      const second = rowOf(rows, QUESTION_LIST[1]!)
-      expect(answer).toBeGreaterThan(first)
-      expect(second).toBeGreaterThan(answer)
-      // Question, its answer, then the next question: no row in between.
-      expect({ rows: rows.slice(answer + 1, second) }).toEqual({ rows: [] })
-      // The panel and its first group start on the shared detail column.
-      expect(columnOf(frame, "# Questions")).toBe(columnOf(frame, "− Worked for") + 2)
-      expect(columnOf(frame, QUESTION_LIST[0]!)).toBe(columnOf(frame, "− Worked for") + 2)
+      const anchor = "# Questions"
+      const rows = rowsOf(frame, anchor)
+      expect(rowOf(rows, anchor)).toBeLessThan(rowOf(rows, QUESTION_LIST[0]!))
+      expectNoBlankRowBetween(frame, anchor, QUESTION_LIST[0]!, "src/app.py")
+      expectOneBlankRowBetween(frame, anchor, "src/app.py", QUESTION_LIST[1]!)
+      expectNoBlankRowBetween(frame, anchor, QUESTION_LIST[1]!, "Yes, keep it False")
+      expect(rowOf(rows, "Yes, keep it False")).toBeLessThan(rowOf(rows, work))
+      expect(columnOf(frame, anchor)).toBe(columnOf(frame, QUESTION_LIST[0]!))
+      expect(frame).not.toContain("1 tool call")
+      expect(frame).not.toContain(`Read src${path.sep}widget.py`)
       // Text and colours are untouched: muted question, full-text answer.
       expect(await colorOf(app, QUESTION_LIST[0]!)).toEqual({
         fg: [128, 128, 128, 255],
@@ -1153,8 +1161,7 @@ describe("activity block spacing", () => {
     })
   }
 
-  // The control: outside a block the answered panel keeps its blank row between
-  // groups, so the compaction is activity-only.
+  // The same Questions panel keeps this spacing with no work alongside it.
   test("normal: a standalone question panel keeps its group blank row", async () => {
     const { app } = await mountQuestions("normal", false)
     await settle(app)
@@ -1185,8 +1192,8 @@ describe("activity block spacing", () => {
       expect(columnOf(frame, PENDING_READ)).toBe(header.column + 2)
       expect(columnOf(frame, PENDING_GREP)).toBe(header.column + 2)
       expect(columnOf(frame, PENDING_READ)).not.toBe(header.column + 5)
-      // Header -> first pending row, and row -> row: no blank row either way.
-      expectNoBlankRowBetween(frame, header.anchor, header.anchor, PENDING_READ)
+      // Header -> first pending row has a gap; subsequent pending rows stay compact.
+      expectOneBlankRowBetween(frame, header.anchor, header.anchor, PENDING_READ)
       expectNoBlankRowBetween(frame, header.anchor, PENDING_READ, PENDING_GREP)
       // The block boundary below the last pending row is still one blank row.
       expectOneBlankRowBetween(frame, header.anchor, PENDING_GREP, "After the pending calls.")
@@ -1219,21 +1226,23 @@ describe("activity block spacing", () => {
     })
   }
 
-  test("transcript-level tools keep their own spacing", async () => {
+  test("transcript-level tools keep their spacing and singleton shell calls use a block", async () => {
     const { app } = await mountOutsideBlock()
     await settle(app)
     const frame = await settledFrame(app, "After the command.")
     // Every measurement is taken from an assistant text row, which sits on the
     // transcript column, so no needle is read from a cropped sidebar column.
     const anchor = "After the todos."
+    const shellHeader = "− Ran 1 command"
 
-    // A lone bash call is not a run: its panel keeps the transcript margin row
-    // above its own top padding row, its own gap row between the command and the
-    // output, and its bottom padding row plus the text margin below it. This is
-    // the anatomy a panel inside a block does not get.
-    expect(between(rowsOf(frame, anchor), anchor, "$ ls -la src")).toEqual(["", ""])
-    expect(between(rowsOf(frame, anchor), "$ ls -la src", "widget.py")).toEqual([""])
-    expect(between(rowsOf(frame, anchor), "widget.py", "After the command.")).toEqual(["", ""])
+    // The singleton shell call now gets a collapsed-block header and its native
+    // expanded panel as detail. Detail content remains compact and aligned.
+    expectOneBlankRowBetween(frame, anchor, "After the todos.", shellHeader)
+    expectOneBlankRowBetween(frame, anchor, shellHeader, "$ ls -la src")
+    expectNoBlankRowBetween(frame, anchor, "$ ls -la src", "widget.py")
+    expectOneBlankRowBetween(frame, anchor, "widget.py", "After the command.")
+    expect(columnOf(frame, shellHeader)).toBe(columnOf(frame, "After the command."))
+    expect(columnOf(frame, "$ ls -la src")).toBe(columnOf(frame, shellHeader) + 2)
 
     // A non-work call ends the run: one blank row below the block's last detail
     // row, and it stays on the transcript column.

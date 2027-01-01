@@ -17,7 +17,8 @@ import { InstanceRef } from "@/effect/instance-ref"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
-import { modify, applyEdits } from "jsonc-parser"
+import { modify, applyEdits, parse, type ParseError } from "jsonc-parser"
+import { isNestedServerMap, isServerEntry } from "@opencode-ai/core/config/normalize"
 import { Filesystem } from "@/util/filesystem"
 import { Effect } from "effect"
 
@@ -409,21 +410,131 @@ async function resolveConfigPath(baseDir: string, global = false) {
   return candidates[0]
 }
 
+/**
+ * A file written by a build that nested servers under `mcp.servers` still loads
+ * (the loader lifts them), but writing a new server into it would leave the old
+ * block on disk. Rewrite it flat so the file matches the schema it is validated
+ * against.
+ */
+function flattenNestedServers(text: string) {
+  const parsed = parse(text, [], { allowTrailingComma: true }) as { mcp?: Record<string, unknown> } | undefined
+  const nested = parsed?.mcp?.servers
+  // Same guard as the loader: a server literally named `servers` is a flat entry, and
+  // rewriting it as a wrapper would delete it.
+  if (!isNestedServerMap(nested)) return text
+  // Edit each entry in place instead of replacing the whole `mcp` node, so comments
+  // inside the block survive the rewrite. One edit at a time: removing `servers` produces
+  // a document-wide edit, and a later edit on the same text overlaps it, which
+  // applyEdits refuses.
+  const formatting = { tabSize: 2, insertSpaces: true }
+  let next = applyEdits(text, modify(text, ["mcp", "servers"], undefined, { formattingOptions: formatting }))
+  for (const [key, value] of Object.entries(nested)) {
+    next = applyEdits(
+      next,
+      modify(next, ["mcp", key], liftNestedEntry(value), { formattingOptions: formatting }),
+    )
+  }
+  // The loader drops a timeout v1 cannot decode only while the file still has a `servers`
+  // wrapper to trigger the lift. Once this rewrite removes the wrapper, nothing would drop
+  // it again and the file would stop loading, so apply the same rule here: a timeout that
+  // is not itself a server entry goes.
+  const current = parse(next, [], { allowTrailingComma: true }) as { mcp?: Record<string, unknown> } | undefined
+  if (current?.mcp?.timeout !== undefined && !isServerEntry(current.mcp.timeout)) {
+    next = applyEdits(next, modify(next, ["mcp", "timeout"], undefined, { formattingOptions: formatting }))
+  }
+  return next
+}
+
+function liftNestedEntry(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value
+  const { disabled, ...entry } = value as Record<string, unknown>
+  return disabled === undefined ? entry : { ...entry, enabled: disabled !== true }
+}
+
 async function addMcpToConfig(name: string, mcpConfig: ConfigMCPV1.Info, configPath: string) {
   let text = "{}"
   if (await Filesystem.exists(configPath)) {
     text = await Filesystem.readText(configPath)
   }
+  text = flattenNestedServers(text)
 
   // Use jsonc-parser to modify while preserving comments
   const edits = modify(text, ["mcp", name], mcpConfig, {
     formattingOptions: { tabSize: 2, insertSpaces: true },
   })
   const result = applyEdits(text, edits)
+  // Refuse to write a file the next command could not load: the config gates every
+  // command, so a broken write would be repaired only by hand. parse() is best-effort and
+  // still returns a value for broken text, so the errors are what decides.
+  const parseErrors: ParseError[] = []
+  parse(result, parseErrors, { allowTrailingComma: true })
+  if (parseErrors.length) {
+    throw new Error(`refusing to write ${configPath}: the edited config no longer parses`)
+  }
 
   await Filesystem.write(configPath, result)
 
   return configPath
+}
+
+export type McpAddArgs = {
+  name?: string
+  url?: string
+  env?: string[]
+  header?: string[]
+  "--"?: string[]
+}
+
+/**
+ * Validate `mcp add` arguments and write the server into `configPath`.
+ *
+ * Everything after argv parsing lives here, so the writer's contract can be
+ * exercised without booting the CLI: yargs owns the argv shape (`--url`,
+ * repeated `--env`/`--header`, and the `--` passthrough this reads as `"--"`),
+ * and this owns what that argv turns into on disk.
+ */
+export async function addMcpServer(args: McpAddArgs, configPath: string) {
+  const command = args["--"] ?? []
+  if (!args.name) {
+    throw new Error("A server name is required for non-interactive MCP configuration")
+  }
+  if (!!args.url === !!command.length) {
+    throw new Error("Provide either --url <url> or a command after --")
+  }
+  if (args.url && !URL.canParse(args.url)) {
+    throw new Error(`Invalid URL: ${args.url}`)
+  }
+  if (args.url && args.env?.length) {
+    throw new Error("--env is only valid for local MCP servers")
+  }
+  if (command.length && args.header?.length) {
+    throw new Error("--header is only valid for remote MCP servers")
+  }
+
+  const entries = (values: string[], kind: string) =>
+    Object.fromEntries(
+      values.map((entry) => {
+        const index = entry.indexOf("=")
+        if (index < 1) throw new Error(`Invalid ${kind}: ${entry}. Expected KEY=VALUE`)
+        return [entry.slice(0, index), entry.slice(index + 1)]
+      }),
+    )
+  const environment = entries(args.env ?? [], "environment variable")
+  const headers = entries(args.header ?? [], "HTTP header")
+  const mcpConfig: ConfigMCPV1.Info = args.url
+    ? {
+        type: "remote",
+        url: args.url,
+        ...(Object.keys(headers).length ? { headers } : {}),
+      }
+    : {
+        type: "local",
+        command,
+        ...(Object.keys(environment).length ? { environment } : {}),
+      }
+
+  await addMcpToConfig(args.name, mcpConfig, configPath)
+  return mcpConfig
 }
 
 export const McpAddCommand = effectCmd({
@@ -454,48 +565,9 @@ export const McpAddCommand = effectCmd({
     if (!maybeCtx) return yield* Effect.die("InstanceRef not provided")
     const ctx = maybeCtx
     yield* Effect.promise(async () => {
-      const command = args["--"] ?? []
-      if (!args.name && (args.url || args.env?.length || args.header?.length || command.length)) {
-        throw new Error("A server name is required for non-interactive MCP configuration")
-      }
-      if (args.name) {
-        if (!!args.url === !!command.length) {
-          throw new Error("Provide either --url <url> or a command after --")
-        }
-        if (args.url && !URL.canParse(args.url)) {
-          throw new Error(`Invalid URL: ${args.url}`)
-        }
-        if (args.url && args.env?.length) {
-          throw new Error("--env is only valid for local MCP servers")
-        }
-        if (command.length && args.header?.length) {
-          throw new Error("--header is only valid for remote MCP servers")
-        }
-
-        const entries = (values: string[], kind: string) =>
-          Object.fromEntries(
-            values.map((entry) => {
-              const index = entry.indexOf("=")
-              if (index < 1) throw new Error(`Invalid ${kind}: ${entry}. Expected KEY=VALUE`)
-              return [entry.slice(0, index), entry.slice(index + 1)]
-            }),
-          )
-        const environment = entries(args.env ?? [], "environment variable")
-        const headers = entries(args.header ?? [], "HTTP header")
-        const mcpConfig: ConfigMCPV1.Info = args.url
-          ? {
-              type: "remote",
-              url: args.url,
-              ...(Object.keys(headers).length ? { headers } : {}),
-            }
-          : {
-              type: "local",
-              command,
-              ...(Object.keys(environment).length ? { environment } : {}),
-            }
-
+      if (args.name || args.url || args.env?.length || args.header?.length || (args["--"] ?? []).length) {
         const configPath = await resolveConfigPath(Global.Path.config, true)
-        await addMcpToConfig(args.name, mcpConfig, configPath)
+        await addMcpServer(args, configPath)
         prompts.log.success(`MCP server "${args.name}" added to ${configPath}`)
         return
       }

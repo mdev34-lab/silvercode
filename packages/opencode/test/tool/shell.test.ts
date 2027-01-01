@@ -24,6 +24,7 @@ import { testEffect } from "../lib/effect"
 import { Tool } from "@/tool/tool"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { InstanceStore } from "@/project/instance-store"
+import { Snapshot } from "@/snapshot"
 
 const shellLayer = Layer.mergeAll(
   LayerNode.compile(
@@ -1407,5 +1408,36 @@ describe("tool.shell truncation", () => {
         expect(lines[lineCount - 1]).toBe(String(lineCount))
       }),
     ),
+  )
+})
+
+describe("tool.shell review gate", () => {
+  // The shell tool reports a write when the worktree moved across the command, so
+  // the review gate cannot be bypassed by editing files through a shell. The
+  // snapshot service is optional, so these stub it instead of needing git.
+  const snapshotLayer = (diff: readonly unknown[]) =>
+    Layer.succeed(Snapshot.Service, {
+      init: () => Effect.void,
+      cleanup: () => Effect.void,
+      track: () => Effect.succeed("tracked"),
+      patch: () => Effect.succeed({ files: [] }) as never,
+      restore: () => Effect.void,
+      revert: () => Effect.void,
+      diff: () => Effect.succeed(""),
+      diffFull: () => Effect.succeed(diff) as never,
+    })
+
+  it.live("a shell command that changes the tree arms the review gate", () =>
+    Effect.gen(function* () {
+      const result = yield* runIn(projectRoot, run({ command: "printf made > made.txt", description: "write" } as never))
+      expect((result.metadata as { reviewLoop?: { writesFiles?: boolean } }).reviewLoop?.writesFiles).toBe(true)
+    }).pipe(Effect.provide(snapshotLayer([{ file: "made.txt", before: "", after: "made", additions: 1, deletions: 0 }]))),
+  )
+
+  it.live("a read-only shell command does not arm the review gate", () =>
+    Effect.gen(function* () {
+      const result = yield* runIn(projectRoot, run({ command: "echo hello", description: "read" } as never))
+      expect((result.metadata as { reviewLoop?: { writesFiles?: boolean } }).reviewLoop?.writesFiles).toBeUndefined()
+    }).pipe(Effect.provide(snapshotLayer([]))),
   )
 })

@@ -175,6 +175,7 @@ export interface Interface {
     sessionID: SessionID
     auto: boolean
     overflow?: boolean
+    replay?: boolean
     promptID?: MessageID
   }) => Effect.Effect<"continue" | "stop">
   readonly create: (input: {
@@ -318,12 +319,13 @@ const layer = Layer.effect(
       }
     })
 
-    const processCompaction = Effect.fn("SessionCompaction.process")(function* (input: {
+    const processCompactionInternal = Effect.fn("SessionCompaction.process")(function* (input: {
       parentID: MessageID
       messages: SessionV1.WithParts[]
       sessionID: SessionID
       auto: boolean
       overflow?: boolean
+      replay?: boolean
       promptID?: MessageID
     }) {
       const parent = input.messages.findLast((m) => m.info.id === input.parentID)
@@ -341,7 +343,7 @@ const layer = Layer.effect(
           }
         | undefined
       let fallbackQueuedID: string | undefined
-      if (input.overflow) {
+      if (input.overflow || input.replay) {
         const idx = input.messages.findIndex((m) => m.info.id === input.parentID)
         for (let i = idx - 1; i >= 0; i--) {
           const msg = input.messages[i]
@@ -492,6 +494,18 @@ const layer = Layer.effect(
         return "stop"
       }
 
+      const storedSummary = (yield* session.messages({ sessionID: input.sessionID })).find(
+        (message) => message.info.id === processor.message.id,
+      )
+      const summaryParts = storedSummary?.parts.filter((part) => part.type === "text") ?? []
+      const emptyAutomaticSummary =
+        input.auto && summaryParts.length > 0 && summaryParts.every((part) => part.text.trim().length === 0)
+      const retryBlankWithReplay = emptyAutomaticSummary && input.overflow === true && replay !== undefined
+      if (emptyAutomaticSummary && !retryBlankWithReplay) {
+        processor.message.summary = false
+        yield* session.updateMessage(processor.message)
+      }
+
       const replayIndex = replay ? input.messages.findIndex((message) => message.info.id === replay.info.id) : -1
       const taskIndex = input.messages.findIndex((message) => message.info.id === input.parentID)
       const queued =
@@ -514,7 +528,7 @@ const layer = Layer.effect(
       // that retained tail even if there is no replayable user on this pass.
       const retained =
         input.auto &&
-        input.overflow &&
+        (input.overflow || input.replay) &&
         !replay &&
         input.messages.some((message) => compactionContinuationPromptID(message))
           ? input.messages
@@ -537,7 +551,7 @@ const layer = Layer.effect(
       }
 
       if (result === "continue" && input.auto) {
-        if (replay) {
+        if (replay && (!emptyAutomaticSummary || retryBlankWithReplay)) {
           const original = replay.info
           const replayPromptID = input.promptID ?? MessageID.make(turnLineage(input.messages, original.id))
           const replayMsg = yield* session.updateMessage({
@@ -594,7 +608,7 @@ const layer = Layer.effect(
           }
         }
 
-        if (!replay) {
+        if (!replay || (emptyAutomaticSummary && !retryBlankWithReplay)) {
           const info = yield* provider.getProvider(userMessage.model.providerID)
           if (
             (yield* plugin.trigger(
@@ -625,9 +639,13 @@ const layer = Layer.effect(
               model: userMessage.model,
             })
             const text =
-              (input.overflow
-                ? "The previous request exceeded the provider's size limit and could not be replayed after compaction. Explain that the request could not be processed and ask the user to retry with a smaller request or fewer attachments. Do not report the request as successfully completed.\n\n"
-                : "") +
+              (input.overflow || input.replay
+                ? emptyAutomaticSummary
+                  ? "The previous request could not be completed within the available context. Automatic compaction did not produce a usable summary, so the request was not replayed. Ask the user to retry with a smaller request or fewer attachments. Do not report the request as successfully completed.\n\n"
+                  : "The previous request exceeded the provider's size limit and could not be replayed after compaction. Explain that the request could not be processed and ask the user to retry with a smaller request or fewer attachments. Do not report the request as successfully completed.\n\n"
+                : emptyAutomaticSummary
+                  ? "Automatic compaction did not produce a usable summary. Continue from the original conversation, or ask the user to retry with a smaller request or fewer attachments.\n\n"
+                  : "") +
               "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
             yield* session.updatePart({
               id: PartID.ascending(),
@@ -653,11 +671,13 @@ const layer = Layer.effect(
       }
 
       if (processor.message.error) return "stop"
-      if (result === "continue") {
+      if (result === "continue" && !emptyAutomaticSummary) {
         yield* events.publish(Event.Compacted, { sessionID: input.sessionID })
       }
       return result
     })
+    const processCompaction = (input: Parameters<Interface["process"]>[0]) =>
+      processCompactionInternal(input).pipe(Effect.orDie)
 
     const create = Effect.fn("SessionCompaction.create")(function* (input: {
       sessionID: SessionID

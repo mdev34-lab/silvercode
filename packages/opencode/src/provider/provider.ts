@@ -4,7 +4,7 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import fuzzysort from "fuzzysort"
 import { Config } from "@/config/config"
 import { mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
-import { NoSuchModelError, type Provider as SDK } from "ai"
+import { NoSuchModelError, wrapLanguageModel, type Provider as SDK } from "ai"
 import { Npm } from "@opencode-ai/core/npm"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { Plugin } from "../plugin"
@@ -39,6 +39,21 @@ import {
   TOKENHARBOR_ENV,
   TOKENHARBOR_PROVIDER_ID,
 } from "./tokenharbor"
+import {
+  discoverModels as discoverPollinationsModels,
+  POLLINATIONS_BASE_URL,
+  POLLINATIONS_ENV,
+  POLLINATIONS_PROVIDER_ID,
+  providerInfo as pollinationsProviderInfo,
+} from "./pollinations"
+import {
+  discoverModels as discoverFreeAIModels,
+  FREEAI_BASE_URL,
+  FREEAI_PROVIDER_ID,
+  normalizeOptions as normalizeFreeAIOptions,
+  providerInfo as freeAIProviderInfo,
+} from "./freeai"
+import { pollinationsProtocolMiddleware } from "./pollinations-protocol"
 import {
   createQwenWebModel,
   providerInfo as qwenWebProviderInfo,
@@ -1001,14 +1016,49 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         options,
       }
     }),
+    freeai: Effect.fnUntraced(function* (input: Info) {
+      const auth = yield* dep.auth(input.id)
+      const configured = (yield* dep.config()).provider?.[FREEAI_PROVIDER_ID]
+      const options = normalizeFreeAIOptions(configured?.options)
+      const envs = yield* dep.env()
+      const apiKey =
+        options?.apiKey ?? (auth?.type === "api" ? auth.key : undefined) ?? input.env.map((key) => envs[key]).find(Boolean)
+      const baseURL = options?.baseURL ?? FREEAI_BASE_URL
+      return {
+        autoload: !!configured,
+        options: { baseURL },
+        discoverModels: () => discoverFreeAIModels(apiKey, baseURL),
+      }
+    }),
     tokenharbor: Effect.fnUntraced(function* (input: Info) {
       const auth = yield* dep.auth(input.id)
       const apiKey = auth?.type === "api" ? auth.key : yield* dep.get(TOKENHARBOR_ENV)
-      const baseURL = ((yield* dep.config()).provider?.[TOKENHARBOR_PROVIDER_ID]?.options?.baseURL as string | undefined) ?? TOKENHARBOR_BASE_URL
+      const baseURL =
+        ((yield* dep.config()).provider?.[TOKENHARBOR_PROVIDER_ID]?.options?.baseURL as string | undefined) ??
+        TOKENHARBOR_BASE_URL
       return {
         autoload: false,
         options: { baseURL },
         discoverModels: () => discoverTokenHarborModels(apiKey, baseURL),
+      }
+    }),
+    pollinations: Effect.fnUntraced(function* (input: Info) {
+      const auth = yield* dep.auth(input.id)
+      const apiKey = auth?.type === "api" ? auth.key : yield* dep.get(POLLINATIONS_ENV)
+      const baseURL =
+        ((yield* dep.config()).provider?.[POLLINATIONS_PROVIDER_ID]?.options?.baseURL as string | undefined) ??
+        POLLINATIONS_BASE_URL
+      return {
+        autoload: false,
+        options: { baseURL },
+        discoverModels: () => discoverPollinationsModels(apiKey, baseURL),
+        async getModel(sdk: SDK, modelID: string) {
+          const model = sdk.languageModel(modelID)
+          if (typeof model === "string" || model.specificationVersion !== "v3") {
+            throw new Error("Pollinations requires an AI SDK v3 language model")
+          }
+          return wrapLanguageModel({ model, middleware: pollinationsProtocolMiddleware })
+        },
       }
     }),
     "qwen-web": Effect.fnUntraced(function* (input: Info) {
@@ -1379,6 +1429,8 @@ export const Model = Schema.Struct({
   api: ProviderApiInfo,
   name: Schema.String,
   family: optional(Schema.String),
+  metadata: optional(Schema.Record(Schema.String, Schema.Any)),
+  catalogFree: optional(Schema.Boolean),
   capabilities: ProviderCapabilities,
   cost: ProviderCost,
   limit: ProviderLimit,
@@ -1566,11 +1618,23 @@ function cloudflareGatewayNpm(providerID: string, modelID: string) {
 }
 
 function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model): Model {
+  const normalizedCost = cost(model.cost)
+  // Show the catalog's price badge only for a provider and route with a
+  // supported free convention. Missing cost fields normalize to zero below,
+  // so the raw catalog must explicitly declare both headline prices as zero.
+  const catalogFree =
+    model.cost?.input === 0 &&
+    model.cost.output === 0 &&
+    OpenCodeZen.zeroCost(normalizedCost) &&
+    (provider.id === "opencode" ||
+      (provider.id === "openrouter" && model.id.endsWith(":free")) ||
+      (provider.id === "kilo" && model.id === "kilo-auto/free"))
   const base: Model = {
     id: ModelV2.ID.make(model.id),
     providerID: ProviderV2.ID.make(provider.id),
     name: model.name,
     family: model.family,
+    ...(catalogFree ? { catalogFree: true } : {}),
     api: {
       id: model.id,
       url: model.provider?.api ?? provider.api ?? "",
@@ -1583,7 +1647,7 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
     status: model.status ?? "active",
     headers: {},
     options: {},
-    cost: cost(model.cost),
+    cost: normalizedCost,
     limit: {
       context: model.limit.context,
       input: model.limit.input,
@@ -1712,6 +1776,8 @@ const layer = Layer.effect(
         // login, authenticated browser profile, or explicit user config).
         catalog[ProviderV2.ID.make(QWEN_WEB_PROVIDER_ID)] = qwenWebProviderInfo()
         catalog[ProviderV2.ID.make(TOKENHARBOR_PROVIDER_ID)] = tokenHarborProviderInfo()
+        catalog[ProviderV2.ID.make(POLLINATIONS_PROVIDER_ID)] = pollinationsProviderInfo()
+        catalog[ProviderV2.ID.make(FREEAI_PROVIDER_ID)] = freeAIProviderInfo()
         const database = mapValues(catalog, toPublicInfo)
 
         const providers: Record<ProviderV2.ID, Info> = {} as Record<ProviderV2.ID, Info>
@@ -1790,11 +1856,12 @@ const layer = Layer.effect(
         // extend database from config
         for (const [providerID, provider] of configProviders) {
           const existing = database[providerID]
+          const options = providerID === FREEAI_PROVIDER_ID ? normalizeFreeAIOptions(provider.options) : provider.options
           const parsed: Info = {
             id: ProviderV2.ID.make(providerID),
             name: provider.name ?? existing?.name ?? providerID,
             env: provider.env ?? existing?.env ?? [],
-            options: mergeDeep(existing?.options ?? {}, provider.options ?? {}),
+            options: mergeDeep(existing?.options ?? {}, options ?? {}),
             source: "config",
             models: existing?.models ?? {},
           }
@@ -1802,6 +1869,8 @@ const layer = Layer.effect(
           for (const [modelID, model] of Object.entries(provider.models ?? {})) {
             const existingModel = parsed.models[model.id ?? modelID]
             const apiID = model.id ?? existingModel?.api.id ?? modelID
+            const apiURL =
+              model.provider?.api ?? provider?.api ?? existingModel?.api.url ?? modelsDev[providerID]?.api ?? ""
             const apiNpm =
               model.provider?.npm ??
               provider.npm ??
@@ -1822,7 +1891,7 @@ const layer = Layer.effect(
               api: {
                 id: apiID,
                 npm: apiNpm,
-                url: model.provider?.api ?? provider?.api ?? existingModel?.api.url ?? modelsDev[providerID]?.api ?? "",
+                url: apiURL,
               },
               status: model.status ?? existingModel?.status ?? "active",
               name,
@@ -1856,6 +1925,12 @@ const layer = Layer.effect(
                     ? { field: "reasoning_content" }
                     : false),
               },
+              ...(existingModel?.catalogFree === true &&
+              !model.cost &&
+              apiID === existingModel.api.id &&
+              apiURL === existingModel.api.url
+                ? { catalogFree: true }
+                : {}),
               cost: parseConfigCost(model?.cost, existingModel?.cost),
               options: mergeDeep(existingModel?.options ?? {}, model.options ?? {}),
               limit: {
@@ -1953,7 +2028,8 @@ const layer = Layer.effect(
           const partial: Partial<Info> = { source: "config" }
           if (provider.env) partial.env = provider.env
           if (provider.name) partial.name = provider.name
-          if (provider.options) partial.options = provider.options
+          const options = id === FREEAI_PROVIDER_ID ? normalizeFreeAIOptions(provider.options) : provider.options
+          if (options) partial.options = options
           mergeProvider(providerID, partial)
         }
 

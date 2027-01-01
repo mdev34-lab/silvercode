@@ -11,7 +11,6 @@ import {
   sessionInfo,
   settle,
   snapshot,
-  spansOf,
   textPart,
   userMessage,
   type MountOptions,
@@ -221,8 +220,9 @@ describe("session layout states (#241)", () => {
         if (state === "idle" || state === "working") expect(frame).toContain("ctrl+p commands")
 
         if (state === "working") {
-          // Work state: live reasoning label plus the interrupt affordance.
-          expectWholeWords(await spansOf(app), ["Thinking", "esc interrupt"])
+          // A singleton shell run collapses its reasoning into the live command
+          // block while keeping the interrupt affordance visible.
+          expectWholeWords(frame, ["Running command...", "esc interrupt"])
         }
         if (state === "error") {
           // Failure cannot hide behind an idle-looking screen: the status line
@@ -242,7 +242,7 @@ describe("session layout states (#241)", () => {
           expectWholeWords(frame, ["Fix flaky scroll test", "Context", "29,723 tokens · 15% used"])
         }
         if (sizeName === "narrow" && state === "idle") {
-          expectWholeWords(frame, ["Fix flaky scroll test", "29.7K (15%)"])
+          expectWholeWords(frame, ["Fix flaky scroll test", "29.7K / 200K"])
           expect(frame).not.toContain("/tmp/opencode")
         }
       })

@@ -249,6 +249,7 @@ async function mountSlashHarness(): Promise<Harness> {
 
 const expectedSlashes = [
   ["/share"],
+  ["/sidebar"],
   ["/rename"],
   ["/timeline"],
   ["/fork"],

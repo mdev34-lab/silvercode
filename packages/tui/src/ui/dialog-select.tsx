@@ -24,7 +24,9 @@ import { formatKeyBindings, useBindings, useKeymapSelector } from "../keymap"
 export interface DialogSelectProps<T> {
   title: string
   titleView?: JSX.Element
+  listHeader?: JSX.Element
   placeholder?: string
+  initialFilter?: string
   footer?: JSX.Element
   emptyView?: JSX.Element
   options: DialogSelectOption<T>[]
@@ -71,6 +73,8 @@ export interface DialogSelectOption<T = any> {
   // row's description starts at the same column. Unset keeps the single-line
   // title + trailing description layout.
   titleColumn?: number
+  // Align the description to the end of the row (before any footer cell).
+  descriptionAlign?: "left" | "right"
   truncateTitle?: boolean | "left"
   category?: string
   categoryView?: JSX.Element
@@ -100,7 +104,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
 
   const [store, setStore] = createStore({
     selected: 0,
-    filter: "",
+    filter: props.initialFilter ?? "",
     input: "keyboard" as "keyboard" | "mouse",
   })
   const [focusedAction, setFocusedAction] = createSignal<number>()
@@ -313,12 +317,13 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   })
 
   createEffect(
-    on([() => store.filter, () => props.current], ([filter, current]) => {
-      if (filter.length > 0) resetSelection = true
+    on([() => store.filter, () => props.current], ([filter, current], previous) => {
+      const restoring = previous === undefined && props.initialFilter !== undefined
+      if (!restoring && filter.length > 0) resetSelection = true
       if (filterTimer !== undefined) clearTimeout(filterTimer)
       filterTimer = setTimeout(() => {
         filterTimer = undefined
-        if (filter.length > 0) {
+        if (!restoring && filter.length > 0) {
           moveTo(0, true, false)
         } else if (current) {
           const currentIndex = flat().findIndex((opt) => isDeepEqual(opt.value, current))
@@ -632,6 +637,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
         <Show when={props.renderFilter !== false}>
           <box paddingTop={1}>
             <input
+              value={props.initialFilter}
               onInput={(e) => {
                 if (props.locked) return
                 batch(() => {
@@ -660,6 +666,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
           </box>
         </Show>
       </box>
+      {props.listHeader}
       <box flexGrow={1} flexShrink={1}>
         <Show
           when={grouped().length > 0}
@@ -765,6 +772,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
                               footer={flatten() ? (option.category ?? option.footer) : option.footer}
                               titleWidth={option.titleWidth}
                               titleColumn={option.titleColumn}
+                              descriptionAlign={option.descriptionAlign}
                               truncateTitle={option.truncateTitle}
                               description={option.description !== category ? option.description : undefined}
                               active={active()}
@@ -817,6 +825,7 @@ function Option(props: {
   footer?: JSX.Element | string
   titleWidth?: number
   titleColumn?: number
+  descriptionAlign?: "left" | "right"
   truncateTitle?: boolean | "left"
   gutter?: () => JSX.Element
   onMouseOver?: () => void
@@ -830,6 +839,9 @@ function Option(props: {
     return theme.text
   })
   const titleColumn = createMemo(() => props.titleColumn)
+  const titleCell = createMemo(
+    () => titleColumn() ?? (props.descriptionAlign === "right" ? props.titleWidth : undefined),
+  )
 
   return (
     <>
@@ -844,7 +856,7 @@ function Option(props: {
         </box>
       </Show>
       <Show
-        when={titleColumn() !== undefined && props.description}
+        when={titleCell() !== undefined && props.description}
         fallback={
           <text
             flexGrow={1}
@@ -870,19 +882,40 @@ function Option(props: {
             description wraps inside its own column, so wrapped lines stay
             aligned under the description rather than under the title. */}
         {/* Width includes the 3-column indent the title keeps. */}
-        <box width={(titleColumn() ?? 0) + 3} flexShrink={0} paddingLeft={3}>
+        <box width={(titleCell() ?? 0) + 3} flexShrink={0} paddingLeft={3}>
           <text
             fg={text()}
             attributes={props.active && !props.muted ? TextAttributes.BOLD : undefined}
             overflow="hidden"
             wrapMode="none"
           >
-            {props.titleView ?? props.title}
+            {props.titleView ??
+              (props.descriptionAlign !== "right" || props.truncateTitle === false
+                ? props.title
+                : props.truncateTitle === "left"
+                  ? Locale.truncateLeft(props.title, props.titleWidth ?? 61)
+                  : Locale.truncate(props.title, props.titleWidth ?? 61))}
           </text>
         </box>
-        <text flexGrow={1} flexShrink={1} fg={props.active && !props.muted ? fg : theme.textMuted} wrapMode="word">
-          {props.description}
-        </text>
+        <Show
+          when={props.descriptionAlign === "right"}
+          fallback={
+            <text flexGrow={1} flexShrink={1} fg={props.active && !props.muted ? fg : theme.textMuted} wrapMode="word">
+              {props.description}
+            </text>
+          }
+        >
+          <box flexDirection="row" flexGrow={1} flexShrink={1} justifyContent="flex-end">
+            <text
+              flexShrink={1}
+              fg={props.active && !props.muted ? fg : theme.textMuted}
+              overflow="hidden"
+              wrapMode="none"
+            >
+              {props.description}
+            </text>
+          </box>
+        </Show>
       </Show>
       <Show when={props.footer}>
         <box flexShrink={0}>

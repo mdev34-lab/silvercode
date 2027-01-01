@@ -135,7 +135,7 @@ export const Definitions = {
   agent_cycle_reverse: keybind("shift+tab", "Previous agent"),
   variant_cycle: keybind("ctrl+t", "Cycle model variants"),
   variant_list: keybind("none", "List model variants"),
-  permission_auto_toggle: keybind("<leader>y", "Toggle auto-approve (YOLO) mode"),
+  permission_auto_toggle: keybind("<leader>Y", "Toggle auto-approve (YOLO) mode"),
 
   messages_page_up: keybind("pageup,ctrl+alt+b", "Scroll messages up by one page"),
   messages_page_down: keybind("pagedown,ctrl+alt+f", "Scroll messages down by one page"),

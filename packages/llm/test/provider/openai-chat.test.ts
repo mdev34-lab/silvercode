@@ -289,6 +289,55 @@ describe("OpenAI Chat route", () => {
     }),
   )
 
+  it.effect("lowers wav and mp3 user audio as input_audio parts", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare<OpenAIChat.OpenAIChatBody>(
+        LLM.request({
+          model,
+          messages: [
+            Message.user([
+              { type: "text", text: "Transcribe both." },
+              { type: "media", mediaType: "audio/wav", data: "UklGRg==" },
+              { type: "media", mediaType: "audio/mpeg", data: "SUQz" },
+            ]),
+          ],
+        }),
+      )
+
+      expect(prepared.body.messages).toEqual([
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Transcribe both." },
+            { type: "input_audio", input_audio: { data: "UklGRg==", format: "wav" } },
+            { type: "input_audio", input_audio: { data: "SUQz", format: "mp3" } },
+          ],
+        },
+      ])
+    }),
+  )
+
+  it.effect("rejects audio formats Chat Completions cannot encode", () =>
+    Effect.gen(function* () {
+      for (const mediaType of ["audio/flac", "audio/ogg", "audio/aac", "audio/aiff"]) {
+        const error = yield* LLMClient.prepare(
+          LLM.request({ model, messages: [Message.user([{ type: "media", mediaType, data: "AAEC" }])] }),
+        ).pipe(Effect.flip)
+        expect(error.message).toContain(`OpenAI Chat does not support audio media type ${mediaType}`)
+      }
+    }),
+  )
+
+  it.effect("rejects video input instead of silently dropping it", () =>
+    Effect.gen(function* () {
+      const error = yield* LLMClient.prepare(
+        LLM.request({ model, messages: [Message.user([{ type: "media", mediaType: "video/mp4", data: "AAEC" }])] }),
+      ).pipe(Effect.flip)
+
+      expect(error.message).toContain("OpenAI Chat does not support video input")
+    }),
+  )
+
   it.effect("orders parallel tool responses before one aggregated vision message", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare<OpenAIChat.OpenAIChatBody>(

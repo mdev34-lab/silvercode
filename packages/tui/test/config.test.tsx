@@ -30,6 +30,7 @@ test("validates config constraints", () => {
       leader_timeout: 250,
       attention: { volume: 1, sound_when: "always", sounds: { done: "done.wav" } },
       prompt: { max_height: 10, max_width: "auto" },
+      session: { max_width: 96, message_max_width: "auto" },
       scroll_speed: 0.001,
       diff_style: "stacked",
       cursor: { blinking: false },
@@ -50,6 +51,9 @@ test("validates config constraints", () => {
       .notification_backend,
   ).toBe("native")
   expect(() => decodeInfo({ prompt: { max_width: 0 } })).toThrow()
+  expect(() => decodeInfo({ session: { max_width: 0 } })).toThrow()
+  expect(() => decodeInfo({ session: { message_max_width: 0 } })).toThrow()
+  expect(() => decodeInfo({ session: { max_width: "invalid" } })).toThrow()
   expect(() => decodeInfo({ scroll_speed: 0 })).toThrow()
   expect(() => decodeInfo({ cursor: { style: "beam" } })).toThrow()
   expect(decodeInfo({ attention: { sounds: { unknown: "sound.wav" } } })).toEqual({ attention: { sounds: {} } })
@@ -114,7 +118,7 @@ test("resolves a session move keybind", () => {
 test("resolves yolo permission keybindings", () => {
   const config = resolve({}, { terminalSuspend: true })
   expect(config.keybinds.has("permission.mode")).toBe(true)
-  expect(config.keybinds.get("permission.mode")).toMatchObject([{ key: "<leader>y" }])
+  expect(config.keybinds.get("permission.mode")).toMatchObject([{ key: "<leader>Y" }])
 })
 
 test("disables suspend and assigns ctrl+z to undo when unsupported", () => {

@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { FreeModePreference } from "@opencode-ai/core/session/free-mode-preference"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Effect, Layer } from "effect"
 import path from "path"
@@ -7,7 +8,7 @@ import { resetDatabase } from "../fixture/db"
 import { TestInstance } from "../fixture/fixture"
 import { markPluginDependenciesReady } from "../fixture/plugin"
 import { testEffect } from "../lib/effect"
-import { httpApiLayer, request } from "./httpapi-layer"
+import { httpApiLayer, request, requestInDirectory } from "./httpapi-layer"
 
 const testStateLayer = Layer.effectDiscard(
   Effect.acquireRelease(
@@ -21,6 +22,21 @@ const projectOptions = { config: { formatter: false, lsp: false } }
 const providerID = "test-oauth-parity"
 const oauthURL = "https://example.com/oauth"
 const oauthInstructions = "Finish OAuth"
+const freeaiServer = Bun.serve({
+  port: 0,
+  fetch(request) {
+    if (request.method !== "GET" || new URL(request.url).pathname !== "/api/v1/models")
+      return new Response("missing", { status: 404 })
+    if (request.headers.get("authorization") !== "Bearer http-test")
+      return new Response("unauthorized", { status: 401 })
+    return Response.json({
+      data: [
+        { id: "auto/coding:free" },
+        { id: "vendor/named:free", name: "Named", owned_by: "vendor", category: "coding" },
+      ],
+    })
+  },
+})
 
 function providerListHasFetch(list: unknown) {
   if (!Array.isArray(list)) return false
@@ -261,6 +277,59 @@ function setEnvScoped(key: string, value: string) {
 }
 
 describe("provider HttpApi", () => {
+  it.instance(
+    "stores Free Mode per directory, refuses a busy transition, and blocks inference probes",
+    Effect.gen(function* () {
+      const directory = (yield* TestInstance).directory
+      // The empty provider allowlist keeps this fixture independent of the catalog.
+      yield* setEnvScoped("OPENCODE_AUTH_CONTENT", "{}")
+      const status = () => requestInDirectory("/provider/free-mode", directory)
+      const toggle = (enabled: boolean) =>
+        requestInDirectory("/provider/free-mode", directory, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ enabled, pins: [] }),
+        })
+      const initial = yield* status()
+      expect(initial.status).toBe(200)
+      expect(yield* initial.json).toEqual({ enabled: false, candidates: [] })
+      const absentTTFT = yield* requestInDirectory(
+        "/provider/ttft?providerID=unknown-ttft-provider&modelID=unknown-model",
+        directory,
+      )
+      expect(absentTTFT.status).toBe(200)
+      expect(yield* absentTTFT.json).toBeNull()
+      const busy = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const release = yield* Effect.acquireRelease(
+            Effect.sync(() => FreeModePreference.enterManual(directory)),
+            (release) => Effect.sync(() => release?.()),
+          )
+          expect(release).toBeFunction()
+          return yield* toggle(true)
+        }),
+      )
+      expect(busy.status).toBe(409)
+      const on = yield* toggle(true)
+      expect(on.status).toBe(200)
+      expect(yield* on.json).toEqual({ enabled: true, pins: [], candidates: [] })
+      expect(yield* Effect.promise(() => FreeModePreference.get(directory))).toEqual({ enabled: true, pins: [] })
+      const blocked = yield* requestInDirectory("/provider/probe", directory, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ providerID: "unknown-probe-provider", modelID: "unknown-model" }),
+      })
+      expect(blocked.status).toBe(200)
+      expect(yield* blocked.json).toEqual({ outcome: "transient", latencyMs: 0, skipped: true })
+      const unrelated = yield* requestInDirectory("/provider/free-mode", path.dirname(directory))
+      expect(yield* unrelated.json).toEqual({ enabled: false, candidates: [] })
+      const off = yield* toggle(false)
+      expect(off.status).toBe(200)
+      expect(yield* off.json).toEqual({ enabled: false, candidates: [] })
+    }),
+    { config: { ...projectOptions.config, enabled_providers: [] } },
+  )
+
   it.instance.skip(
     "returns public v2 provider not found errors",
     Effect.gen(function* () {
@@ -414,8 +483,43 @@ describe("provider HttpApi", () => {
       expect(isRecord(tokenharbor)).toBe(true)
       expect(isRecord(tokenharbor) && tokenharbor.name).toBe("Token Harbor")
       expect(isRecord(providerByID(body, "all", "qwen-web"))).toBe(true)
+      const freeai = providerByID(body, "all", "freeai")
+      expect(isRecord(freeai) && freeai.name).toBe("FreeAI")
+      expect(isRecord(freeai) && freeai.env).toEqual(["FREEAI_API_KEY"])
+      const pollinations = providerByID(body, "all", "pollinations")
+      expect(isRecord(pollinations) && pollinations.name).toBe("Pollinations")
     }),
     projectOptions,
+  )
+
+  it.instance(
+    "returns connected FreeAI discovery results over HTTP",
+    Effect.gen(function* () {
+      const directory = (yield* TestInstance).directory
+      const response = yield* request("/provider", { headers: { "x-opencode-directory": directory } })
+      expect(response.status).toBe(200)
+      const body = yield* response.json
+      const freeai = providerByID(body, "all", "freeai")
+      expect(isRecord(freeai)).toBe(true)
+      expect(isRecord(freeai) && isRecord(freeai.models) && Object.keys(freeai.models)).toEqual([
+        "auto/coding:free",
+        "vendor/named:free",
+      ])
+      if (!isRecord(freeai) || !isRecord(freeai.models)) throw new Error("missing FreeAI models")
+      const named = freeai.models["vendor/named:free"]
+      expect(isRecord(named) && isRecord(named.metadata) && named.metadata.owned_by).toBe("vendor")
+      expect(isRecord(named) && isRecord(named.metadata) && named.metadata.category).toBe("coding")
+      expect(isRecord(body) && Array.isArray(body.connected) && body.connected.includes("freeai")).toBe(true)
+    }),
+    {
+      config: () => ({
+        formatter: false,
+        lsp: false,
+        provider: {
+          freeai: { options: { baseURL: `http://localhost:${freeaiServer.port}/api/v1`, apiKey: "http-test" } },
+        },
+      }),
+    },
   )
 
   it.instance(
@@ -428,7 +532,8 @@ describe("provider HttpApi", () => {
       expect(response.status).toBe(200)
       const body = yield* response.json
       expect(providerByID(body, "all", "tokenharbor")).toBeUndefined()
+      expect(providerByID(body, "all", "freeai")).toBeUndefined()
     }),
-    { config: { disabled_providers: ["tokenharbor"], formatter: false, lsp: false } },
+    { config: { disabled_providers: ["tokenharbor", "freeai"], formatter: false, lsp: false } },
   )
 })

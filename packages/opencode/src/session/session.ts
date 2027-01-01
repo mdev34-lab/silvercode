@@ -8,6 +8,7 @@ import { BackgroundJob } from "@/background/job"
 import { Decimal } from "decimal.js"
 import type { ProviderMetadata, Usage } from "@opencode-ai/llm"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
+import { SessionTitle } from "@opencode-ai/core/util/session-title"
 import { Database } from "@opencode-ai/core/database/database"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionV2 } from "@opencode-ai/core/session"
@@ -18,6 +19,7 @@ import { NotFoundError } from "@/storage/storage"
 import { eq } from "drizzle-orm"
 import { and } from "drizzle-orm"
 import { gte } from "drizzle-orm"
+import { lte } from "drizzle-orm"
 import { isNull } from "drizzle-orm"
 import { desc } from "drizzle-orm"
 import { like } from "drizzle-orm"
@@ -47,13 +49,42 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { SessionMessage } from "@opencode-ai/schema/session-message"
 import { AgentEffort } from "@opencode-ai/schema/agent-effort"
 
-const parentTitlePrefix = "New session - "
-const childTitlePrefix = "Child session - "
-
 export function isDefaultTitle(title: string) {
-  return new RegExp(
-    `^(${parentTitlePrefix}|${childTitlePrefix})\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$`,
-  ).test(title)
+  return SessionTitle.isDefault(title)
+}
+
+// Only sessions created around the same moment can already hold the fallback
+// title written for `time`, so a ±1-minute window is enough to detect a
+// collision. Manual titles never match, so a busy minute full of named sessions
+// does not push the new session into showing seconds.
+function fallbackTitle(
+  db: Database.Interface["db"],
+  input: { projectID: ProjectV2.ID; time: number; parentID?: SessionID },
+) {
+  const minute = 60 * 1000
+  const title = SessionTitle.fallback({ time: input.time, parentID: input.parentID })
+  return db
+    .select({ title: SessionTable.title })
+    .from(SessionTable)
+    .where(
+      and(
+        eq(SessionTable.project_id, input.projectID),
+        input.parentID ? eq(SessionTable.parent_id, input.parentID) : isNull(SessionTable.parent_id),
+        gte(SessionTable.time_created, input.time - minute),
+        lte(SessionTable.time_created, input.time + minute),
+      ),
+    )
+    .all()
+    .pipe(
+      Effect.orDie,
+      Effect.map((rows) =>
+        SessionTitle.fallback({
+          time: input.time,
+          parentID: input.parentID,
+          taken: rows.some((row) => row.title === title),
+        }),
+      ),
+    )
 }
 
 type SessionRow = typeof SessionTable.$inferSelect
@@ -541,6 +572,7 @@ const layer: Layer.Layer<
       permission?: PermissionV1.Ruleset
     }) {
       const ctx = yield* InstanceState.context
+      const created = Date.now()
       const result: Info = {
         id: SessionID.descending(input.id),
         slug: Slug.create(),
@@ -550,7 +582,9 @@ const layer: Layer.Layer<
         path: input.path,
         workspaceID: input.workspaceID,
         parentID: input.parentID,
-        title: input.title ?? (input.parentID ? childTitlePrefix : parentTitlePrefix) + new Date().toISOString(),
+        title:
+          input.title ??
+          (yield* fallbackTitle(db, { projectID: ctx.project.id, time: created, parentID: input.parentID })),
         agent: input.agent,
         model: input.model,
         metadata: input.metadata,
@@ -558,8 +592,8 @@ const layer: Layer.Layer<
         cost: 0,
         tokens: EmptyTokens,
         time: {
-          created: Date.now(),
-          updated: Date.now(),
+          created,
+          updated: created,
         },
       }
       yield* Effect.logInfo("created", result)

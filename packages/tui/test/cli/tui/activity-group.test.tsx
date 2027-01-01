@@ -375,6 +375,31 @@ describe("activity group TUI", () => {
     }
   })
 
+  test("collapses a lone Bash or shell call into its own working block", async () => {
+    const { app, sync } = await mountActivity()
+    try {
+      const m1 = assistant("m1", at(1))
+      const bash = running(m1.id, "bash", { command: "printf bash-singleton" }, 1000)
+      const note = textPart(m1.id, "A separate shell action follows.")
+      const shell = running(m1.id, "shell", { command: "printf shell-singleton" }, 1100)
+      seed(sync, [{ message: m1, parts: [bash, note, shell] }])
+      await waitFrame(app, (frame: string) => countOf(frame, "Running command...") === 2)
+
+      const frame = await frameOf(app)
+      expect(frame).toMatch(/\+ . Running command\.\.\./)
+      expect(frame).not.toContain("bash-singleton")
+      expect(frame).not.toContain("shell-singleton")
+
+      await app.mockMouse.click(5, rowOf(frame, "Running command..."))
+      const expanded = await waitFrame(app, (next) => next.includes("bash-singleton"))
+      expect(expanded).toContain("bash-singleton")
+      expect(expanded).not.toContain("shell-singleton")
+      expect(countOf(expanded, "Running command...")).toBe(2)
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
   test("streams new tool calls into the same group", async () => {
     const { app, sync } = await mountActivity()
     try {
@@ -1390,6 +1415,45 @@ describe("activity group TUI", () => {
       // The finish-only turn must not produce a second standalone footer.
       const footerMarkers = (frame.match(/▣/g) || []).length
       expect(footerMarkers).toBe(1)
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  test("keeps model information left and right-aligns generation metrics", async () => {
+    const { app, sync } = await mountActivity({ height: 24, width: 100 })
+    try {
+      const short = { ...assistant("short", at(1)), finish: "stop", tokensPerSecond: 1, ttft: 1 }
+      const long = { ...assistant("long", at(2)), finish: "stop", tokensPerSecond: 1234.5, ttft: 62_000 }
+      const userMsg = {
+        id: "msg_user",
+        sessionID: SESSION,
+        role: "user" as const,
+        time: { created: at(0) },
+        parentID: "",
+        model: { providerID: "test", modelID: "model" },
+        modelID: "model",
+        providerID: "test",
+        mode: "work",
+        agent: "work",
+        path: { cwd: "/tmp", root: "/tmp" },
+      }
+      seed(sync, [
+        { message: userMsg, parts: [textPart(userMsg.id, "A request.")] },
+        { message: short, parts: [textPart(short.id, "Short response.")] },
+        { message: long, parts: [textPart(long.id, "Long response.")] },
+      ])
+      await waitFrame(app, (frame: string) => (frame.match(/Work · model/g) ?? []).length === 2)
+      const footers = (await frameOf(app)).split("\n").filter((line) => line.includes("Work · model"))
+      expect(footers).toHaveLength(2)
+      expect(footers[0]).toContain("1.0 tok/s")
+      expect(footers[1]).toContain("1234.5 tok/s")
+      expect(footers[0].indexOf("Work")).toBe(footers[1].indexOf("Work"))
+      expect(footers[0].indexOf("Work")).toBeLessThan(12)
+      expect(footers[0].indexOf("1.0 tok/s")).toBeGreaterThan(footers[0].indexOf("model"))
+      expect(footers[1].indexOf("1234.5 tok/s")).toBeGreaterThan(footers[1].indexOf("model"))
+      expect(footers[0].trimEnd().length).toBe(footers[1].trimEnd().length)
+      expect(footers[0].trimEnd().length).toBeGreaterThan(80)
     } finally {
       app.renderer.destroy()
     }

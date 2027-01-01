@@ -17,6 +17,7 @@ import {
   type ToolDefinition,
   type ToolContent,
 } from "../schema"
+import { Media } from "@opencode-ai/schema/media"
 import { isRecord, JsonObject, optionalArray, optionalNull, ProviderShared } from "./shared"
 import { OpenAIOptions } from "./utils/openai-options"
 import { Lifecycle } from "./utils/lifecycle"
@@ -25,6 +26,9 @@ import { ToolStream } from "./utils/tool-stream"
 
 const ADAPTER = "openai-chat"
 const IMAGE_MIMES = new Set<string>(ProviderShared.IMAGE_MIMES)
+// The Chat Completions wire format implements `input_audio` for wav and mp3 only.
+// Video has no content part at all, so any video part is rejected by lowering.
+const media = Media.forPackage("@ai-sdk/openai-compatible")!
 export const DEFAULT_BASE_URL = "https://api.openai.com/v1"
 export const PATH = "/chat/completions"
 
@@ -61,6 +65,15 @@ const OpenAIChatUserContent = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("image_url"),
     image_url: Schema.Struct({ url: Schema.String }),
+  }),
+  // Audio input is a native Chat Completions part. `format` is a closed set on
+  // the wire, so the lowering only emits the two values the API accepts.
+  Schema.Struct({
+    type: Schema.Literal("input_audio"),
+    input_audio: Schema.Struct({
+      data: Schema.String,
+      format: Schema.Literals(["wav", "mp3"]),
+    }),
   }),
 ])
 
@@ -203,8 +216,16 @@ const lowerToolCall = (part: ToolCallPart): OpenAIChatAssistantToolCall => ({
 })
 
 const lowerMedia = Effect.fn("OpenAIChat.lowerMedia")(function* (part: MediaPart) {
-  const media = yield* ProviderShared.validateMedia("OpenAI Chat", part, IMAGE_MIMES)
-  return { type: "image_url" as const, image_url: { url: media.dataUrl } }
+  const kind = Media.kindOf(part.mediaType)
+  if (kind !== undefined) {
+    const lowered = yield* ProviderShared.lowerAudioVideoMedia("OpenAI Chat", media, part)
+    return {
+      type: "input_audio" as const,
+      input_audio: { data: lowered.base64, format: lowered.mime === "audio/wav" ? ("wav" as const) : ("mp3" as const) },
+    }
+  }
+  const validated = yield* ProviderShared.validateMedia("OpenAI Chat", part, IMAGE_MIMES)
+  return { type: "image_url" as const, image_url: { url: validated.dataUrl } }
 })
 
 const openAICompatibleReasoningContent = (native: unknown) =>
@@ -263,7 +284,10 @@ const lowerAssistantMessage = Effect.fn("OpenAIChat.lowerAssistantMessage")(func
 
 const lowerToolMessages = Effect.fn("OpenAIChat.lowerToolMessages")(function* (message: OpenAIChatRequestMessage) {
   const messages: OpenAIChatMessage[] = []
-  const images: Array<Schema.Schema.Type<typeof OpenAIChatUserContent>> = []
+  // Tool-result media is replayed as a following user content part. Despite the
+  // historical `images` name in the return value this carries images, and audio
+  // for audio-capable routes.
+  const files: Array<Schema.Schema.Type<typeof OpenAIChatUserContent>> = []
   for (const part of message.content) {
     if (!ProviderShared.supportsContent(part, ["tool-result"]))
       return yield* ProviderShared.unsupportedContent("OpenAI Chat", "tool", ["tool-result"])
@@ -274,14 +298,14 @@ const lowerToolMessages = Effect.fn("OpenAIChat.lowerToolMessages")(function* (m
     const content: ReadonlyArray<ToolContent> = part.result.value
     const text = content.filter((item) => item.type === "text").map((item) => item.text)
     messages.push({ role: "tool", tool_call_id: part.id, content: text.join("\n") })
-    const files = content.filter((item) => item.type === "file")
-    images.push(
-      ...(yield* Effect.forEach(files, (item) =>
-        lowerMedia({ type: "media", mediaType: item.mime, data: item.uri, filename: item.name }),
+    files.push(
+      ...(yield* Effect.forEach(
+        content.filter((item) => item.type === "file"),
+        (item) => lowerMedia({ type: "media", mediaType: item.mime, data: item.uri, filename: item.name }),
       )),
     )
   }
-  return { messages, images }
+  return { messages, images: files }
 })
 
 const lowerMessage = Effect.fn("OpenAIChat.lowerMessage")(function* (message: OpenAIChatRequestMessage) {

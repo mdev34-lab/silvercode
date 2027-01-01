@@ -46,9 +46,10 @@ import type {
   Message,
 } from "@opencode-ai/sdk/v2"
 import { ReviewReport } from "@opencode-ai/core/review-report"
+import { isChatContinuation, isChatContinuationPart } from "@opencode-ai/schema/chat-continuation"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
-import { webSearchProviderLabel } from "../../util/tool-display"
+import { cleanMemoryTopic, webSearchProviderLabel } from "../../util/tool-display"
 import { useRenderer, type JSX } from "@opentui/solid"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import { useSDK } from "../../context/sdk"
@@ -82,10 +83,11 @@ import { DialogExportOptions } from "../../ui/dialog-export-options"
 import * as Model from "../../util/model"
 import { pauseMarker } from "../../util/pause"
 import { elapsed, useClock } from "../../util/clock"
+import { messageRuns } from "../../util/message-runs"
 import { formatTranscriptPaged } from "../../util/transcript"
 import { formatGenerationMetrics } from "../../util/generation-metrics"
 import { sessionEpilogue } from "../../util/presentation"
-import { setPreLayoutSiblingMargin } from "../../util/layout"
+import { resolveSessionLayout, SESSION_WIDE_THRESHOLD, setPreLayoutSiblingMargin } from "../../util/layout"
 import { useTuiConfig } from "../../config"
 import { useClipboard } from "../../context/clipboard"
 import { nextThinkingMode, reasoningOpen, reasoningSummary, useThinkingMode, type ThinkingMode } from "../../context/thinking"
@@ -93,6 +95,7 @@ import { getScrollAcceleration } from "../../util/scroll"
 import { collapseToolOutput } from "../../util/collapse-tool-output"
 import { capOutputLines } from "../../util/cap-lines"
 import {
+  activityKindOf,
   computeActivityGroups,
   computeActivitySubGroups,
   countActivityTargets,
@@ -112,6 +115,7 @@ import { parseBackgroundResult } from "../../util/background-task"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { usePathFormatter } from "../../context/path-format"
 import { LocationProvider } from "../../context/location"
+import { useOptionalSessionTabs } from "../../context/session-tabs"
 
 addDefaultParsers(parsers.parsers)
 
@@ -207,6 +211,9 @@ const sessionGlobalUnfocusedBindingCommands = ["session.first", "session.last"] 
 
 const context = createContext<{
   width: number
+  codexLayout?: boolean
+  userWidth?: number
+  assistantWidth?: number
   sessionID: string
   conceal: () => boolean
   thinkingMode: () => ThinkingMode
@@ -220,6 +227,9 @@ const context = createContext<{
   tui: ReturnType<typeof useTuiConfig>
   activity: () => ActivityGroups
   reviewExecution?: () => ReturnType<typeof createExecutionReviewIndex>
+  // Shared run index: the collapse spans the whole transcript, so it is built
+  // once per reactive change rather than once per rendered row.
+  runIndex?: () => ReturnType<typeof messageRuns>
   activityAllExpanded: () => boolean
   activityExpanded: (groupID: string) => boolean
   toggleActivity: (groupID: string) => void
@@ -253,6 +263,7 @@ export function Session() {
   const kv = useKV()
   const { theme } = useTheme()
   const promptRef = usePromptRef()
+  const tabs = useOptionalSessionTabs()
   const session = createMemo(() => sync.session.get(route.sessionID))
   const location = createMemo(() => {
     const current = session()
@@ -271,9 +282,11 @@ export function Session() {
       .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   })
   const messages = createMemo(() => sync.data.message[route.sessionID] ?? [])
+  const visibleUserMessage = (message: Message) => message.role === "user" && !isChatContinuation(sync.data.part[message.id])
   // The transcript is shared by every assistant row: discover its execution
   // boundaries once per reactive change, not once per rendered message.
   const reviewExecution = createMemo(() => createExecutionReviewIndex(messages(), sync.data.part))
+  const runIndex = createMemo(() => messageRuns({ messages: messages(), parts: (id) => sync.data.part[id] }))
   const messagesBeforeRevert = () => {
     const messageID = session()?.revert?.messageID
     if (!messageID) return messages()
@@ -352,7 +365,7 @@ export function Session() {
   // stored, `undefined` follows the global default (solid store merges).
   const [activityOverrides, setActivityOverrides] = createStore<Record<string, boolean | undefined>>({})
 
-  const wide = createMemo(() => dimensions().width > 120)
+  const wide = createMemo(() => dimensions().width > SESSION_WIDE_THRESHOLD)
   const sidebarVisible = createMemo(() => {
     if (session()?.parentID) return false
     if (sidebarOpen()) return true
@@ -360,7 +373,15 @@ export function Session() {
     return false
   })
   const showTimestamps = createMemo(() => timestamps() === "show")
-  const contentWidth = createMemo(() => dimensions().width - (sidebarVisible() ? 42 : 0) - 4)
+  const layout = createMemo(() =>
+    resolveSessionLayout({
+      terminalWidth: dimensions().width,
+      sidebarVisible: sidebarVisible(),
+      promptMaxWidth: tuiConfig.session?.max_width,
+      messageMaxWidth: tuiConfig.session?.message_max_width,
+    }),
+  )
+  const contentWidth = createMemo(() => layout().contentWidth)
   const providers = createMemo(() => Model.index(sync.data.provider))
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
@@ -632,8 +653,18 @@ export function Session() {
   function moveChild(direction: number) {
     if (children().length === 1) return
 
-    const sessions = children().filter((x) => !!x.parentID)
-    let next = sessions.findIndex((x) => x.id === session()?.id) - direction
+    // A child whose tab the user closed is not a destination of arrow cycling:
+    // routing to it would reopen the very tab that was closed. Without a tab
+    // strip there is no tab state to honour, so every child stays reachable.
+    const open = tabs?.open
+    const sessions = children().filter((x) => !!x.parentID && (!open || open.includes(x.id)))
+    if (sessions.length === 0) return
+
+    // The direction is the label's direction: next walks forward through the
+    // sorted siblings, previous walks back, and both wrap around the ends.
+    const index = sessions.findIndex((x) => x.id === session()?.id)
+    let next = index + direction
+    if (index === -1) next = direction > 0 ? 0 : sessions.length - 1
 
     if (next >= sessions.length) next = 0
     if (next < 0) next = sessions.length - 1
@@ -802,7 +833,7 @@ export function Session() {
       run: async () => {
         const status = sync.data.session_status?.[route.sessionID]
         if (status?.type !== "idle") await sdk.client.session.abort({ sessionID: route.sessionID }).catch(() => {})
-        const message = messagesBeforeRevert().findLast((item) => item.role === "user")
+        const message = messagesBeforeRevert().findLast(visibleUserMessage)
         if (!message) return
         void sdk.client.session
           .revert({
@@ -840,7 +871,7 @@ export function Session() {
         dialog.clear()
         const messageID = session()?.revert?.messageID
         if (!messageID) return
-        const message = messages().find((x) => x.role === "user" && x.id > messageID)
+        const message = messages().find((x) => x.id > messageID && visibleUserMessage(x))
         if (!message) {
           void sdk.client.session.unrevert({
             sessionID: route.sessionID,
@@ -858,6 +889,10 @@ export function Session() {
       title: sidebarVisible() ? "Hide sidebar" : "Show sidebar",
       value: "session.sidebar.toggle",
       category: "Session",
+      enabled: !session()?.parentID,
+      slash: {
+        name: "sidebar",
+      },
       run: () => {
         batch(() => {
           const isVisible = sidebarVisible()
@@ -1374,7 +1409,7 @@ export function Session() {
     if (index === -1) return []
     return messages()
       .slice(index)
-      .filter((message) => message.role === "user")
+      .filter(visibleUserMessage)
   })
 
   const revert = createMemo(() => {
@@ -1399,6 +1434,15 @@ export function Session() {
           get width() {
             return contentWidth()
           },
+          get codexLayout() {
+            return layout().codexLayout
+          },
+          get userWidth() {
+            return layout().userWidth
+          },
+          get assistantWidth() {
+            return layout().assistantWidth
+          },
           sessionID: route.sessionID,
           conceal,
           thinkingMode,
@@ -1412,6 +1456,7 @@ export function Session() {
           tui: tuiConfig,
           activity,
           reviewExecution,
+          runIndex,
           activityAllExpanded,
           activityExpanded,
           toggleActivity,
@@ -1528,7 +1573,7 @@ export function Session() {
                       >
                         <></>
                       </Match>
-                      <Match when={message.role === "user"}>
+                      <Match when={visibleUserMessage(message)}>
                         <UserMessageRow
                           index={index()}
                           onMouseUp={() => {
@@ -1557,7 +1602,7 @@ export function Session() {
                   )}
                 </For>
               </scrollbox>
-              <box flexShrink={0}>
+              <box flexShrink={0} width="100%" alignItems="center">
                 {/* Sits in the gap row between transcript and prompt, so it
                     covers no output and shifts nothing when it appears. */}
                 <Show when={scrolledAway()}>
@@ -1578,56 +1623,58 @@ export function Session() {
                     </text>
                   </box>
                 </Show>
-                <Show when={permissions().length > 0}>
-                  <PermissionPrompt
-                    request={permissions()[0]}
-                    directory={sync.session.get(permissions()[0].sessionID)?.directory}
-                  />
-                </Show>
-                <Show when={permissions().length === 0 && questions().length > 0}>
-                  <QuestionPrompt
-                    request={questions()[0]}
-                    directory={sync.session.get(questions()[0].sessionID)?.directory}
-                  />
-                </Show>
-                <Show when={session()?.parentID}>
-                  <SubagentFooter />
-                </Show>
-                <Show when={visible()}>
-                  <pluginRuntime.Slot
-                    name="session_prompt"
-                    mode="replace"
-                    session_id={route.sessionID}
-                    visible={visible()}
-                    disabled={disabled()}
-                    on_submit={toBottom}
-                    ref={bind}
-                  >
-                    <Prompt
-                      visible={visible()}
-                      ref={bind}
-                      disabled={disabled()}
-                      onSubmit={() => {
-                        toBottom()
-                      }}
-                      sessionID={route.sessionID}
-                      right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
-                      hint={
-                        // Session identity lives in the sidebar; when that is
-                        // hidden (narrow terminal or toggled off) the status
-                        // line names the session instead of the directory the
-                        // sidebar footer would otherwise repeat (#241).
-                        sidebarVisible() ? undefined : (
-                          <box marginLeft={1} flexShrink={1} minWidth={0}>
-                            <text fg={theme.text} wrapMode="none">
-                              {session()?.title}
-                            </text>
-                          </box>
-                        )
-                      }
+                <box width="100%" maxWidth={layout().promptMaxWidth}>
+                  <Show when={permissions().length > 0}>
+                    <PermissionPrompt
+                      request={permissions()[0]}
+                      directory={sync.session.get(permissions()[0].sessionID)?.directory}
                     />
-                  </pluginRuntime.Slot>
-                </Show>
+                  </Show>
+                  <Show when={permissions().length === 0 && questions().length > 0}>
+                    <QuestionPrompt
+                      request={questions()[0]}
+                      directory={sync.session.get(questions()[0].sessionID)?.directory}
+                    />
+                  </Show>
+                  <Show when={session()?.parentID}>
+                    <SubagentFooter />
+                  </Show>
+                  <Show when={visible()}>
+                    <pluginRuntime.Slot
+                      name="session_prompt"
+                      mode="replace"
+                      session_id={route.sessionID}
+                      visible={visible()}
+                      disabled={disabled()}
+                      on_submit={toBottom}
+                      ref={bind}
+                    >
+                      <Prompt
+                        visible={visible()}
+                        ref={bind}
+                        disabled={disabled()}
+                        onSubmit={() => {
+                          toBottom()
+                        }}
+                        sessionID={route.sessionID}
+                        right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
+                        hint={
+                          // Session identity lives in the sidebar; when that is
+                          // hidden (narrow terminal or toggled off) the status
+                          // line names the session instead of the directory the
+                          // sidebar footer would otherwise repeat (#241).
+                          sidebarVisible() ? undefined : (
+                            <box marginLeft={1} flexShrink={1} minWidth={0}>
+                              <text fg={theme.text} wrapMode="none">
+                                {session()?.title}
+                              </text>
+                            </box>
+                          )
+                        }
+                      />
+                    </pluginRuntime.Slot>
+                  </Show>
+                </box>
               </box>
             </Show>
             <Toast />
@@ -1647,8 +1694,9 @@ function UserMessageRow(props: {
 }) {
   const ctx = use()
   const local = useLocal()
+  const parts = createMemo(() => props.parts.filter((part) => !isChatContinuationPart(part)))
   const text = createMemo(() => {
-    const texts = props.parts
+    const texts = parts()
       .map((x) => {
         if (x.type === "text" && !x.synthetic) {
           return x.text
@@ -1658,13 +1706,13 @@ function UserMessageRow(props: {
       .filter(Boolean)
     return texts.join("\n\n")
   })
-  const files = createMemo(() => props.parts.flatMap((x) => (x.type === "file" ? [x] : [])))
+  const files = createMemo(() => parts().flatMap((x) => (x.type === "file" ? [x] : [])))
   // Background subagent results arrive as synthetic text parts carrying the
   // task delivery markup. The user text above hides synthetic parts, so each
   // delivered result gets its own history indicator instead of rendering
   // nothing and letting the main agent resume from an unexplained gap.
   const backgroundParts = createMemo(() =>
-    props.parts.filter((part): part is TextPart => part.type === "text" && part.synthetic === true),
+    parts().filter((part): part is TextPart => part.type === "text" && part.synthetic === true),
   )
   const backgroundResults = createMemo(() =>
     backgroundParts().flatMap((part) => {
@@ -1728,17 +1776,19 @@ function UserMessageRow(props: {
   const queuedFg = createMemo(() => selectedForeground(theme, color()))
   const metadataVisible = createMemo(() => queued() || ctx.showTimestamps())
 
-  const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
+  const compaction = createMemo(() => parts().find((x) => x.type === "compaction"))
 
   return (
     <>
-      <Show when={text()}>
+      <Show when={text() || (parts().length < props.parts.length && files().length > 0)}>
         <box
           id={props.message.id}
           ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
-          border={["left"]}
-          borderColor={color()}
-          customBorderChars={SplitBorder.customBorderChars}
+          width={ctx.codexLayout ? "100%" : undefined}
+          alignItems={ctx.codexLayout ? "flex-end" : undefined}
+          border={ctx.codexLayout ? undefined : ["left"]}
+          borderColor={ctx.codexLayout ? undefined : color()}
+          customBorderChars={ctx.codexLayout ? undefined : SplitBorder.customBorderChars}
           marginTop={props.index === 0 ? 0 : 1}
         >
           <box
@@ -1749,13 +1799,20 @@ function UserMessageRow(props: {
               setHover(false)
             }}
             onMouseUp={props.onMouseUp}
+            maxWidth={ctx.codexLayout ? ctx.userWidth : undefined}
+            border={ctx.codexLayout ? ["right"] : undefined}
+            borderColor={ctx.codexLayout ? color() : undefined}
+            customBorderChars={ctx.codexLayout ? SplitBorder.customBorderChars : undefined}
             paddingTop={1}
             paddingBottom={1}
             paddingLeft={2}
+            paddingRight={ctx.codexLayout ? 2 : undefined}
             backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
             flexShrink={0}
           >
-            <text fg={theme.text}>{text()}</text>
+            <Show when={text()}>
+              <text fg={theme.text}>{text()}</text>
+            </Show>
             <Show when={files().length}>
               <box flexDirection="row" paddingBottom={metadataVisible() ? 1 : 0} paddingTop={1} gap={1} flexWrap="wrap">
                 <For each={files()}>
@@ -1854,6 +1911,18 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
   const sync = useSync()
   const messages = createMemo(() => sync.data.message[props.message.sessionID] ?? [])
   const model = createMemo(() => Model.name(ctx.providers(), props.message.providerID, props.message.modelID))
+  // The footer belongs to a run, not to a turn: consecutive turns that share an
+  // agent, a provider/model and a terminal state collapse into the last one's
+  // footer, which is what makes three aborted retries read as one
+  // `interrupted x3` instead of three separate interruptions (#972).
+  const localRuns = createMemo(() => (ctx.runIndex ? undefined : messageRuns({ messages: messages(), parts: (id) => sync.data.part[id] })))
+  const runs = createMemo(() => (ctx.runIndex ? ctx.runIndex() : localRuns())!)
+  const run = createMemo(() => runs().get(props.message.id))
+  // A run member that is not the last turn paints nothing: its footer is the
+  // run's, and the run paints it once.
+  const hiddenByRun = createMemo(() => run() !== undefined && !run()!.terminal)
+  const runCount = createMemo(() => run()?.count ?? 1)
+  const collapsedRun = createMemo(() => runCount() > 1)
   // Standalone row fixtures may omit the session index; the route supplies one
   // shared instance for all rows.
   const localReviewExecution = createMemo(() => ctx.reviewExecution ? undefined : createExecutionReviewIndex(messages(), sync.data.part))
@@ -1931,9 +2000,9 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
     ),
   )
 
-  // Synthetic user messages (background deliveries and finish retries) resume
-  // the same request. Anchor elapsed time to the latest real request at or
-  // before this message's parent, not a later user turn in the transcript.
+  // Explicit chat continuations start a new timed request even though their
+  // marker is hidden. Background deliveries and finish retries keep the same
+  // start time as the user request they resume.
   const requestStart = createMemo(() => {
     const rows = messages()
     const parent = rows.findIndex((message) => message.id === props.message.parentID)
@@ -1944,6 +2013,7 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
       const parts = sync.data.part[message.id]
       // Missing parts cannot establish whether this is a real request.
       if (!parts) return undefined
+      if (parts.some(isChatContinuationPart)) return message.time.created
       if (parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic && !part.ignored)))
         return message.time.created
       // Only known synthetic continuations may be crossed. Empty, ignored
@@ -2005,16 +2075,20 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
       <For each={props.parts}>
         {(part, index) => {
           // Tool and reasoning parts belong to an activity group when their
-          // run contains two or more tool calls. Only the first visible part
-          // of the run (the owner) renders the group; the rest are rendered
-          // inside it when expanded.
+          // run contains two or more tool calls, or the run is a shell call.
+          // Only the first visible part of the run (the owner) renders the
+          // group; the rest are rendered inside it when expanded.
           const group = createMemo(() => {
             if (part.type !== "tool" && part.type !== "reasoning") return undefined
             const activity = ctx.activity()
             const groupID = activity.groupOf.get(part.id)
             if (!groupID) return undefined
             const info = activity.byID.get(groupID)
-            if (!info || info.items.length < 2) return undefined
+            if (
+              !info ||
+              (info.items.length < 2 && !info.items.some((item) => activityKindOf(item.part.tool) === "shell"))
+            )
+              return undefined
             return { groupID, owner: info.parts[0]?.part.id === part.id }
           })
           const component = createMemo(() => PART_MAPPING[part.type as keyof typeof PART_MAPPING])
@@ -2082,7 +2156,7 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
         {(report) => <ReviewFinish review={{ report: report(), analysis: "", raw: execution()?.raw }} />}
       </Show>
       <Show when={props.parts.some((x) => x.type === "tool" && x.tool === "task")}>
-        <box paddingTop={1} paddingLeft={3}>
+        <box paddingTop={1} paddingLeft={3} maxWidth={ctx.assistantWidth}>
           <text fg={theme.text}>
             {childShortcut()}
             <span style={{ fg: theme.textMuted }}> view subagents</span>
@@ -2105,14 +2179,24 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
           </text>
         </box>
       </Show>
-      <Show when={props.message.error && props.message.error.name !== "MessageAbortedError"}>
-        <AssistantMessageError error={props.message.error} />
+      <Show when={props.message.error && props.message.error.name !== "MessageAbortedError" && !hiddenByRun()}>
+        <AssistantMessageError error={props.message.error} count={runCount()} />
       </Show>
       <Switch>
         <Match
-          when={((props.last || final()) && !isFinishOnly()) || props.message.error?.name === "MessageAbortedError"}
+          when={
+            !hiddenByRun() &&
+            (((props.last || final()) && !isFinishOnly()) || props.message.error?.name === "MessageAbortedError")
+          }
         >
-          <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
+          <box
+            ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+            paddingLeft={3}
+            width={ctx.assistantWidth}
+            maxWidth={ctx.assistantWidth}
+            flexDirection="row"
+            justifyContent="space-between"
+          >
             <text marginTop={1}>
               <span
                 style={{
@@ -2126,19 +2210,27 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
               </span>{" "}
               <span style={{ fg: theme.text }}>{Locale.titlecase(props.message.mode)}</span>
               <span style={{ fg: footerMuted() }}> · {model()}</span>
-              <Show when={liveDuration()}>
+              <Show when={run()?.state === "error"}>
+                <span style={{ fg: theme.error }}> · error</span>
+              </Show>
+              <Show when={collapsedRun() ? undefined : liveDuration()}>
                 <span style={{ fg: footerMuted() }}> · {liveDuration()}</span>
               </Show>
-              <Show when={duration()}>
+              <Show when={collapsedRun() ? undefined : duration()}>
                 <span style={{ fg: theme.textMuted }}> · {Locale.duration(duration())}</span>
               </Show>
-              <Show when={metrics()}>
-                <span style={{ fg: theme.textMuted }}> · {metrics()}</span>
-              </Show>
               <Show when={props.message.error?.name === "MessageAbortedError"}>
-                <span style={{ fg: theme.textMuted }}> · interrupted</span>
+                <span style={{ fg: theme.textMuted }}>
+                  {" · interrupted"}
+                  {collapsedRun() ? ` x${runCount()}` : ""}
+                </span>
               </Show>
             </text>
+            <Show when={metrics()}>
+              <text marginTop={1}>
+                <span style={{ fg: theme.textMuted }}>{metrics()}</span>
+              </text>
+            </Show>
           </box>
         </Match>
       </Switch>
@@ -2146,7 +2238,7 @@ export function AssistantMessageRow(props: { message: AssistantMessage; parts: P
   )
 }
 
-export function AssistantMessageError(props: { error: unknown }) {
+export function AssistantMessageError(props: { error: unknown; count?: number }) {
   const ctx = use()
   const { theme } = useTheme()
   const renderer = useRenderer()
@@ -2154,7 +2246,13 @@ export function AssistantMessageError(props: { error: unknown }) {
   const [expanded, setExpanded] = createSignal(false)
   const message = createMemo(() => errorMessage(props.error))
   const maxLines = COLLAPSED_TOOL_PREVIEW_LINES
-  const maxChars = createMemo(() => maxLines * Math.max(20, ctx.width - 6))
+  // One error block covers the whole run, so the count of turns it stands for
+  // sits right-aligned on the block's own edge rather than inside the sentence.
+  const suffix = createMemo(() => (props.count !== undefined && props.count > 1 ? `· x${props.count}` : undefined))
+  const inner = createMemo(() => Math.max(20, (ctx.assistantWidth ?? ctx.width) - 6))
+  // Collapsing reserves the suffix width, so a truncated three-line error can
+  // never push the count off the edge.
+  const maxChars = createMemo(() => maxLines * inner() - (suffix()?.length ?? 0))
   const collapsed = createMemo(() => collapseToolOutput(message(), maxLines, maxChars()))
   const visible = createMemo(() => (expanded() || !collapsed().overflow ? message() : collapsed().output))
 
@@ -2165,6 +2263,8 @@ export function AssistantMessageError(props: { error: unknown }) {
       paddingTop={1}
       paddingBottom={1}
       paddingLeft={2}
+      paddingRight={2}
+      maxWidth={ctx.assistantWidth}
       marginTop={1}
       backgroundColor={hover() && collapsed().overflow ? theme.backgroundMenu : theme.backgroundPanel}
       customBorderChars={SplitBorder.customBorderChars}
@@ -2176,7 +2276,17 @@ export function AssistantMessageError(props: { error: unknown }) {
         if (collapsed().overflow) setExpanded((prev) => !prev)
       }}
     >
-      <text fg={theme.textMuted}>{visible()}</text>
+      <Show
+        when={suffix()}
+        fallback={<text fg={theme.textMuted}>{visible()}</text>}
+      >
+        {(tail) => (
+          <box flexDirection="row" justifyContent="space-between" width="100%">
+            <text fg={theme.textMuted}>{visible()}</text>
+            <text fg={theme.textMuted}>{tail()}</text>
+          </box>
+        )}
+      </Show>
       <Show when={collapsed().overflow}>
         <text fg={theme.textMuted}>{expanded() ? "Click to collapse" : "Click to expand"}</text>
       </Show>
@@ -2241,6 +2351,7 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
       <box
         ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
         paddingLeft={detail ? ACTIVITY_DETAIL_INDENT : 3}
+        maxWidth={ctx.assistantWidth}
         // Inside a block a nested reasoning row is one more compact detail row
         // under the header, so it drops the transcript-level blank row; the
         // panel above it already pads its own bottom.
@@ -2328,7 +2439,13 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
   const { theme, syntax } = useTheme()
   return (
     <Show when={props.part.text.trim()}>
-      <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3} marginTop={1} flexShrink={0}>
+      <box
+        ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+        paddingLeft={3}
+        maxWidth={ctx.assistantWidth}
+        marginTop={1}
+        flexShrink={0}
+      >
         <markdown
           syntaxStyle={syntax()}
           streaming={true}
@@ -2478,8 +2595,9 @@ function ActivitySubGroupBlock(props: { groupID: string; subID: string }) {
       </box>
       <Show when={expanded()}>
         <activityDetail.Provider value={true}>
+          {/* Separate the header from its first detail without changing spacing between later tool-only rows. */}
           <For each={parts()}>
-            {(item, index) => <ActivityGroupPartRow item={item} separate={mixedDetails() && index() > 0} />}
+            {(item, index) => <ActivityGroupPartRow item={item} separate={index() === 0 || mixedDetails()} />}
           </For>
         </activityDetail.Provider>
       </Show>
@@ -4051,6 +4169,40 @@ function Question(props: ToolProps) {
   )
 }
 
+const memoryLabels = {
+  memory_search: "Search memory",
+  memory_read: "Read memory",
+  memory_save: "Save memory",
+  memory_update: "Update memory",
+  memory_delete: "Archive memory",
+} as const
+
+const memoryCategories: Readonly<Record<string, string | undefined>> = {
+  preference: "Preference",
+  semantic: "Note",
+  episodic: "Experience",
+  procedural: "Procedure",
+}
+
+function MemoryTool(props: ToolProps) {
+  const ctx = use()
+  const action = () => memoryLabels[props.tool as keyof typeof memoryLabels]
+  const label = createMemo(() => {
+    if (props.tool !== "memory_save") return action()
+    const category = stringValue(props.input.category) ?? ""
+    const topic = cleanMemoryTopic(stringValue(props.input.topic) ?? "")
+    const detail = [Object.hasOwn(memoryCategories, category) ? memoryCategories[category] : undefined, topic]
+      .filter(Boolean)
+      .join(" / ")
+    return detail ? Locale.truncate(`${action()} · ${detail}`, Math.max(20, ctx.width - 8)) : action()
+  })
+  return (
+    <InlineTool icon="◇" pending={`${action()}...`} complete={true} part={props.part}>
+      {label()}
+    </InlineTool>
+  )
+}
+
 function Skill(props: ToolProps) {
   return (
     <InlineTool icon="→" pending="Loading skill..." complete={stringValue(props.input.name)} part={props.part}>
@@ -4131,6 +4283,11 @@ const nativeToolRenderers = {
   todowrite: TodoWrite,
   question: Question,
   skill: Skill,
+  memory_search: MemoryTool,
+  memory_read: MemoryTool,
+  memory_save: MemoryTool,
+  memory_update: MemoryTool,
+  memory_delete: MemoryTool,
   execute: Execute,
   tool_search: ToolSearch,
   tool_search_regex: ToolSearch,

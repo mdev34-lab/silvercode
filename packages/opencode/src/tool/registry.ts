@@ -21,6 +21,8 @@ import { WebFetchTool } from "./webfetch"
 import { WriteTool } from "./write"
 import { InvalidTool } from "./invalid"
 import { SkillTool } from "./skill"
+import { enabled as memoryEnabled } from "@/memory/runtime"
+import { MemorySearchTool, MemoryReadTool, MemorySaveTool, MemoryUpdateTool, MemoryDeleteTool } from "./memory"
 import { ToolSearchTool } from "./tool-search"
 import { ToolSearchRegexTool } from "./tool-search-regex"
 import { ToolCatalog } from "./catalog"
@@ -130,6 +132,15 @@ const layer = Layer.effect(
     const toolsearchregex = yield* ToolSearchRegexTool
     const attachment = yield* Attachment.AttachmentTool
     const agent = yield* Agent.Service
+    const memory = memoryEnabled()
+      ? yield* Effect.all({
+          search: MemorySearchTool,
+          read: MemoryReadTool,
+          save: MemorySaveTool,
+          update: MemoryUpdateTool,
+          delete: MemoryDeleteTool,
+        })
+      : undefined
     const codeMode = flags.experimentalCodeMode ? yield* Effect.promise(() => import("./code-mode")) : undefined
     const codeModeTool = codeMode ? yield* codeMode.CodeModeTool : undefined
 
@@ -246,6 +257,15 @@ const layer = Layer.effect(
           finish: Tool.init(finish),
         })
 
+        const memories = memory
+          ? yield* Effect.all([
+              Tool.init(memory.search),
+              Tool.init(memory.read),
+              Tool.init(memory.save),
+              Tool.init(memory.update),
+              Tool.init(memory.delete),
+            ])
+          : []
         return {
           custom,
           builtin: [
@@ -264,6 +284,7 @@ const layer = Layer.effect(
             tool.skill,
             tool.patch,
             tool.attachment,
+            ...memories,
             ...(toolSearch.enabled ? [tool.toolSearch, tool.toolSearchRegex] : []),
             tool.finish,
             ...(tool.execute ? [tool.execute] : []),
