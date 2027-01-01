@@ -1,4 +1,4 @@
-import { test, expect } from "bun:test"
+import { spyOn, test, expect } from "bun:test"
 import { Cause, Effect, Exit } from "effect"
 import * as TestClock from "effect/testing/TestClock"
 import { inflightOwnedRunCount, ownedDeadlineTest, runOwned, runWithOwnedDeadline, validateOwnedDeadline } from "./owned-deadline"
@@ -22,6 +22,51 @@ test("owner deadline interrupts and joins asynchronous finalizer before callback
   expect(events).toEqual(["acquired","finalizer-start","finalizer-end","settled"])
 }, budget.hostTimeoutMs)
 test("next test observes restoration", () => expect(flag).toBe("original"))
+
+test("owned deadline is armed before synchronous execution begins", async () => {
+  const timerSpy = spyOn(globalThis, "setTimeout")
+  let armedBeforeExecution = false
+  try {
+    await runOwned(
+      Effect.sync(() => {
+        armedBeforeExecution = timerSpy.mock.calls.some((call) => call[1] === budget.deadlineMs)
+      }),
+      budget,
+    )
+    expect(armedBeforeExecution).toBe(true)
+    expect(timerSpy.mock.calls.some((call) => call[1] === budget.deadlineMs)).toBe(true)
+  } finally {
+    timerSpy.mockRestore()
+  }
+}, budget.hostTimeoutMs)
+
+test("runOwned clears its armed deadline when launch throws synchronously", () => {
+  const sentinel = new Error("synchronous launch failure")
+  const timerSpy = spyOn(globalThis, "setTimeout")
+  const clearSpy = spyOn(globalThis, "clearTimeout")
+  const launchSpy = spyOn(Effect, "runPromiseExit").mockImplementationOnce(() => {
+    throw sentinel
+  })
+  const before = inflightOwnedRunCount()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    expect(() => runOwned(Effect.void, budget)).toThrow(sentinel)
+    expect(launchSpy).toHaveBeenCalledTimes(1)
+    const deadlineIndex = timerSpy.mock.calls.findIndex((call) => call[1] === budget.deadlineMs)
+    expect(deadlineIndex).toBeGreaterThanOrEqual(0)
+    timer = timerSpy.mock.results[deadlineIndex]?.value as ReturnType<typeof setTimeout> | undefined
+    expect(timer).toBeDefined()
+    expect(clearSpy).toHaveBeenCalledWith(timer)
+    expect(inflightOwnedRunCount()).toBe(before)
+  } finally {
+    launchSpy.mockRestore()
+    // Don't leave the real timer running if the cleanup assertion fails.
+    if (timer !== undefined) clearTimeout(timer)
+    clearSpy.mockRestore()
+    timerSpy.mockRestore()
+  }
+})
+
 test("wall deadline interrupts TestClock sleep without advancing it", async () => {
   const result = await runWithOwnedDeadline(Effect.sleep("1 hour").pipe(Effect.provide(TestClock.layer())),budget)
   expect(Exit.isFailure(result) && Cause.hasInterruptsOnly(result.cause)).toBe(true)
