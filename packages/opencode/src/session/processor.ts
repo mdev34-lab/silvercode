@@ -112,6 +112,8 @@ export type Result = "compact" | "stop" | "continue"
 export interface Handle {
   readonly resuming?: boolean
   readonly message: SessionV1.Assistant
+  // The provider's typed context-overflow error from the latest process() call, when that call ended on one.
+  readonly overflowError?: NonNullable<SessionV1.Assistant["error"]>
   readonly updateToolCall: (
     toolCallID: string,
     update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
@@ -202,6 +204,7 @@ const layer = Layer.effect(
         reasoningLast: {},
       }
       let resume = false
+      let overflowError: NonNullable<SessionV1.Assistant["error"]> | undefined
       let aborted = false
       // Set from every step-finish event. A stream that ends with no
       // step-finish died instead of completing - without this check the turn
@@ -865,6 +868,7 @@ const layer = Layer.effect(
             return
           }
           ctx.needsCompaction = true
+          overflowError = error
           yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
           return
         }
@@ -882,6 +886,7 @@ const layer = Layer.effect(
           messageID: input.assistantMessage.id,
         })
         resume = false
+        overflowError = undefined
         ctx.needsCompaction = false
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
         // Tracks whether the retry loop was terminated because the user
@@ -1108,6 +1113,9 @@ const layer = Layer.effect(
         },
         get message() {
           return ctx.assistantMessage
+        },
+        get overflowError() {
+          return overflowError
         },
         updateToolCall,
         completeToolCall,
