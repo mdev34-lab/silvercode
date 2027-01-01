@@ -37,7 +37,7 @@ import { Truncate } from "@/tool/truncate"
 import { ToolRegistry } from "@/tool/registry"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { disposeAllInstances } from "../fixture/fixture"
-import { pollWithTimeout, testEffect } from "../lib/effect"
+import { awaitDeferred, pollWithTimeout, testEffect } from "../lib/effect"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import FINISH_NUDGE from "../../src/session/prompt/finish-nudge.txt"
@@ -658,9 +658,9 @@ describe("tool.task", () => {
           )
           .pipe(Effect.forkChild)
 
-        const input = yield* Effect.promise(() => ready.promise)
+        const input = yield* awaitDeferred(ready)
         abort.abort()
-        expect(yield* Effect.promise(() => cancelled.promise)).toBe(input.sessionID)
+        expect(yield* awaitDeferred(cancelled)).toBe(input.sessionID)
 
         const exit = yield* Fiber.await(fiber)
         expect(Exit.isSuccess(exit)).toBe(true)
@@ -1316,7 +1316,7 @@ describe("tool.task", () => {
       const waited = yield* jobs.wait({ id: result.metadata.sessionId, timeout: 1_000 })
       expect(waited.info?.status).toBe("error")
       expect(waited.info?.error).toContain("Review delivery failed")
-      const notification = yield* Effect.promise(() => injected.promise)
+      const notification = yield* awaitDeferred(injected)
       if (notification.parts[0]?.type === "text") {
         expect(notification.parts[0].text).toContain("<task_error>")
         expect(notification.parts[0].text).toContain("Review delivery failed")
@@ -1409,7 +1409,7 @@ describe("tool.task", () => {
         // metadata.background=true, and a foreground one records the opposite rather
         // than nothing, which is what lets the review loop read the outcome instead of
         // inferring it from the request.
-        const sessionID = yield* Effect.promise(() => started.promise)
+        const sessionID = yield* awaitDeferred(started)
         const job = yield* jobs.get(sessionID)
         expect(job?.status).toBe("running")
         expect(job?.metadata?.background).toBe(false)
@@ -1469,8 +1469,8 @@ describe("tool.task", () => {
       )
 
       expect(resultA.metadata.sessionId).not.toBe(resultB.metadata.sessionId)
-      yield* Effect.promise(() => startA.promise)
-      yield* Effect.promise(() => startB.promise)
+      yield* awaitDeferred(startA)
+      yield* awaitDeferred(startB)
 
       expect((yield* jobs.get(resultA.metadata.sessionId))?.status).toBe("running")
       expect((yield* jobs.get(resultB.metadata.sessionId))?.status).toBe("running")
@@ -1525,7 +1525,7 @@ describe("tool.task", () => {
       const waited = yield* jobs.wait({ id: result.metadata.sessionId, timeout: 1_000 })
       expect(waited.info?.status).toBe("error")
       expect(waited.info?.error).toBe("boom")
-      const notification = yield* Effect.promise(() => injected.promise)
+      const notification = yield* awaitDeferred(injected)
       expect(notification.sessionID).toBe(chat.id)
       expect(notification.parts[0]?.type).toBe("text")
       if (notification.parts[0]?.type === "text") {
@@ -1662,9 +1662,9 @@ describe("tool.task", () => {
             return Effect.succeed(reply(input, "done"))
           }
           prompts++
-          if (prompts === 1) return Effect.promise(() => first.promise).pipe(Effect.as(reply(input, "first done")))
+          if (prompts === 1) return awaitDeferred(first).pipe(Effect.as(reply(input, "first done")))
           updated.resolve(input)
-          return Effect.promise(() => second.promise).pipe(Effect.as(reply(input, "second done")))
+          return awaitDeferred(second).pipe(Effect.as(reply(input, "second done")))
         },
       }
       const context = {
@@ -1702,7 +1702,7 @@ describe("tool.task", () => {
       expect(result.output).toContain("Background task updated")
       first.resolve()
       expect((yield* jobs.get(started.metadata.sessionId))?.status).toBe("running")
-      expect((yield* Effect.promise(() => updated.promise)).parts).toEqual(expect.arrayContaining([
+      expect((yield* awaitDeferred(updated)).parts).toEqual(expect.arrayContaining([
         { type: "text", text: "also inspect cancellation" },
       ]))
 
@@ -1710,7 +1710,7 @@ describe("tool.task", () => {
       const waited = yield* jobs.wait({ id: started.metadata.sessionId, timeout: 1_000 })
       expect(waited.info?.status).toBe("completed")
       expect(waited.info?.output).toBe("<silvercode-result>\nsecond done\n</silvercode-result>")
-      const notification = yield* Effect.promise(() => injected.promise)
+      const notification = yield* awaitDeferred(injected)
       expect(notification.variant).toBe("xhigh")
       expect(notification.parts[0]?.type).toBe("text")
       if (notification.parts[0]?.type === "text") expect(notification.parts[0].text).toContain("second done")
@@ -2004,7 +2004,7 @@ describe("tool.task", () => {
           )
           .pipe(Effect.forkChild)
 
-        const child = yield* Effect.promise(() => started.promise)
+        const child = yield* awaitDeferred(started)
         expect((yield* jobs.get(child))?.status).toBe("running")
 
         yield* runState.cancel(child)
@@ -2018,7 +2018,7 @@ describe("tool.task", () => {
         // The cancel reached the child's execution handle itself, not only the
         // envelope handed back to the parent.
         expect((yield* jobs.get(child))?.status).toBe("cancelled")
-        expect(yield* Effect.promise(() => cancelled.promise)).toBe(child)
+        expect(yield* awaitDeferred(cancelled)).toBe(child)
       }),
     { config: FOREGROUND },
   )
@@ -2064,12 +2064,12 @@ describe("tool.task", () => {
         },
       )
       const child = result.metadata.sessionId
-      yield* Effect.promise(() => started.promise)
+      yield* awaitDeferred(started)
 
       yield* runState.cancel(child)
 
       expect((yield* jobs.wait({ id: child, timeout: 1_000 })).info?.status).toBe("cancelled")
-      const notification = yield* Effect.promise(() => injected.promise)
+      const notification = yield* awaitDeferred(injected)
       const text = notification.parts[0]?.type === "text" ? notification.parts[0].text : ""
       expect(notification.sessionID).toBe(chat.id)
       expect(text).toMatch(new RegExp(`<task id="${child}" run="${child}@\\d+" state="cancelled">`))
@@ -2131,7 +2131,7 @@ describe("tool.task", () => {
         },
       )
       const child = result.metadata.sessionId
-      yield* Effect.promise(() => started.promise)
+      yield* awaitDeferred(started)
 
       yield* runState.cancel(chat.id)
 
@@ -2209,7 +2209,7 @@ describe("tool.task", () => {
         },
       )
       const child = result.metadata.sessionId
-      yield* Effect.promise(() => started.promise)
+      yield* awaitDeferred(started)
 
       yield* sessions.remove(chat.id)
 
@@ -2291,7 +2291,7 @@ describe("tool.task", () => {
         { description: "task B", prompt: "investigate task B", subagent_type: "general" },
         context,
       )
-      yield* Effect.promise(() => runningB.promise)
+      yield* awaitDeferred(runningB)
 
       yield* runState.cancel(a.metadata.sessionId)
 
@@ -2301,7 +2301,7 @@ describe("tool.task", () => {
       gates.get("B")?.()
       expect((yield* jobs.wait({ id: b.metadata.sessionId, timeout: 1_000 })).info?.status).toBe("completed")
 
-      yield* Effect.promise(() => delivered.promise)
+      yield* awaitDeferred(delivered)
       expect(injections.find((text) => text.includes('state="cancelled"'))).toContain(
         "<summary>Background task cancelled: task A</summary>",
       )
@@ -2354,7 +2354,7 @@ describe("tool.task", () => {
             }),
           )
           yield* jobs.wait({ id: background.metadata.sessionId, timeout: 1_000 })
-          const notification = yield* Effect.promise(() => injected.promise)
+          const notification = yield* awaitDeferred(injected)
           const delivered = notification.parts[0]?.type === "text" ? notification.parts[0].text : ""
 
           expect(delivered).toContain("child done")
@@ -2691,7 +2691,7 @@ describe("tool.task", () => {
           },
         )
         yield* jobs.wait({ id: queued.metadata.sessionId, timeout: 1_000 })
-        const notification = yield* Effect.promise(() => injected.promise)
+        const notification = yield* awaitDeferred(injected)
         const delivered = notification.parts[0]?.type === "text" ? notification.parts[0].text : ""
 
         expect(terminationOf(sync.output)).toContain('<termination reason="failure">')
@@ -2754,7 +2754,7 @@ describe("tool.task", () => {
           }),
         )
         yield* jobs.wait({ id: background.metadata.sessionId, timeout: 1_000 })
-        const notification = yield* Effect.promise(() => injected.promise)
+        const notification = yield* awaitDeferred(injected)
         const delivered = notification.parts[0]?.type === "text" ? notification.parts[0].text : ""
 
         expect(delivered).toContain("child yielded")
@@ -3284,7 +3284,7 @@ it.instance("a child that yields for its own subagents keeps its job running and
               type: "task",
               title: "grandchild work",
               metadata: { parentSessionId: input.sessionID, sessionId: grandchild, background: true },
-              run: Effect.promise(() => report.promise).pipe(Effect.as("grandchild result")),
+              run: awaitDeferred(report).pipe(Effect.as("grandchild result")),
             })
             const replied = reply(input, "waiting for the grandchild")
             return {
@@ -3420,7 +3420,7 @@ it.instance(
         resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
         prompt: (input) => {
           nestedPrompts.push(input)
-          return Effect.promise(() => report.promise).pipe(
+          return awaitDeferred(report).pipe(
             Effect.map(() => {
               const replied = reply(input, "grandchild result")
               return {
@@ -3628,7 +3628,7 @@ testEffect(layer({}, [], [SessionPrompt.node])).instance(
           nestedPrompts.push(input)
           return Effect.gen(function* () {
             yield* Deferred.succeed(ready, input.sessionID)
-            yield* Effect.promise(() => report.promise)
+            yield* awaitDeferred(report)
             const replied = reply(input, "grandchild result")
             yield* sessions.updateMessage(replied.info)
             const write: SessionV1.ToolPart = {
@@ -3890,7 +3890,7 @@ for (const teardown of [false, true]) {
           prompt: (input) => {
             nestedPrompts.push(input)
             if (input.noReply) return Effect.succeed(reply(input, "silent receipt"))
-            return Effect.promise(() => report.promise).pipe(
+            return awaitDeferred(report).pipe(
               Effect.map(() => {
                 const replied = reply(input, "grandchild result BEFORE_PARK")
                 return {
@@ -4546,9 +4546,9 @@ it.instance("independent primary Code keeps its normal Review dispatch contract"
           )
           .pipe(Effect.forkChild)
 
-        const input = yield* Effect.promise(() => ready.promise)
+        const input = yield* awaitDeferred(ready)
         abort.abort()
-        expect(yield* Effect.promise(() => cancelled.promise)).toBe(input.sessionID)
+        expect(yield* awaitDeferred(cancelled)).toBe(input.sessionID)
 
         const exit = yield* Fiber.await(fiber)
         expect(Exit.isSuccess(exit)).toBe(true)

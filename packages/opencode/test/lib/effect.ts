@@ -194,3 +194,34 @@ export function testEffectOwned<R, E>(layer: Layer.Layer<R, E>, deadline: OwnedD
       test(name, () => isolatedRun(value, provided, budget), budget.hostTimeoutMs),
   }
 }
+
+/**
+ * Awaits a test-controlled promise while staying interruptible.
+ *
+ * `Effect.promise` cannot be interrupted: a wait for an event the code under
+ * test never emits outlives its own deadline, the fiber keeps running,
+ * `releaseScope` joins it forever, and every later test in the file queues
+ * behind `beginOwned`'s barrier - which is how one stuck wait turns into a
+ * rotating set of multi-minute failures. Registering the abort signal lets the
+ * deadline actually cancel the wait.
+ */
+export const awaitDeferred = <A>(deferred: { promise: Promise<A> }) =>
+  Effect.callback<A>((resume, signal) => {
+    let settled = false
+    const finish = (effect: Effect.Effect<A>) => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener("abort", onAbort)
+      resume(effect)
+    }
+    const onAbort = () => finish(Effect.interrupt)
+    if (signal.aborted) onAbort()
+    else {
+      signal.addEventListener("abort", onAbort)
+      deferred.promise.then((value) => finish(Effect.succeed(value)))
+    }
+    return Effect.sync(() => {
+      settled = true
+      signal.removeEventListener("abort", onAbort)
+    })
+  })
