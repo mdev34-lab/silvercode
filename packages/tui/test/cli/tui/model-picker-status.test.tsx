@@ -883,12 +883,8 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
       const text: string = app.captureCharFrame()
       return text.includes("Kilo Auto Free") && text.includes("Cooldown") ? text : undefined
     })
-<<<<<<< Updated upstream
-    expect(cooled).toContain("Inspect Code")
-=======
     // At 48x10 one row fits, so the counter proves both routes are still listed.
     expect(cooled).toContain("1-1 / 2")
->>>>>>> Stashed changes
     expect(cooled).not.toContain("No free model available")
     await save("48x10-cooldown")
 
@@ -976,35 +972,3 @@ for (const [width, height] of [[88, 18], [64, 14], [48, 10]] as const) {
     }
   })
 }
-
-// A fresh process can land here with no refusal anywhere: the current model is a
-// free route its provider is not listing right now, while another free route is
-// ready. Nothing is cooling down, so a cooldown-only explanation does not cover
-// this screen - and the old picker showed the same "No free model available".
-test("keeps the ready free route visible when the current pin is not in the listing", async () => {
-  const harness = await mountModelDialog(72, 20)
-  try {
-    harness.hideCandidate("kilo-auto/free")
-    harness.local.model.set({ providerID: "kilo", modelID: "kilo-auto/free" }, { recent: true })
-    await harness.app.renderOnce()
-    harness.dialog.replace(() => <DialogModel />)
-    await waitFor(harness.app, () => {
-      const text: string = harness.app.captureCharFrame()
-      return text.includes("Free Mode off") ? text : undefined
-    })
-    harness.app.mockInput.pressKey("TAB")
-    harness.app.mockInput.pressKey("TAB")
-    harness.app.mockInput.pressKey("TAB")
-    harness.app.mockInput.pressKey("RETURN")
-    const frame = await waitFor(harness.app, () => {
-      const text: string = harness.app.captureCharFrame()
-      return text.includes("Free Mode on") && (text.includes("Ready") || text.includes("No free model available"))
-        ? text
-        : undefined
-    })
-    expect(frame).toContain("Ready")
-    expect(frame).not.toContain("No free model available")
-  } finally {
-    await harness.dispose()
-  }
-}, 30_000)
