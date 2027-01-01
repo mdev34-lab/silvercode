@@ -147,6 +147,14 @@ export const Info = Schema.Struct({
   provider: Schema.optional(Schema.Record(Schema.String, ConfigProviderV1.Info)).annotate({
     description: "Custom provider configurations and model overrides",
   }),
+  free_mode: Schema.optional(
+    Schema.Struct({
+      kilo_data_collection: Schema.optional(Schema.Literal("deny")).annotate({
+        description:
+          "Ask Kilo Free Mode to use only routes that do not require data collection. Omit to use Kilo's default routing policy.",
+      }),
+    }),
+  ).annotate({ description: "Optional routing settings for Free Mode" }),
   mcp: Schema.optional(
     Schema.Record(Schema.String, Schema.Union([ConfigMCPV1.Info, Schema.Struct({ enabled: Schema.Boolean })])),
   ).annotate({ description: "MCP (Model Context Protocol) server configurations" }),

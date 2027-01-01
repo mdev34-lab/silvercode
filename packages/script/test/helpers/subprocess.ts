@@ -329,15 +329,22 @@ async function inspectRemaining(dir: string): Promise<string> {
   const limit = 200
   const found: string[] = []
   const locks: string[] = []
+  let rootEmpty = false
   const walk = async (current: string, depth: number): Promise<void> => {
     if (found.length >= limit || depth > 6) return
     let entries
     try {
       entries = await readdir(current, { withFileTypes: true })
-    } catch {
-      // An unreadable subtree is itself evidence of the fault; skip it.
+    } catch (error) {
+      const rel = path.relative(dir, current) || "."
+      if (depth === 0 && error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+        found.push("(directory is absent at inspection)")
+      } else {
+        found.push(`${rel}: could not list entries: ${describeError(error)}`)
+      }
       return
     }
+    if (depth === 0) rootEmpty = entries.length === 0
     for (const entry of entries) {
       if (found.length >= limit) return
       const full = path.join(current, entry.name)
@@ -348,7 +355,7 @@ async function inspectRemaining(dir: string): Promise<string> {
     }
   }
   await walk(dir, 0)
-  const head = found.length === 0 ? "(directory is gone; rm threw after removing everything)" : found.join("\n")
+  const head = rootEmpty ? "(directory still exists and is empty)" : found.join("\n")
   const more = found.length >= limit ? `\n... (listing capped at ${limit} entries)` : ""
   const lockNote =
     locks.length > 0

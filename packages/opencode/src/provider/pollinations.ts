@@ -41,6 +41,7 @@ type Fetcher = (input: string, init?: RequestInit) => Promise<Response>
 export type ModelEntry = {
   id: string
   name: string
+  free: boolean
   inputModalities: string[]
   outputModalities: string[]
   status: Model["status"]
@@ -67,12 +68,13 @@ export function parseModelList(body: unknown): ModelEntry[] {
   return [...new Map(entries.map((entry) => [entry.id, entry])).values()]
 }
 
-export function toModel(entry: ModelEntry): Model {
+export function toModel(entry: ModelEntry, official = true): Model {
   return {
     id: ModelV2.ID.make(entry.id),
     providerID: ProviderV2.ID.make(POLLINATIONS_PROVIDER_ID),
     name: entry.name,
     family: "",
+    ...(official && entry.free ? { catalogFree: true } : {}),
     api: { id: entry.id, url: POLLINATIONS_BASE_URL, npm: "@ai-sdk/openai-compatible" },
     status: entry.status,
     headers: {},
@@ -109,7 +111,12 @@ export async function discoverModels(
   }).catch(() => undefined)
   if (!response?.ok) return {}
   const body = await response.json().catch(() => undefined)
-  return Object.fromEntries(parseModelList(body).map((entry) => [entry.id, toModel(entry)]))
+  return Object.fromEntries(
+    parseModelList(body).map((entry) => [
+      entry.id,
+      toModel(entry, baseURL.replace(/\/+$/, "") === POLLINATIONS_BASE_URL),
+    ]),
+  )
 }
 
 function isChatLLM(record: Record<string, unknown>) {
@@ -134,6 +141,7 @@ function toEntry(record: Record<string, unknown>, id: string): ModelEntry {
   return {
     id,
     name: labels.length ? `${title} (${labels.join(", ")})` : title,
+    free,
     inputModalities: strings(record.input_modalities),
     outputModalities: strings(record.output_modalities),
     status: record.alpha === true ? "alpha" : "active",
@@ -143,7 +151,9 @@ function toEntry(record: Record<string, unknown>, id: string): ModelEntry {
     contextLength: positive(record.context_length),
     outputLimit: positive(topProvider.max_completion_tokens),
     cost: {
-      input: perMillion(maxTokenPrice(pricing, pricingUnits, "prompt", ["promptCachedTokens", "promptCacheWriteTokens"])),
+      input: perMillion(
+        maxTokenPrice(pricing, pricingUnits, "prompt", ["promptCachedTokens", "promptCacheWriteTokens"]),
+      ),
       output: perMillion(maxTokenPrice(pricing, pricingUnits, "completion")),
       cacheRead: perMillionTokenPrice(pricing, pricingUnits, "promptCachedTokens"),
       cacheWrite: perMillionTokenPrice(pricing, pricingUnits, "promptCacheWriteTokens"),

@@ -616,6 +616,46 @@ describe("ToolCatalog.overview", () => {
   const family = (prefix: string, count: number) =>
     Array.from({ length: count }, (_, i) => entry({ id: `${prefix}_${i}`, source: "mcp", server: prefix }))
 
+  it.instance("labels memory definitions as deferred and isolates concurrent session catalogs", () =>
+    Effect.gen(function* () {
+      const catalog = yield* ToolCatalog.Service
+      const work = SessionID.make("ses_work")
+      const other = SessionID.make("ses_other")
+      const options = ToolCatalog.options(undefined)
+      const memoryIDs = ["memory_search", "memory_read", "memory_save", "memory_update", "memory_delete"]
+      yield* catalog.sync(
+        [
+          entry({ id: "tool_search", deferred: false }),
+          entry({ id: "tool_search_regex", deferred: false }),
+          ...memoryIDs.map((id) => entry({ id, deferred: ToolCatalog.deferred({ id, source: "builtin", options }) })),
+          entry({ id: "webfetch" }),
+        ],
+        options,
+        work,
+      )
+      yield* catalog.sync([entry({ id: "webfetch" })], options, other)
+
+      const block = yield* catalog.overview(work)
+      expect(block).toContain("indexed, not yet callable")
+      expect(block).toContain('pattern "^memory_"')
+      expect(block).toContain("memory_* (4)")
+      expect((yield* catalog.get("memory_search", work))?.deferred).toBe(false)
+      expect((yield* catalog.searchRegex("^memory_", { session: work })).map((tool) => tool.id)).toEqual(
+        memoryIDs.slice(1),
+      )
+      expect(yield* catalog.get("memory_read", other)).toBeUndefined()
+      expect(yield* catalog.searchRegex("^memory_", { session: other })).toEqual([])
+      yield* catalog.discover(work, ["memory_read"])
+      expect((yield* catalog.searchRegex("^memory_", { session: work })).map((tool) => tool.id)).toEqual(
+        memoryIDs.slice(2),
+      )
+      expect(yield* catalog.overview(other)).not.toContain("memory_")
+      yield* catalog.release(work)
+      expect(yield* catalog.get("memory_read", work)).toBeUndefined()
+      expect(yield* catalog.discovered(work)).toEqual(new Set(["memory_read"]))
+    }),
+  )
+
   it.instance("returns nothing before any sync", () =>
     Effect.gen(function* () {
       const catalog = yield* ToolCatalog.Service
@@ -634,7 +674,14 @@ describe("ToolCatalog.overview", () => {
       ])
 
       expect(yield* catalog.overview(SessionID.make("ses_overview"))).toBe(
-        ["<available_tools>", "github_* (3)", "playwright_* (3)", "webfetch", "</available_tools>"].join("\n"),
+        [
+          "<available_tools>",
+          "These tools are indexed, not yet callable. Search to load their definitions for the next step.",
+          "github_* (3)",
+          "playwright_* (3)",
+          "webfetch",
+          "</available_tools>",
+        ].join("\n"),
       )
     }),
   )
@@ -649,7 +696,12 @@ describe("ToolCatalog.overview", () => {
 
       yield* catalog.discover(session, ["github_0", "github_1"])
       expect(yield* catalog.overview(session)).toBe(
-        ["<available_tools>", "github_2, github_3", "</available_tools>"].join("\n"),
+        [
+          "<available_tools>",
+          "These tools are indexed, not yet callable. Search to load their definitions for the next step.",
+          "github_2, github_3",
+          "</available_tools>",
+        ].join("\n"),
       )
 
       yield* catalog.discover(session, ["github_2", "github_3"])

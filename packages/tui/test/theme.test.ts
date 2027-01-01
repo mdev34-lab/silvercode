@@ -124,3 +124,21 @@ test("custom theme precedence follows directory order", async () => {
 
   await expect(discoverThemes([global, project])).resolves.toEqual({ custom: { source: "project" } })
 })
+
+test("a variant missing the active mode falls back to the other mode instead of crashing", () => {
+  const theme = { theme: { text: { dark: "#ffffff" } }, defs: {} } as never
+  // Regression: this indexed undefined and surfaced as
+  // "undefined is not an object (evaluating 'c[mode]')" from the renderer.
+  expect(() => resolveTheme(theme, "light")).not.toThrow()
+  expect(resolveTheme(theme, "light").text).toEqual(resolveTheme(theme, "dark").text)
+})
+
+test("a variant with no usable value names the mode instead of a TypeError", () => {
+  const theme = { theme: { text: {} }, defs: {} } as never
+  expect(() => resolveTheme(theme, "dark")).toThrow(/neither a "dark" nor a "light" value/)
+})
+
+test("a non-object non-color value is rejected by name", () => {
+  const theme = { theme: { text: null }, defs: {} } as never
+  expect(() => resolveTheme(theme, "dark")).toThrow(/Invalid color value/)
+})

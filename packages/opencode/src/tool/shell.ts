@@ -1,4 +1,4 @@
-import { Effect, Fiber, Stream } from "effect"
+import { Effect, Fiber, Option, Stream } from "effect"
 import os from "os"
 import { createWriteStream } from "node:fs"
 import * as Tool from "./tool"
@@ -18,6 +18,7 @@ import { ShellID } from "./shell/id"
 import { ToolFailure } from "@opencode-ai/llm"
 
 import * as Truncate from "./truncate"
+import { Snapshot } from "@/snapshot"
 import { Plugin } from "@/plugin"
 import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
@@ -353,6 +354,11 @@ export const ShellTool = Tool.define(
     const spawner = yield* ChildProcessSpawner
     const fs = yield* FSUtil.Service
     const trunc = yield* Truncate.Service
+    // Optional: a shell command can change the tree without any file-writing tool
+    // running, so the review gate has to learn about it here. When the snapshot
+    // service is absent (a bare tool layer, a non-git directory) detection is off
+    // rather than a hard dependency.
+    const snapshot = yield* Effect.serviceOption(Snapshot.Service)
     const plugin = yield* Plugin.Service
     const flags = yield* RuntimeFlags.Service
     const defaultTimeoutMs = flags.bashDefaultTimeoutMs ?? 2 * 60 * 1000
@@ -499,6 +505,9 @@ export const ShellTool = Tool.define(
         },
       })
 
+      // Captured around the command so the review gate can tell a mutating shell
+      // command from a read-only one; undefined means detection is off.
+      let snapshotBefore: string | undefined
       const code: number | null = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Effect.addFinalizer(closeSink)
@@ -507,6 +516,9 @@ export const ShellTool = Tool.define(
             meta.push(decoder.warning)
             yield* Effect.logWarning(decoder.warning)
           }
+          snapshotBefore = Option.isSome(snapshot)
+            ? yield* snapshot.value.track().pipe(Effect.catch(() => Effect.succeed(undefined)))
+            : undefined
           const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env))
           // A heavy command (build, headless browser, busy loop) at normal
           // priority can starve the TUI of CPU time until the screen stops
@@ -688,6 +700,19 @@ export const ShellTool = Tool.define(
       if (meta.length > 0) {
         output += "\n\n<shell_metadata>\n" + meta.join("\n") + "\n</shell_metadata>"
       }
+      const before = snapshotBefore
+      const service = Option.getOrUndefined(snapshot)
+      const wrote =
+        before === undefined || service === undefined
+          ? false
+          : yield* service.track().pipe(
+              Effect.flatMap((after) =>
+                after === undefined
+                  ? Effect.succeed(false)
+                  : service.diffFull(before, after).pipe(Effect.map((diff) => diff.length > 0)),
+              ),
+              Effect.catch(() => Effect.succeed(false)),
+            )
       return {
         title: input.command,
         metadata: {
@@ -695,6 +720,7 @@ export const ShellTool = Tool.define(
           exit: code,
           truncated: cut,
           ...(cut && file ? { outputPath: file } : {}),
+          reviewLoop: wrote ? { writesFiles: true } : undefined,
         },
         output,
       }

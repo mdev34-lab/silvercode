@@ -1,4 +1,5 @@
 import { SessionID, MessageID } from "./schema"
+import { isChatContinuationPart } from "@opencode-ai/schema/chat-continuation"
 import { RepetitionGuard } from "./llm/repetition-guard"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -216,7 +217,15 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         role: "user",
         parts: [],
       }
+      let continued = false
       for (const part of msg.parts) {
+        if (isChatContinuationPart(part)) {
+          // Plugins may append context to the message. Replace the marker in
+          // place, preserving ordinary parts and emitting the cue only once.
+          if (!continued) userMessage.parts.push({ type: "text", text: "Continue from where you left off." })
+          continued = true
+          continue
+        }
         // User message parts should never be empty
         if (part.type === "text" && !part.ignored && part.text !== "")
           userMessage.parts.push({
