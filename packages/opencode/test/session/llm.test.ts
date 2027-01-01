@@ -1,9 +1,15 @@
+import { Database } from "@opencode-ai/core/database/database"
+import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { ProjectTable } from "@opencode-ai/core/project/sql"
+import { ProjectV2 } from "@opencode-ai/core/project"
+import { AbsolutePath } from "@opencode-ai/core/schema"
+import { FreeModePreference } from "@opencode-ai/core/session/free-mode-preference"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import path from "path"
-import { tool, type ModelMessage } from "ai"
+import { streamText, tool, type ModelMessage } from "ai"
 import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import { InstanceRef } from "../../src/effect/instance-ref"
 import { HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
@@ -12,8 +18,13 @@ import { LLM } from "../../src/session/llm"
 import { LLMClient, RequestExecutor } from "@opencode-ai/llm/route"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Provider } from "@/provider/provider"
+import { FreeModeRuntime } from "@/provider/free-mode-runtime"
+import { FreeMode } from "@/provider/free-mode"
+import { Auth } from "@/auth"
+import { Config } from "@/config/config"
 import { ProviderTransform } from "@/provider/transform"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
+import { OpenCodeZen } from "@/provider/opencode-zen"
 
 import { testEffect } from "../lib/effect"
 import type { Agent } from "../../src/agent/agent"
@@ -56,7 +67,7 @@ const openAIConfig = (model: ModelsDev.Provider["models"][string], baseURL: stri
   }
 }
 
-const it = testEffect(AppNodeBuilder.build(LayerNode.group([LLM.node, Provider.node])))
+const it = testEffect(AppNodeBuilder.build(LayerNode.group([LLM.node, Provider.node, Database.node, Config.node])))
 
 // LLM.stream returns a Stream, not an Effect, so we can't use the serviceUse proxy.
 const drain = (input: LLM.StreamInput) => LLM.Service.use((svc) => svc.stream(input).pipe(Stream.runDrain))
@@ -756,6 +767,622 @@ function createEventResponse(chunks: unknown[], includeDone = false) {
 }
 
 describe("session.llm.stream", () => {
+  it.instance(
+    "routes real SDK requests using persisted Free Mode ranking, cooldown and the final account policy",
+    Effect.gen(function* () {
+      const ctx = yield* InstanceRef
+      if (!ctx) return yield* Effect.die("Missing test directory")
+      const directory = ctx.directory
+      const manual = yield* Provider.use.getModel(ProviderV2.ID.openrouter, ModelV2.ID.make("inclusionai/ling-2.6-1t"))
+      const glm = "z-ai/glm-5.3:free"
+      const flint = "recursive/flint-v1.1:free"
+      const sessionID = SessionID.make(`ses_free_mode_${crypto.randomUUID()}`)
+      const parentID = MessageID.ascending()
+      const projectID = ProjectV2.ID.global
+      const agent = { name: "test", mode: "primary", options: {}, permission: [] } satisfies Agent.Info
+      const user = {
+        id: parentID,
+        sessionID,
+        time: { created: Date.now() },
+        role: "user",
+        agent: agent.name,
+        model: { providerID: manual.providerID, modelID: manual.id },
+      } satisfies SessionV1.User
+      const { db } = yield* Database.Service
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: projectID, worktree: AbsolutePath.make(directory), sandboxes: [] })
+        .onConflictDoNothing()
+        .run()
+      yield* db
+        .insert(SessionTable)
+        .values({
+          id: sessionID,
+          project_id: projectID,
+          directory,
+          slug: sessionID,
+          title: "Ranking test",
+          version: "test",
+        })
+        .run()
+      const now = Date.now()
+      const rows = Array.from({ length: 6 }, (_, i) =>
+        [glm, flint].map((modelID) => ({
+          id: MessageID.ascending(),
+          session_id: sessionID,
+          time_created: now - (i + 1) * 1000,
+          data: {
+            role: "assistant" as const,
+            time: { created: now - (i + 1) * 1000, completed: now - (i + 1) * 1000 + 100 },
+            parentID,
+            modelID: ModelV2.ID.make(modelID),
+            providerID: ProviderV2.ID.openrouter,
+            mode: agent.name,
+            agent: agent.name,
+            path: { cwd: directory, root: directory },
+            cost: 0,
+            tokens: { input: 10, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+            finish: "stop",
+            ttft: modelID === flint ? 250 : 1000,
+            tokensPerSecond: modelID === flint ? 100 : 20,
+          } satisfies Omit<SessionV1.Assistant, "id" | "sessionID">,
+        })),
+      ).flat()
+      yield* db.insert(MessageTable).values(rows).run()
+      const workspace = "00000000-1234-1234-1234-000000000000"
+      let requests = 0
+      const posted: { model: string; provider: unknown }[] = []
+      const routed: string[] = []
+      const limits: Provider.Model["limit"][] = []
+      let byok = false
+      let alternative: "ambiguous" | "too-short" | "lower-than-advertised" | undefined
+      let limitFlint = true
+      const price = { prompt: "0", completion: "0" }
+      const metadata = [glm, flint].map((id) => ({
+        id,
+        context_length: 160000,
+        top_provider: { max_completion_tokens: 14000 },
+        architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+        supported_parameters: ["tools"],
+        pricing: price,
+      }))
+      const fetcher = (async (request: RequestInfo | URL, init?: RequestInit) => {
+        requests++
+        const url = new URL(request instanceof Request ? request.url : request.toString())
+        if (url.origin !== "https://openrouter.ai") throw new Error("Unexpected network call from fixture")
+        const headers = new Headers(init?.headers)
+        if (url.pathname === "/api/v1/models") {
+          expect(url.searchParams.get("max_price")).toBe("0")
+          return Response.json({ data: [...metadata, { ...metadata[0], id: "z-ai/glm-5.3" }] })
+        }
+        const model = metadata.find((item) => url.pathname === `/api/v1/models/${item.id}/endpoints`)
+        if (model) {
+          const authenticated = headers.get("Authorization") !== null
+          if (authenticated) expect(headers.get("Authorization")).toBe("Bearer fixture-inference")
+          const tag = model.id === glm ? "decart/fp4" : "recursive/bf16"
+          const exact = {
+            model_id: model.id,
+            tag,
+            status: 0,
+            service_tier: null,
+            context_length: authenticated && alternative === "too-short" ? 8000 :
+              authenticated && alternative === "lower-than-advertised" ? 64000 : 100000,
+            max_completion_tokens: authenticated && alternative === "too-short" ? 2000 : 8000,
+            supported_parameters: ["tools"],
+            supports_tool_choice: { auto: true },
+            pricing: price,
+          }
+          const endpoints = [exact]
+          if (authenticated && alternative === "ambiguous") endpoints.push({ ...exact, tag: `${tag}/us` })
+          return Response.json({ data: { id: model.id, endpoints } })
+        }
+        if (url.pathname === "/api/v1/key") {
+          expect(headers.get("Authorization")).toBe("Bearer fixture-inference")
+          return Response.json({
+            data: { workspace_id: workspace, is_management_key: false, is_provisioning_key: false },
+          })
+        }
+        if (url.pathname === "/api/v1/private-endpoints") {
+          expect(headers.get("Authorization")).toBe("Bearer fixture-policy")
+          return Response.json({ data: [] })
+        }
+        if (url.pathname === "/api/v1/byok" || url.pathname === "/api/v1/routing/shadow-rules") {
+          expect(headers.get("Authorization")).toBe("Bearer fixture-policy")
+          expect(url.searchParams.get("workspace_id")).toBe(workspace)
+          const data = byok && url.pathname.endsWith("/byok") ? [{ id: "active", disabled: false }] : []
+          return Response.json({ data, total_count: data.length })
+        }
+        expect(url.pathname).toBe("/api/v1/chat/completions")
+        expect(headers.get("Authorization")).toBe("Bearer fixture-inference")
+        expect(init?.redirect).toBe("error")
+        if (!init || typeof init.body !== "string") throw new Error("Missing fixture request body")
+        const body = JSON.parse(init.body) as (typeof posted)[number]
+        posted.push(body)
+        if (body.model === flint && limitFlint)
+          return Response.json(
+            { error: { message: "No capacity" } },
+            {
+              status: 429,
+              headers: { "Retry-After": "60" },
+            },
+          )
+        return new Response(createChatStream("Fixture only"), { headers: { "Content-Type": "text/event-stream" } })
+      }) as typeof fetch
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const previous = { fetch: globalThis.fetch, key: process.env.OPENROUTER_FREE_MODE_POLICY_KEY }
+          globalThis.fetch = fetcher
+          process.env.OPENROUTER_FREE_MODE_POLICY_KEY = "fixture-policy"
+          return previous
+        }),
+        (previous) =>
+          Effect.sync(() => {
+            globalThis.fetch = previous.fetch
+            if (previous.key === undefined) delete process.env.OPENROUTER_FREE_MODE_POLICY_KEY
+            else process.env.OPENROUTER_FREE_MODE_POLICY_KEY = previous.key
+          }),
+      )
+      yield* Effect.acquireRelease(
+        Effect.promise(() => FreeModePreference.set(directory, true, [])),
+        () => Effect.promise(() => FreeModePreference.set(directory, false, [])),
+      )
+      let failedAuthReads = 0
+      const failedAuth = {
+        get: () => {
+          failedAuthReads++
+          return Effect.fail(new Auth.AuthError({ message: "Fixture auth read failed" }))
+        },
+        all: () => Effect.succeed({}),
+        set: () => Effect.void,
+        remove: () => Effect.void,
+      }
+      const withoutAuth = yield* FreeModeRuntime.ranked([]).pipe(Effect.provideService(Auth.Service, failedAuth))
+      expect(withoutAuth).toEqual([])
+      expect(failedAuthReads).toBe(1)
+      const blockedByAuth = yield* FreeModeRuntime.select([], manual).pipe(
+        Effect.provideService(Auth.Service, failedAuth),
+        Effect.exit,
+      )
+      expect(Exit.isFailure(blockedByAuth) && Cause.squash(blockedByAuth.cause)).toBeInstanceOf(FreeMode.NoRouteError)
+      expect(failedAuthReads).toBe(2)
+      expect(requests).toBe(0)
+      const run = () =>
+        LLM.Service.use((svc) =>
+          svc
+            .stream({
+              user,
+              sessionID,
+              model: manual,
+              agent,
+              system: [],
+              tools: {},
+              messages: [{ role: "user", content: "fixture" }],
+              onRoute: (model) =>
+                Effect.sync(() => {
+                  routed.push(model.id)
+                  limits.push(model.limit)
+                }),
+            })
+            .pipe(Stream.runCollect),
+        )
+      const first = yield* Effect.exit(run())
+      const failed = Exit.isFailure(first) || first.value.some((event) => event.type === "provider-error")
+      expect(failed).toBe(true)
+      expect(posted.map((body) => body.model)).toEqual([flint])
+      limitFlint = false
+      yield* run()
+      expect(posted.map((body) => body.model)).toEqual([flint, glm])
+      expect(routed).toEqual([flint, glm])
+      expect(limits).toEqual([{ context: 100000, output: 8000 }, { context: 100000, output: 8000 }])
+      expect(posted[1]?.provider).toEqual({
+        allow_fallbacks: false,
+        require_parameters: true,
+        only: ["decart/fp4"],
+        max_price: { prompt: 0, completion: 0, request: 0, image: 0 },
+      })
+      const blocked = () => Effect.gen(function* () {
+        const result = yield* Effect.exit(run())
+        expect(Exit.isFailure(result)).toBe(true)
+        expect(posted).toHaveLength(2)
+      })
+      for (const change of ["ambiguous", "too-short", "lower-than-advertised"] as const) {
+        alternative = change
+        yield* blocked()
+      }
+      alternative = undefined
+      byok = true
+      yield* blocked()
+    }),
+    {
+      config: {
+        enabled_providers: ["openrouter"],
+        provider: {
+          openrouter: {
+            options: { apiKey: "fixture-inference" },
+            models: {
+              "z-ai/glm-5.3:free": { name: "Fixture GLM" },
+              "recursive/flint-v1.1:free": { name: "Fixture Flint" },
+            },
+          },
+        },
+      },
+    },
+    10000,
+  )
+  it.instance(
+    "routes FreeAI and anonymous Kilo through fresh provider catalog proofs without OpenRouter",
+    Effect.gen(function* () {
+      const provider = yield* Provider.Service
+      const requested = yield* provider.getModel(ProviderV2.ID.openrouter, ModelV2.ID.make("inclusionai/ling-2.6-1t"))
+      const freeai = ProviderV2.ID.make("freeai")
+      const kilo = ProviderV2.ID.make("kilo")
+      const opencode = ProviderV2.ID.make("opencode")
+      const effectiveModel = (id: string, providerID: ProviderV2.ID): Provider.Model => ({
+        ...requested,
+        id: ModelV2.ID.make(id),
+        providerID,
+        api: { ...requested.api, id },
+      })
+      const items: Record<ProviderV2.ID, Provider.Info> = {
+        [freeai]: {
+          id: freeai,
+          env: [],
+          name: "FreeAI",
+          source: "env",
+          options: { apiKey: "fixture-freeai" },
+          models: { "auto/coding:free": effectiveModel("auto/coding:free", freeai) },
+        },
+        [kilo]: {
+          id: kilo,
+          env: [],
+          name: "Kilo",
+          source: "env",
+          options: { apiKey: "fixture-kilo-unused", organizationId: "unused" },
+          models: { "kilo-auto/free": effectiveModel("kilo-auto/free", kilo) },
+        },
+      }
+      const services = { ...provider, list: () => Effect.succeed(items) }
+      const config = yield* Config.Service
+      let denyCollection = false
+      let free = true
+      let kiloFree = true
+      const requests: Request[] = []
+      const fetcher: typeof fetch = Object.assign(
+        async (...[url, init]: Parameters<typeof fetch>) => {
+          const request = new Request(url, init)
+          requests.push(request)
+          expect(request.redirect).toBe("error")
+          if (request.url === "https://www.freeai.com/api/v1/models")
+            return Response.json({
+              data: [{ id: "auto/coding:free", free, context_length: 128000 }],
+            })
+          if (request.url === "https://ai-gateway.kilo.ai/api/v1/models")
+            return Response.json({
+              data: [
+                {
+                  id: "kilo-auto/free",
+                  context_length: 256000,
+                  pricing: { prompt: "0", completion: kiloFree ? "0" : "1" },
+                  supported_parameters: ["tools"],
+                  architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+                  top_provider: { max_completion_tokens: 32768 },
+                },
+              ],
+            })
+          if (!request.url.endsWith("/chat/completions")) throw new Error("Unexpected fixture request")
+          const body = await request.clone().json() as { provider?: { data_collection?: string } }
+          if (request.url.startsWith("https://ai-gateway.kilo.ai/") && body.provider?.data_collection === "deny")
+            return Response.json({ error: { message: "No eligible upstream under privacy policy" } }, { status: 400 })
+          return new Response(createChatStream("Fixture only"), { headers: { "Content-Type": "text/event-stream" } })
+        },
+        { preconnect() {} },
+      )
+      const zenModel: Provider.Model = {
+        ...effectiveModel("big-pickle", opencode),
+        name: "Big Pickle",
+        catalogFree: true,
+        api: { id: "big-pickle", url: "https://opencode.ai/zen/v1", npm: "@ai-sdk/openai-compatible" },
+        cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+        limit: { context: 200000, input: 160000, output: 32000 },
+        capabilities: {
+          ...requested.capabilities,
+          toolcall: true,
+          input: { ...requested.capabilities.input, text: true },
+          output: { ...requested.capabilities.output, text: true },
+        },
+      }
+      const paidZenModel: Provider.Model = {
+        ...zenModel,
+        id: ModelV2.ID.make("gpt-5.5-pro"),
+        name: "GPT-5.5 Pro",
+        catalogFree: undefined,
+        api: { ...zenModel.api, id: "gpt-5.5-pro" },
+        cost: { input: 1, output: 1, cache: { read: 0, write: 0 } },
+      }
+      items[opencode] = {
+        id: opencode,
+        env: [],
+        name: "OpenCode",
+        source: "env",
+        options: { fetch: OpenCodeZen.createFetch({ free: new Set(["big-pickle"]), upstream: fetcher }) },
+        models: { "big-pickle": zenModel, "gpt-5.5-pro": paidZenModel },
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const prior = globalThis.fetch
+          globalThis.fetch = fetcher
+          return prior
+        }),
+        (prior) =>
+          Effect.sync(() => {
+            globalThis.fetch = prior
+          }),
+      )
+      const withProviders = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        effect.pipe(
+          Effect.provideService(Provider.Service, services),
+          Effect.provideService(Config.Service, {
+            ...config,
+            get: () => Effect.map(config.get(), (current): ConfigV1.Info => ({
+              ...current,
+              free_mode: denyCollection ? { kilo_data_collection: "deny" } : undefined,
+            })),
+          }),
+          Effect.provideService(Auth.Service, {
+            get: () => Effect.succeed(undefined),
+            all: () => Effect.succeed({}),
+            set: () => Effect.void,
+            remove: () => Effect.void,
+          }),
+        )
+      const available = yield* FreeModeRuntime.ranked([]).pipe(withProviders)
+      expect(available.map((item) => [item.providerID, item.id])).toEqual([
+        [freeai, "auto/coding:free"],
+        [kilo, "kilo-auto/free"],
+        [opencode, "big-pickle"],
+      ])
+      const pinnedZen = yield* FreeModeRuntime.ranked(["opencode:big-pickle"]).pipe(withProviders)
+      expect(pinnedZen.find((item) => item.providerID === opencode && item.id === "big-pickle")?.pinned).toBe(true)
+      const select = (pins: string[]) => FreeModeRuntime.select(pins, requested).pipe(withProviders)
+      const a = yield* select(["freeai:auto/coding:free"])
+      const b = yield* select(["kilo:kilo-auto/free"])
+      const c = yield* select(["opencode:big-pickle"])
+      expect(c.model.providerID).toBe(opencode)
+      expect(c.model.id).toBe(ModelV2.ID.make("big-pickle"))
+      const originalFreeAIForAuto = items[freeai]
+      const originalKiloForAuto = items[kilo]
+      items[freeai] = { ...originalFreeAIForAuto, models: {} }
+      items[kilo] = { ...originalKiloForAuto, models: {} }
+      const automatic = yield* FreeModeRuntime.select([], requested).pipe(withProviders)
+      expect(automatic.model.providerID).toBe(opencode)
+      expect(automatic.model.id).toBe(ModelV2.ID.make("big-pickle"))
+      items[freeai] = originalFreeAIForAuto
+      items[kilo] = originalKiloForAuto
+      const zenSession = "ses_00000000-0000-4000-8000-000000000000"
+      const zenRequest = "msg_fixture_request"
+      const send = (selected: typeof a) =>
+        Effect.tryPromise(
+          () =>
+            streamText({
+              model: selected.language,
+              prompt: "Fixture only",
+              maxRetries: 0,
+              headers:
+                selected.model.providerID === opencode
+                  ? {
+                      "x-opencode-project": "prj_fixture",
+                      "x-opencode-session": zenSession,
+                      "x-opencode-request": zenRequest,
+                      "x-opencode-client": "cli",
+                    }
+                  : undefined,
+            }).text,
+        )
+      for (const item of [a, b, c]) {
+        const prior = requests.length
+        expect(yield* send(item)).toBe("Fixture only")
+        expect(requests.slice(prior).map((request) => request.method)).toEqual(
+          item.model.providerID === opencode ? ["POST"] : ["GET", "POST"],
+        )
+      }
+      const posts = requests.filter((request) => request.method === "POST")
+      expect(
+        posts.map((request) => [
+          request.url,
+          request.headers.get("authorization"),
+          request.headers.get("X-KiloCode-OrganizationId"),
+        ]),
+      ).toEqual([
+        ["https://www.freeai.com/api/v1/chat/completions", "Bearer fixture-freeai", null],
+        ["https://ai-gateway.kilo.ai/api/v1/chat/completions", null, null],
+        ["https://opencode.ai/zen/v1/chat/completions", "Bearer public", null],
+      ])
+      const zenPost = posts[2]!
+      expect(zenPost.headers.get("x-opencode-project")).toBe("prj_fixture")
+      expect(zenPost.headers.get("x-opencode-session")).toBe(zenSession)
+      expect(zenPost.headers.get("x-opencode-session-id")).toBe(zenSession)
+      expect(zenPost.headers.get("x-opencode-request")).toBe(zenRequest)
+      expect(zenPost.headers.get("x-opencode-client")).toBe("cli")
+      expect(yield* Effect.promise(() => zenPost.clone().json())).toMatchObject({ model: "big-pickle", stream: true })
+      expect(yield* Effect.promise(() => posts[0]!.json())).toMatchObject({ model: "auto/coding:free" })
+      const kiloBody = yield* Effect.promise(() => posts[1]!.json())
+      expect(kiloBody).toMatchObject({ model: "kilo-auto/free" })
+      expect(kiloBody).not.toHaveProperty("provider")
+      // Switch the opt-in while the SDK model remains selected. Refusal from
+      // the vendor must not lead to a second request with collection allowed.
+      denyCollection = true
+      const countBeforeDeny = requests.length
+      expect(Exit.isFailure(yield* Effect.exit(send(b)))).toBe(true)
+      const strict = requests.slice(countBeforeDeny)
+      expect(strict.map((request) => request.method)).toEqual(["GET", "POST"])
+      expect(strict[1]!.headers.get("authorization")).toBeNull()
+      expect(strict[1]!.headers.get("X-KiloCode-OrganizationId")).toBeNull()
+      expect(yield* Effect.promise(() => strict[1]!.json())).toMatchObject({
+        model: "kilo-auto/free",
+        provider: { data_collection: "deny" },
+      })
+      const originalFreeAI = items[freeai]
+      const originalKilo = items[kilo]
+      const originalOpenCode = items[opencode]
+      // Emulate the actual effective Provider.list filtering, which keeps a
+      // provider when a different model remains. The fixture catalogs still
+      // advertise both free routes and must not override the local selection.
+      items[freeai] = { ...originalFreeAI, models: { "auto/chat:free": effectiveModel("auto/chat:free", freeai) } }
+      items[kilo] = { ...originalKilo, models: { "kilo-auto/small": effectiveModel("kilo-auto/small", kilo) } }
+      items[opencode] = { ...originalOpenCode, models: {} }
+      const countBeforePolicy = requests.length
+      expect(yield* FreeModeRuntime.ranked([]).pipe(withProviders)).toEqual([])
+      expect(Exit.isFailure(yield* Effect.exit(select([])))).toBe(true)
+      expect(requests).toHaveLength(countBeforePolicy)
+      // A client can hold a previously selected SDK instance across a reload.
+      // The remote catalog is still free; the final local policy must veto it.
+      for (const item of [a, b, c]) expect(Exit.isFailure(yield* Effect.exit(send(item)))).toBe(true)
+      expect(requests.slice(countBeforePolicy).map((request) => request.method)).toEqual(["GET", "GET"])
+      items[freeai] = originalFreeAI
+      items[kilo] = originalKilo
+      items[opencode] = originalOpenCode
+      const countBeforeZenConfig = requests.length
+      items[opencode] = {
+        ...originalOpenCode,
+        options: { ...originalOpenCode.options, baseURL: "https://example.invalid" },
+      }
+      expect(Exit.isFailure(yield* Effect.exit(send(c)))).toBe(true)
+      expect(requests).toHaveLength(countBeforeZenConfig)
+      items[opencode] = originalOpenCode
+      free = false
+      expect((yield* select([])).model.providerID).toBe(kilo)
+      const unavailablePin = yield* FreeModeRuntime.select(["freeai:auto/coding:free"], a.model).pipe(
+        withProviders,
+        Effect.exit,
+      )
+      expect(Exit.isFailure(unavailablePin)).toBe(true)
+      kiloFree = false
+      for (const item of [a, b]) expect(Exit.isFailure(yield* Effect.exit(send(item)))).toBe(true)
+      expect(yield* send(c)).toBe("Fixture only")
+      expect(requests.filter((request) => request.method === "POST")).toHaveLength(5)
+      expect((yield* FreeModeRuntime.ranked([]).pipe(withProviders)).map((item) => [item.providerID, item.id])).toEqual(
+        [[opencode, "big-pickle"]],
+      )
+    }),
+    {
+      config: {
+        enabled_providers: ["openrouter"],
+        provider: { openrouter: { options: { apiKey: "unused-fixture" } } },
+      },
+    },
+  )
+  type ProviderModelPolicy = Pick<NonNullable<ConfigV1.Info["provider"]>[string], "blacklist" | "whitelist">
+  for (const [name, freeaiPolicy, kiloPolicy, allowed] of [
+    [
+      "blacklist on FreeAI, whitelist excluding Kilo",
+      { blacklist: ["auto/coding:free"] },
+      { whitelist: ["kilo-auto/small"] },
+      false,
+    ],
+    [
+      "whitelist excluding FreeAI, blacklist on Kilo",
+      { whitelist: ["auto/chat:free"] },
+      { blacklist: ["kilo-auto/free"] },
+      false,
+    ],
+    [
+      "whitelists allowing both providers' routes",
+      { whitelist: ["auto/coding:free", "auto/chat:free"] },
+      { whitelist: ["kilo-auto/free", "kilo-auto/small"] },
+      true,
+    ],
+  ] satisfies [string, ProviderModelPolicy, ProviderModelPolicy, boolean][]) {
+    it.instance(
+      `respects effective model policy: ${name}`,
+      Effect.gen(function* () {
+        const provider = yield* Provider.Service
+        const freeaiID = ProviderV2.ID.make("freeai")
+        const kiloID = ProviderV2.ID.make("kilo")
+        const eligibilityRequests: string[] = []
+        const fetcher: typeof fetch = Object.assign(
+          async (...[url, init]: Parameters<typeof fetch>) => {
+            const request = new Request(url, init)
+            if (request.redirect === "error" || request.method === "POST") eligibilityRequests.push(request.url)
+            if (request.url === "https://www.freeai.com/api/v1/models")
+              return Response.json({
+                data: [
+                  { id: "auto/coding:free", free: true, context_length: 128000 },
+                  { id: "auto/chat:free", free: true, context_length: 128000 },
+                ],
+              })
+            if (request.url === "https://ai-gateway.kilo.ai/api/v1/models")
+              return Response.json({
+                data: [
+                  {
+                    id: "kilo-auto/free",
+                    context_length: 256000,
+                    pricing: { prompt: "0", completion: "0" },
+                    supported_parameters: ["tools"],
+                    architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+                    top_provider: { max_completion_tokens: 32768 },
+                  },
+                ],
+              })
+            throw new Error("Unexpected fixture request")
+          },
+          { preconnect() {} },
+        )
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            const prior = globalThis.fetch
+            globalThis.fetch = fetcher
+            return prior
+          }),
+          (prior) =>
+            Effect.sync(() => {
+              globalThis.fetch = prior
+            }),
+        )
+        const listed = yield* provider.list()
+        expect(listed[freeaiID]?.models["auto/chat:free"]).toBeDefined()
+        expect(listed[kiloID]?.models["kilo-auto/small"]).toBeDefined()
+        expect(!!listed[freeaiID]?.models["auto/coding:free"]).toBe(allowed)
+        expect(!!listed[kiloID]?.models["kilo-auto/free"]).toBe(allowed)
+        const provideAuth = Effect.provideService(Auth.Service, {
+          get: () => Effect.succeed(undefined),
+          all: () => Effect.succeed({}),
+          set: () => Effect.void,
+          remove: () => Effect.void,
+        })
+        const ranked = yield* FreeModeRuntime.ranked([]).pipe(provideAuth)
+        expect(ranked.map((candidate) => candidate.id)).toEqual(allowed ? ["auto/coding:free", "kilo-auto/free"] : [])
+        const select = yield* FreeModeRuntime.select([], listed[freeaiID]!.models["auto/chat:free"]!).pipe(
+          provideAuth,
+          Effect.exit,
+        )
+        expect(Exit.isSuccess(select)).toBe(allowed)
+        expect(eligibilityRequests).toHaveLength(allowed ? 4 : 0)
+      }),
+      {
+        config: {
+          enabled_providers: ["freeai", "kilo"],
+          provider: {
+            freeai: {
+              ...freeaiPolicy,
+              options: { apiKey: "fixture-freeai" },
+              models: {
+                "auto/chat:free": { name: "Fixture FreeAI Chat" },
+                "auto/coding:free": { name: "Fixture FreeAI Coding" },
+              },
+            },
+            kilo: {
+              ...kiloPolicy,
+              options: { apiKey: "fixture-kilo-unused" },
+              models: {
+                "kilo-auto/small": { name: "Fixture Kilo Small" },
+                "kilo-auto/free": { name: "Fixture Kilo Free" },
+              },
+            },
+          },
+        },
+      },
+    )
+  }
   const vivgridFixture = { providerID: "vivgrid", modelID: "gemini-3.1-pro-preview" }
   it.instance(
     "sends temperature, tokens, and reasoning options for openai-compatible models",

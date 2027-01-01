@@ -60,6 +60,7 @@ import { PromptHistoryProvider } from "../../src/prompt/history"
 import { PromptStashProvider } from "../../src/prompt/stash"
 import { Session } from "../../src/routes/session"
 import { SessionTabsBar } from "../../src/component/session-tabs-bar"
+import { CommandPaletteDialog } from "../../src/component/command-palette"
 import { DialogProvider, useDialog } from "../../src/ui/dialog"
 import { ToastProvider, useToast } from "../../src/ui/toast"
 
@@ -175,7 +176,7 @@ export type MountOptions = {
   respond?: (request: FetchRequest) => Response | Promise<Response> | undefined
   // Transcript export writes into `paths.cwd`; default is the sandbox path.
   paths?: Partial<TuiPaths>
-  // Captures what copy/export commands hand to the clipboard.
+  // Supplies pasted content and captures what copy/export hand to the clipboard.
   clipboard?: ClipboardService
   // How `x-next-cursor` names the next page. `offset` is an index into the
   // timeline and shifts when rows are deleted; `id` is the oldest row's id, the
@@ -283,12 +284,18 @@ export async function mountSessionRoute(options: MountOptions) {
   // the context bar and footer that the session sidebar displays.
   function Plugins() {
     const tuiConfig = useTuiConfig()
+    const dialog = useDialog()
     useBindings(() => ({
       commands: [{ name: "agent.cycle", title: "Agent cycle", category: "Agent", hidden: true, run() {} }],
       bindings: tuiConfig.keybinds.get("agent.cycle"),
     }))
     useBindings(() => ({
-      commands: [{ name: "command.palette.show", title: "Commands", category: "System", run() {} }],
+      commands: [{
+        name: "command.palette.show",
+        title: "Commands",
+        category: "System",
+        run: () => dialog.replace(() => <CommandPaletteDialog />),
+      }],
       bindings: tuiConfig.keybinds.get("command.palette.show"),
     }))
     const renderer = useRenderer()

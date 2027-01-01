@@ -10,7 +10,13 @@ import {
   type Renderable,
 } from "@opentui/core"
 import type { CommandContext } from "@opentui/keymap"
-import { createEffect, createMemo, onMount, createSignal, onCleanup, on, Show, Switch, Match } from "solid-js"
+import {
+  CHAT_CONTINUATION_ALIASES,
+  CHAT_CONTINUATION_COMMAND,
+  chatContinuationPart,
+  parseChatContinuation,
+} from "@opencode-ai/schema/chat-continuation"
+import { createEffect, createMemo, onMount, createSignal, onCleanup, on, For, Show, Switch, Match } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { useLocal } from "../../context/local"
@@ -41,7 +47,7 @@ import { useRenderer, type JSX } from "@opentui/solid"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import type { FilePart, UserMessage } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
-import { contextUsage } from "../../util/context-usage"
+import { compactionHint as compactionHintText, contextUsage } from "../../util/context-usage"
 import { effortColor } from "../../util/agent-effort"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
@@ -106,6 +112,26 @@ function randomIndex(count: number) {
 
 function fadeColor(color: RGBA, alpha: number) {
   return RGBA.fromValues(color.r, color.g, color.b, color.a * alpha)
+}
+
+/**
+ * The `omni` tag's gradient: audio input, left to right, from a cool blue into
+ * a soft violet. It is a static gradient — one color per character — because the
+ * tag sits on the always-visible footer and must not draw the eye away from the
+ * prompt. `alpha` follows the same fade-in the neighbouring tags use.
+ */
+const OMNI_FROM = RGBA.fromInts(0x63, 0xa7, 0xff, 255)
+const OMNI_TO = RGBA.fromInts(0xbb, 0xa1, 0xff, 255)
+
+export function omniGradient(text: string, alpha: number): RGBA[] {
+  const spans = Math.max(text.length - 1, 1)
+  return Array.from({ length: text.length }, (_, index) => {
+    const position = text.length === 1 ? 0 : index / spans
+    const r = OMNI_FROM.r + (OMNI_TO.r - OMNI_FROM.r) * position
+    const g = OMNI_FROM.g + (OMNI_TO.g - OMNI_FROM.g) * position
+    const b = OMNI_FROM.b + (OMNI_TO.b - OMNI_FROM.b) * position
+    return RGBA.fromValues(r, g, b, alpha)
+  })
 }
 
 function hasEditorRangeSelection(selection: EditorSelection["ranges"][number]) {
@@ -279,9 +305,8 @@ export function Prompt(props: PromptProps) {
     return messages.findLast((m): m is UserMessage => m.role === "user")
   })
 
-  // Optional numeric detail of the sidebar context bar (#241): same measurement,
-  // so the number can never disagree with the bar, and unknown usage shows no
-  // count at all instead of a confident-looking figure.
+  // Keep the measured token count, but show it against the selected model
+  // window, not the runtime window after reserving output tokens.
   const usage = createMemo(() => {
     if (!props.sessionID) return
     const session = sync.session.get(props.sessionID)
@@ -295,17 +320,29 @@ export function Prompt(props: PromptProps) {
     })
     if (!measured) return
 
-    // #241 owner correction: unknown usage shows no count at all, so a bare
-    // number can never disagree with the bar's "usage unknown".
+    const model = local.model.current()
+    const limit = model
+      ? sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]?.limit.context
+      : undefined
+    const used = Locale.number(measured.tokens)
     const context =
-      measured.percent === undefined ? undefined : `${Locale.number(measured.tokens)} (${measured.percent}%)`
+      limit && limit > 0
+        ? `${used} / ${Locale.number(limit).replace(/\.0([KM])$/, "$1")}`
+        : measured.percent === undefined
+          ? undefined
+          : `${used} (${measured.percent}%)`
     if (!context && !spent) return
     return {
       context,
       cost: spent,
+      percent: measured.percent,
       urgent: measured.exhausted,
     }
   })
+
+  // One quiet line before the context is compacted under the user, not after.
+  // Warning only: nothing is blocked or sent.
+  const compactionHint = createMemo(() => compactionHintText(usage()?.percent))
 
   const [store, setStore] = createStore<{
     prompt: PromptInfo
@@ -401,6 +438,18 @@ export function Prompt(props: PromptProps) {
           if (!handled) return
 
           dialog.clear()
+        },
+      },
+      {
+        title: "Continue conversation",
+        name: "prompt.continue",
+        category: "Session",
+        slashName: CHAT_CONTINUATION_COMMAND,
+        slashAliases: CHAT_CONTINUATION_ALIASES,
+        enabled: store.mode === "normal" && !props.disabled,
+        run: async () => {
+          dialog.clear()
+          await submit(true)
         },
       },
       {
@@ -986,7 +1035,7 @@ export function Prompt(props: PromptProps) {
   })
 
   let submitting = false
-  async function submit() {
+  async function submit(continueFromPalette = false) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
     // a second call slips past the empty-input check before the first call
@@ -996,13 +1045,13 @@ export function Prompt(props: PromptProps) {
     if (submitting) return false
     submitting = true
     try {
-      return await submitInner()
+      return await submitInner(continueFromPalette)
     } finally {
       submitting = false
     }
   }
 
-  async function submitInner() {
+  async function submitInner(continueFromPalette: boolean) {
     workspace.clearNotice()
 
     // IME: double-defer may fire before onContentChange flushes the last
@@ -1012,14 +1061,29 @@ export function Prompt(props: PromptProps) {
       setStore("prompt", "input", input.plainText)
       syncExtmarksWithPromptParts()
     }
-    if (props.disabled) return false
+    if (props.disabled || (continueFromPalette && store.mode === "shell")) return false
     if (workspace.creating() || move.creating()) return false
-    if (auto()?.visible) return false
-    if (!store.prompt.input) return false
+    if (!continueFromPalette && auto()?.visible) return false
+    if (!continueFromPalette && !store.prompt.input) return false
     const agent = local.agent.current()
     if (!agent) return false
     const trimmed = store.prompt.input.trim()
-    if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
+    const control = continueFromPalette
+      ? "command"
+      : store.mode === "normal"
+        ? parseChatContinuation(trimmed)
+        : undefined
+    if (!continueFromPalette && (control === "invalid-command" || (control === "command" && store.prompt.parts.length))) {
+      toast.show({ message: "/continue takes no arguments or attachments.", variant: "error" })
+      return false
+    }
+    const continuation = control === "command" || (control === "dot" && store.prompt.parts.length === 0) ? control : undefined
+    if (continuation && (!props.sessionID || !(sync.data.message[props.sessionID] ?? []).some((msg) => msg.role === "user"))) {
+      toast.show({ message: "There is no conversation to continue.", variant: "info" })
+      if (!continueFromPalette) clearPrompt()
+      return true
+    }
+    if (!continuation && (trimmed === "exit" || trimmed === "quit" || trimmed === ":q")) {
       void exit()
       return true
     }
@@ -1133,6 +1197,7 @@ export function Prompt(props: PromptProps) {
       })
       setStore("mode", "normal")
     } else if (
+      !continuation &&
       inputText.startsWith("/") &&
       sync.data.command.some((x) => x.name === inputText.split("\n")[0].split(" ")[0].slice(1))
     ) {
@@ -1163,14 +1228,9 @@ export function Prompt(props: PromptProps) {
             agent: agent.name,
             model: selectedModel,
             variant,
-            parts: [
-              ...editorParts,
-              {
-                type: "text",
-                text: inputText,
-              },
-              ...nonTextParts,
-            ],
+            parts: continuation
+              ? [chatContinuationPart(continuation)]
+              : [...editorParts, { type: "text", text: inputText }, ...nonTextParts],
           },
           { throwOnError: true },
         )
@@ -1181,7 +1241,11 @@ export function Prompt(props: PromptProps) {
             variant: "error",
           })
         })
-      if (editorParts.length > 0) editor.markSelectionSent()
+      if (!continuation && editorParts.length > 0) editor.markSelectionSent()
+    }
+    if (continueFromPalette) {
+      props.onSubmit?.()
+      return true
     }
     history.append({
       ...store.prompt,
@@ -1378,6 +1442,10 @@ export function Prompt(props: PromptProps) {
     return local.model.parsed().vision
   })
 
+  // Effective audio input, not merely a catalog flag: the same rule the request
+  // path applies decides whether the tag is shown.
+  const showOmni = createMemo(() => local.model.parsed().omni)
+
   const agentMetaAlpha = createFadeIn(() => !!local.agent.current(), animationsEnabled)
   const modelMetaAlpha = createFadeIn(() => !!local.agent.current() && store.mode === "normal", animationsEnabled)
   const variantMetaAlpha = createFadeIn(
@@ -1386,6 +1454,10 @@ export function Prompt(props: PromptProps) {
   )
   const visionMetaAlpha = createFadeIn(
     () => !!local.agent.current() && store.mode === "normal" && showVision(),
+    animationsEnabled,
+  )
+  const omniMetaAlpha = createFadeIn(
+    () => !!local.agent.current() && store.mode === "normal" && showOmni(),
     animationsEnabled,
   )
   const borderHighlight = createMemo(() => tint(theme.border, highlight(), agentMetaAlpha()))
@@ -1399,6 +1471,7 @@ export function Prompt(props: PromptProps) {
     let width = local.effort.current().length
     if (showVariant()) width += 3 + (local.model.variant.current()?.length ?? 0)
     if (showVision()) width += 3 + "vision".length
+    if (showOmni()) width += 3 + "omni".length
     return width
   })
   // Room left for the model name on the footer row, with a gap before the tags.
@@ -1446,6 +1519,11 @@ export function Prompt(props: PromptProps) {
   return (
     <>
       <box ref={(r: BoxRenderable) => (anchor = r)} visible={props.visible !== false} width="100%">
+        <Show when={compactionHint()}>
+          <box paddingLeft={3}>
+            <text fg={theme.textMuted}>{compactionHint()}</text>
+          </box>
+        </Show>
         <box
           width="100%"
           border={["left"]}
@@ -1605,6 +1683,23 @@ export function Prompt(props: PromptProps) {
                         <text fg={fadeColor(theme.textMuted, visionMetaAlpha())}>·</text>
                         <text>
                           <span style={{ fg: fadeColor(theme.accent, visionMetaAlpha()), bold: true }}>vision</span>
+                        </text>
+                      </Show>
+                      <Show when={showOmni()}>
+                        <text fg={fadeColor(theme.textMuted, omniMetaAlpha())}>·</text>
+                        <text>
+                          <For each={[..."omni"]}>
+                            {(character, index) => (
+                              <span
+                                style={{
+                                  fg: omniGradient("omni", omniMetaAlpha())[index()]!,
+                                  bold: true,
+                                }}
+                              >
+                                {character}
+                              </span>
+                            )}
+                          </For>
                         </text>
                       </Show>
                   </box>
@@ -1827,6 +1922,7 @@ export function Prompt(props: PromptProps) {
       </box>
       <Autocomplete
         sessionID={props.sessionID}
+        onContinue={() => void submit()}
         ref={(r) => {
           setAuto(() => r)
         }}

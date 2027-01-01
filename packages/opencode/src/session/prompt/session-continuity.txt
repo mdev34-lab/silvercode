@@ -1,0 +1,2 @@
+This turn has the current session context, not a transcript of other chats. When memory tools are enabled, they search saved notes, not conversations.
+To continue an earlier chat, switch to it with /sessions in the TUI (CLI: silvercode session list, then silvercode --session <id>). To bring old context into this chat, use /export in the old session and share the relevant excerpt here. The task tool's task_id resumes a delegated child, not another chat.

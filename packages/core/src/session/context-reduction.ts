@@ -6,6 +6,7 @@ import type { Config } from "../config"
 import { Glob } from "../util/glob"
 import { Wildcard } from "../util/wildcard"
 import { Token } from "../util/token"
+import { SessionMedia } from "./media"
 import type { SessionMessage } from "./message"
 
 /**
@@ -230,13 +231,41 @@ const size = (value: unknown) => (JSON.stringify(value) ?? "").length
  */
 const measure = (messages: readonly SessionMessage.Message[]) => size(messages.map(transmitted))
 
-/** A canonical message as the request carries it. */
+/**
+ * A canonical message as the request carries it, with media priced by kind.
+ *
+ * Serialized length is the right proxy for text but not for media: a few
+ * megabytes of base64 audio is a handful of tokens to the provider, and pricing
+ * it as characters would make an audio-heavy session look permanently over
+ * budget and reduce it to exhaustion. Each media payload is replaced by a
+ * placeholder whose length is exactly what `SessionMedia.estimate` charges for
+ * it, so every rung that differences two serializations keeps working and stays
+ * media-aware without a second accounting path.
+ */
 const transmitted = (message: SessionMessage.Message): SessionMessage.Message => {
-  if (message.type !== "assistant") return message
+  if (message.type === "assistant") {
+    return {
+      ...message,
+      content: message.content.map((part) => (part.type === "tool" ? transmittedPart(part) : part)),
+    }
+  }
+  if (message.type !== "user" || message.files === undefined || message.files.length === 0) return message
   return {
     ...message,
-    content: message.content.map((part) => (part.type === "tool" ? transmittedPart(part) : part)),
+    files: message.files.map((file) => ({ ...file, uri: mediaPlaceholder(file.mime, file.uri) })),
   }
+}
+
+/**
+ * A stable stand-in for one attachment URI whose length is the attachment's
+ * estimated cost in characters. The same file always yields the same length, so
+ * measurement is deterministic across calls.
+ */
+const mediaPlaceholder = (mime: string, uri: string) => {
+  const payload = uri.startsWith("data:") ? uri.slice(uri.indexOf(",") + 1).length : 0
+  const tokens = SessionMedia.estimate(mime, payload)
+  if (tokens === 0) return uri
+  return "x".repeat(tokens * Token.CHARS_PER_TOKEN)
 }
 
 /**

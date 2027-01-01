@@ -1,10 +1,12 @@
 import type { Provider } from "@opencode-ai/sdk/v2"
+import { Media } from "@opencode-ai/schema/media"
 
 export type ModelLike =
   | {
       capabilities?: {
-        input?: { image?: boolean } | ReadonlyArray<string> | string[]
+        input?: { image?: boolean; audio?: boolean; video?: boolean } | ReadonlyArray<string> | string[]
       }
+      api?: { npm?: string }
     }
   | undefined
   | null
@@ -36,16 +38,47 @@ export function name(
   return get(list, providerID, modelID)?.name ?? modelID
 }
 
+type Flags = { readonly image: boolean; readonly audio: boolean; readonly video: boolean }
+
+const flags = (model: ModelLike): Flags => {
+  const input: unknown = model?.capabilities?.input
+  if (input === undefined || input === null) return { image: false, audio: false, video: false }
+  if (Array.isArray(input))
+    return {
+      image: (input as readonly string[]).includes("image"),
+      audio: (input as readonly string[]).includes("audio"),
+      video: (input as readonly string[]).includes("video"),
+    }
+  const record = input as { image?: boolean; audio?: boolean; video?: boolean }
+  return { image: record.image === true, audio: record.audio === true, video: record.video === true }
+}
+
+/**
+ * Normalize a catalog model into the shared media `ModelLike` contract: the
+ * three input flags plus the provider package that names the wire family. This
+ * is the only place the two shapes meet.
+ */
+const mediaModel = (model: ModelLike) => ({ capabilities: { input: flags(model) }, api: { npm: model?.api?.npm } })
+
 export function supportsVision(model: ModelLike) {
-  if (!model?.capabilities?.input) return false
-  const input = model.capabilities.input
-  if (Array.isArray(input)) {
-    return input.includes("image")
-  }
-  if (typeof input === "object") {
-    return (input as { image?: boolean }).image === true
-  }
-  return false
+  return mediaModel(model).capabilities.input.image
+}
+
+/**
+ * Effective audio-input support, the `omni` capability.
+ *
+ * The catalog flag alone is a claim; the provider package's media adapter has to
+ * implement audio input for the route as well. Both come from the shared
+ * `Media` contract, which is the same rule the request path applies — so a tag
+ * never promises audio the runtime would refuse.
+ */
+export function supportsAudio(model: ModelLike) {
+  return Media.omni(mediaModel(model))
+}
+
+/** Effective video-input support, by the same two-condition rule. */
+export function supportsVideo(model: ModelLike) {
+  return Media.video(mediaModel(model))
 }
 
 export type TurnModel = {

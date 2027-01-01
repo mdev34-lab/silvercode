@@ -2,6 +2,7 @@ import {
   LLM,
   LLMClient,
   LLMError,
+  InvalidRequestReason,
   LLMEvent,
   Message,
   SystemPart,
@@ -29,6 +30,8 @@ import { ToolRegistry } from "../../tool/registry"
 import { ToolOutputStore } from "../../tool-output-store"
 import { SessionContextEpoch } from "../context-epoch"
 import { SessionCompaction } from "../compaction"
+import { FreeModePreference } from "../free-mode-preference"
+import { SessionMedia } from "../media"
 import { SessionContextReduction } from "../context-reduction"
 import { SessionEvent } from "../event"
 import { SessionHistory } from "../history"
@@ -113,10 +116,37 @@ const layer = Layer.effect(
     const snapshots = yield* Snapshot.Service
     const db = (yield* Database.Service).db
     const documents = yield* config.entries()
-    const compaction = SessionCompaction.make({ events, llm, config: documents })
+    const blocked = (message: string) =>
+      new LLMError({ module: "SessionRunner", method: "stream", reason: new InvalidRequestReason({ message }) })
+    const stream: typeof llm.stream = (request) =>
+      Stream.scoped(
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const release = yield* Effect.acquireRelease(
+              Effect.try({
+                try: () => FreeModePreference.enterManual(location.directory),
+                catch: (error) => error,
+              }).pipe(
+                Effect.tapError((cause) => Effect.logWarning("Could not check Free Mode settings", cause)),
+                Effect.mapError(() => blocked("Could not check Free Mode settings. No inference request sent.")),
+              ),
+              (release) => Effect.sync(() => release?.()),
+            )
+            if (!release)
+              return Stream.fail(
+                blocked("The experimental v2 runner is unavailable while Free Mode is on or changing. No inference request sent."),
+              )
+            return llm.stream(request)
+          }),
+        ),
+      )
+    const compaction = SessionCompaction.make({ events, llm: { stream }, config: documents })
     // The runner owns dynamic context reduction: it is the only place that knows the canonical
     // history, the request envelope and the model, and reduction keeps no state of its own.
     const contextPolicy = SessionContextReduction.policy(documents)
+    // Media budgets are a request concern, exactly like reduction: derived from
+    // configuration on every request and never remembered between them.
+    const mediaBudget = SessionMedia.budget(documents)
     const getSession = Effect.fn("SessionRunner.getSession")(function* (sessionID: SessionSchema.ID) {
       const session = yield* store.get(sessionID)
       if (!session) return yield* Effect.die(`Session not found: ${sessionID}`)
@@ -273,7 +303,7 @@ const layer = Layer.effect(
       const loweredMessages = yield* toLLMMessages(reduction.messages, model).pipe(
         Effect.provideService(FSUtil.Service, fsys),
       )
-      const request = LLM.request({
+      let request = LLM.request({
         model,
         http: {
           headers: {
@@ -288,6 +318,10 @@ const layer = Layer.effect(
         tools: toolDefinitions,
         toolChoice: isLastStep ? "none" : undefined,
       })
+      // Media gating and budgets are the last thing that happens to a request before it is sent:
+      // they are a property of this route and this model, never of the stored history. Doing them
+      // here keeps every provider on the same rules and keeps the history untouched.
+      request = SessionMedia.bound(request, SessionMedia.selection(model), mediaBudget).request
       // Compaction is the escalation reduction cannot perform: it summarizes history durably, so it
       // only runs once the deterministic rungs have given everything they may give.
       const hasToolHistory = context.some(
@@ -338,7 +372,7 @@ const layer = Layer.effect(
       const publish = (event: LLMEvent, outputPaths: ReadonlyArray<string> = []) =>
         withPublication(publisher.publish(event, outputPaths))
       let overflowFailure: ProviderErrorEvent | undefined
-      const providerStream = llm.stream(request).pipe(
+      const providerStream = stream(request).pipe(
         Stream.runForEach((event) =>
           Effect.gen(function* () {
             if (overflowFailure || publisher.hasProviderError()) return

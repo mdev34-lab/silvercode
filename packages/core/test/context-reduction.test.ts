@@ -23,6 +23,9 @@ const windowModel = (context: number, output = 0) =>
 const user = (text: string) =>
   SessionMessage.User.make({ id: SessionMessage.ID.create(), type: "user", text, files: [], agents: [], time })
 
+const withFiles = (text: string, files: SessionMessage.User["files"]) =>
+  SessionMessage.User.make({ id: SessionMessage.ID.create(), type: "user", text, files, agents: [], time })
+
 const assistant = (content: SessionMessage.AssistantContent[]) =>
   SessionMessage.Assistant.make({
     id: SessionMessage.ID.create(),
@@ -436,5 +439,32 @@ describe("SessionContextReduction.policy", () => {
     })
     expect(result.messages).toBe(messages)
     expect(result.report.outcome).toBe("untouched")
+  })
+})
+
+describe("media-aware measurement", () => {
+  test("prices an audio attachment by payload instead of base64 length", () => {
+    // 650,000 base64 characters of audio would be ~162,500 tokens as text and
+    // is 1,000 tokens as audio. The window below is far too small for the text
+    // reading, so measuring it the old way would report `exhausted` here.
+    const payload = "A".repeat(650_000)
+    const messages = [
+      withFiles("Transcribe this.", [
+        { id: "att_audio", uri: `data:audio/wav;base64,${payload}`, mime: "audio/wav", name: "clip.wav" },
+      ]),
+    ]
+
+    const result = reduce({ messages, model: windowModel(200_000), policy: policy() })
+
+    expect(result.report.outcome).toBe("untouched")
+    expect(result.report.tokens).toBeLessThan(2_000)
+  })
+
+  test("still reports pressure for a genuinely oversized text prompt", () => {
+    const messages = [withFiles("Transcribe this.", [{ id: "att", uri: "https://example.test/a.wav", mime: "audio/wav" }]), user(big("x"))]
+
+    const result = reduce({ messages, model: windowModel(1_000), policy: policy() })
+
+    expect(result.report.outcome).not.toBe("untouched")
   })
 })
