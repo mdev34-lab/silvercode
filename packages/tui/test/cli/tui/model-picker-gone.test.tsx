@@ -32,7 +32,7 @@ import { FrecencyProvider } from "../../../src/prompt/frecency"
 import { PromptHistoryProvider } from "../../../src/prompt/history"
 import { PromptStashProvider } from "../../../src/prompt/stash"
 import { DialogProvider, useDialog } from "../../../src/ui/dialog"
-import { Toast, ToastProvider } from "../../../src/ui/toast"
+import { ToastProvider, useToast } from "../../../src/ui/toast"
 
 type Setup = Awaited<ReturnType<typeof testRender>>
 
@@ -109,6 +109,7 @@ type Harness = {
   app: Setup
   dialog: ReturnType<typeof useDialog>
   local: ReturnType<typeof useLocal>
+  toast: ReturnType<typeof useToast>
   events: ReturnType<typeof createEventSource>
   destroyRenderer: () => void
 }
@@ -128,7 +129,7 @@ async function mountModelDialog(input: {
   }
   const { events, fetch } = createHarnessFetch(input.payload)
   const config = createTuiResolvedConfig({})
-  let captured: Pick<Harness, "dialog" | "local"> | undefined
+  let captured: Pick<Harness, "dialog" | "local" | "toast"> | undefined
   let done!: () => void
   const ready = new Promise<void>((resolve) => {
     done = resolve
@@ -137,8 +138,9 @@ async function mountModelDialog(input: {
   function Capture() {
     const dialog = useDialog()
     const local = useLocal()
+    const toast = useToast()
     onMount(() => {
-      captured = { dialog, local }
+      captured = { dialog, local, toast }
       done()
     })
     return null
@@ -216,6 +218,7 @@ async function mountModelDialog(input: {
     app,
     dialog: captured.dialog,
     local: captured.local,
+    toast: captured.toast,
     events,
     destroyRenderer() {
       app.renderer.destroy()
@@ -225,9 +228,20 @@ async function mountModelDialog(input: {
 
 async function openPicker(harness: Harness, marker: string) {
   harness.dialog.replace(() => <DialogModel />)
+  await waitFor(harness.app, () => {
+    const text: string = harness.app.captureCharFrame()
+    return text.includes("All models") && text.includes("Pinned") ? text : undefined
+  })
+  // A pin whose model left the listing is a saved-only row: it stays in the
+  // Pinned tab next to the pins the provider still lists.
+  if (marker === "Gone" || marker === "Unavailable") {
+    harness.app.mockInput.pressKey("TAB")
+    harness.app.mockInput.pressKey("TAB")
+    harness.app.mockInput.pressKey("ARROW_RIGHT")
+  }
   return waitFor(harness.app, () => {
     const text: string = harness.app.captureCharFrame()
-    return text.includes("Pinned") && text.includes(marker) ? text : undefined
+    return text.includes(marker) ? text : undefined
   })
 }
 
@@ -290,11 +304,11 @@ describe("model picker pinned models missing from the provider listing", () => {
         return frame.includes("Pinned") && row ? row : undefined
       })
     try {
-      await openPicker(harness, "● unavailable")
-      expect(await getRow("● unavailable")).toContain("Pollinations")
+      await openPicker(harness, "Unavailable")
+      expect(await getRow("Unavailable")).toContain("Pollinations")
       payload.current = providersPayload({ withLong: false, omitProvider: true })
       refreshListing(harness)
-      expect(await getRow("● gone")).toContain("Pollinations")
+      expect(await getRow("Gone")).toContain("Pollinations")
       payload.current = providersPayload({ withLong: true })
       refreshListing(harness)
       expect(await getRow("● unknown")).toContain(LONG_NAME)
@@ -353,7 +367,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       const gone = rowOf(frame, "Starlight")
       expect(gone).toContain("Starlight Cascade 70B Chat")
       expect(gone).toContain("Pollinations")
-      expect(gone.trimEnd()).toMatch(/● gone$/)
+      expect(gone.trimEnd()).toMatch(/Gone$/)
     } finally {
       second.destroyRenderer()
       await tmp[Symbol.asyncDispose]()
@@ -380,7 +394,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       const gone = rowOf(frame, "Starlight")
       expect(gone.indexOf("Starlight")).toBe(normal.indexOf(SHORT_NAME))
       expect(gone).toContain("Pollinations")
-      expect(gone.trimEnd()).toMatch(/● gone$/)
+      expect(gone.trimEnd()).toMatch(/Gone$/)
     } finally {
       harness.destroyRenderer()
       await tmp[Symbol.asyncDispose]()
@@ -414,20 +428,30 @@ describe("model picker pinned models missing from the provider listing", () => {
         return undefined
       }
       const selectedFg = await fgOf(SHORT_NAME)
-      harness.app.mockInput.pressKey("ARROW_DOWN")
-      for (let attempt = 0; attempt < 400; attempt++) {
+      const goneSelected = async () => {
         const fg = await fgOf("Starlight")
-        if (
+        return (
           fg !== undefined &&
           selectedFg !== undefined &&
           fg.r === selectedFg.r &&
           fg.g === selectedFg.g &&
           fg.b === selectedFg.b
         )
-          break
-        if (attempt === 399) throw new Error("gone row never became the selected row")
-        await harness.app.renderOnce()
-        await Bun.sleep(5)
+      }
+      const waitSelected = async () => {
+        for (let attempt = 0; attempt < 200; attempt++) {
+          if (await goneSelected()) return true
+          await harness.app.renderOnce()
+          await Bun.sleep(5)
+        }
+        return false
+      }
+      // Either row can be first depending on how the pins sort, so walk to
+      // the gone row from whichever neighbour the selection starts on.
+      harness.app.mockInput.pressKey("ARROW_DOWN")
+      if (!(await waitSelected())) {
+        harness.app.mockInput.pressKey("ARROW_UP")
+        if (!(await waitSelected())) throw new Error("gone row never became the selected row")
       }
       harness.app.mockInput.pressKey("f", { ctrl: true })
       const frame = await waitFor(harness.app, () => {
@@ -465,7 +489,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       const gone = rowOf(frame, "Starlight")
       expect(gone).toContain("Starlight Cascade 70B Chat")
       expect(gone).toContain("Pollinations")
-      expect(gone.trimEnd()).toMatch(/● gone$/)
+      expect(gone.trimEnd()).toMatch(/Gone$/)
       // The pin itself is preserved.
       expect(harness.local.model.favorite().some((item) => item.modelID === LONG_ID)).toBe(true)
       // The still-listed pinned model behaves normally.
@@ -492,7 +516,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       const frame = await openPicker(harness, "gone")
       const gone = rowOf(frame, LONG_ID.slice(0, 20))
       expect(gone).toContain("Pollinations")
-      expect(gone.trimEnd()).toMatch(/● gone$/)
+      expect(gone.trimEnd()).toMatch(/Gone$/)
     } finally {
       harness.destroyRenderer()
       await tmp[Symbol.asyncDispose]()
@@ -510,7 +534,7 @@ describe("model picker pinned models missing from the provider listing", () => {
     })
     try {
       const gone = await openPicker(harness, "gone")
-      expect(rowOf(gone, "Starlight").trimEnd()).toMatch(/● gone$/)
+      expect(rowOf(gone, "Starlight").trimEnd()).toMatch(/Gone$/)
       // The provider lists the model again: the status recovers on its own.
       payload.current = providersPayload({ withLong: true })
       refreshListing(harness)
@@ -519,7 +543,7 @@ describe("model picker pinned models missing from the provider listing", () => {
         const line = text.split("\n").find((line) => line.includes("Starlight"))
         return line && /● unknown$/.test(line.trimEnd()) ? text : undefined
       })
-      expect(rowOf(frame, "Starlight").trimEnd()).not.toContain("gone")
+      expect(rowOf(frame, "Starlight").trimEnd()).not.toContain("Gone")
       // Recovery did not drop or duplicate the pin.
       expect(harness.local.model.favorite().filter((item) => item.modelID === LONG_ID)).toHaveLength(1)
     } finally {
@@ -569,7 +593,7 @@ describe("model picker pinned models missing from the provider listing", () => {
     })
     try {
       const frame = await openPicker(first, "gone")
-      expect(rowOf(frame, "Starlight").trimEnd()).toMatch(/● gone$/)
+      expect(rowOf(frame, "Starlight").trimEnd()).toMatch(/Gone$/)
     } finally {
       first.destroyRenderer()
     }
@@ -578,12 +602,12 @@ describe("model picker pinned models missing from the provider listing", () => {
     const second = await mountModelDialog({ width: 72, tmp, payload })
     try {
       const frame = await openPicker(second, "gone")
-      expect(rowOf(frame, "Starlight").trimEnd()).toMatch(/● gone$/)
+      expect(rowOf(frame, "Starlight").trimEnd()).toMatch(/Gone$/)
       // A refresh while the model is still unlisted changes nothing.
       refreshListing(second)
       const refreshed = await waitFor(second.app, () => {
         const text: string = second.app.captureCharFrame()
-        return text.includes("Starlight") && text.includes("● gone") ? text : undefined
+        return text.includes("Starlight") && text.includes("Gone") ? text : undefined
       })
       expect(rowCount(refreshed, "Starlight")).toBe(1)
       expect(second.local.model.favorite().filter((item) => item.modelID === LONG_ID)).toHaveLength(1)
@@ -607,7 +631,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       for (const withLong of [false, true, false]) {
         payload.current = providersPayload({ withLong })
         refreshListing(harness)
-        const marker = withLong ? "● unknown" : "● gone"
+        const marker = withLong ? "● unknown" : "Gone"
         const frame = await waitFor(harness.app, () => {
           const text: string = harness.app.captureCharFrame()
           const line = text.split("\n").find((line) => line.includes("Starlight"))
@@ -624,6 +648,32 @@ describe("model picker pinned models missing from the provider listing", () => {
       expect(entries).toHaveLength(1)
       expect(entries[0].name).toBe(LONG_NAME)
       expect(entries[0].providerName).toBe("Pollinations")
+    } finally {
+      harness.destroyRenderer()
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 30_000)
+
+  test("explains a missing pinned model instead of selecting it", async () => {
+    const tmp = await tmpdir()
+    const payload = { current: providersPayload({ withLong: false }) }
+    const harness = await mountModelDialog({
+      width: 72,
+      tmp,
+      payload,
+      seedFavorite: [{ providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" }],
+    })
+    try {
+      await openPicker(harness, "Gone")
+      const before = harness.local.model.current()
+      // The only row in the Pinned tab is the gone pin, so Enter lands on it.
+      harness.app.mockInput.pressKey("RETURN")
+      await waitUntil(() => harness.toast.currentToast !== null)
+      expect(harness.toast.currentToast?.message).toContain("is no longer listed by Pollinations")
+      // Nothing was selected, and the picker stays open so a usable row can
+      // still be picked.
+      expect(harness.local.model.current()).toEqual(before)
+      expect(harness.app.captureCharFrame()).toContain("Starlight")
     } finally {
       harness.destroyRenderer()
       await tmp[Symbol.asyncDispose]()

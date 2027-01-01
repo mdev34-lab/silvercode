@@ -84,6 +84,8 @@ silvercode serve                        # run the HTTP server
 
 Other CLI commands include `models`, `providers`, `session`, `stats`, `db`, `export`, `import`, `github`, `pr`, `mcp`, `acp`, `upgrade`, and `uninstall`. Run `silvercode --help` or a command's `--help` for the current flags.
 
+For FreeAI setup and dynamic model discovery, see [FreeAI](docs/freeai.md).
+
 ## Configuration and data
 
 Project configuration is read from `opencode.json` or `opencode.jsonc` and the project `.opencode/` directory. Global configuration and data use the existing OpenCode XDG paths, normally `~/.config/opencode` and `~/.local/share/opencode`. The install script places the binary in `~/.opencode/bin`.

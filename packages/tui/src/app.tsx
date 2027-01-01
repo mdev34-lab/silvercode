@@ -49,6 +49,7 @@ import { DialogThemeList } from "./component/dialog-theme-list"
 import { DialogHelp } from "./ui/dialog-help"
 import { DialogAgent } from "./component/dialog-agent"
 import { DialogSessionList } from "./component/dialog-session-list"
+import { DialogMemory, type MemoryLoader } from "./component/dialog-memory"
 import { DialogWorkspaceList } from "./component/dialog-workspace-list"
 import { DialogConsoleOrg } from "./component/dialog-console-org"
 import { ThemeProvider, useTheme } from "./context/theme"
@@ -153,6 +154,7 @@ export type TuiInput = {
   args: Args
   config: TuiConfig.Resolved
   onSnapshot?: () => Promise<string[]>
+  memory?: MemoryLoader
   directory?: string
   fetch?: typeof fetch
   headers?: RequestInit["headers"]
@@ -196,6 +198,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const global = yield* Global.Service
   const exit = {
     epilogue: undefined as string | undefined,
+    epilogueAtExit: undefined as string | undefined,
     reason: undefined as unknown,
     consoleLogs: "",
     intentional: false,
@@ -331,6 +334,18 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         })
       })
       const pluginRuntime = createPluginRuntime()
+      const requestExit = (reason?: unknown, preserveEpilogue = false) => {
+        if (renderer.isDestroyed) return
+        if (reason === undefined) {
+          exit.intentional = true
+          // Session cleanup clears the live epilogue during renderer teardown.
+          if (preserveEpilogue) exit.epilogueAtExit = exit.epilogue
+        }
+        exit.reason = reason
+        void destroyRenderer(renderer)
+      }
+
+      const exitFromCommand = () => requestExit(undefined, true)
 
       yield* Effect.tryPromise(async () => {
         // Prewarm palette before ThemeProvider mounts so `system` theme avoids a first-paint fallback flash.
@@ -340,14 +355,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
 
         await render(() => {
           return (
-            <ExitProvider
-              exit={(reason) => {
-                if (renderer.isDestroyed) return
-                if (reason === undefined) exit.intentional = true
-                exit.reason = reason
-                void destroyRenderer(renderer)
-              }}
-            >
+            <ExitProvider exit={requestExit}>
               <EpilogueProvider set={(value) => (exit.epilogue = value)}>
                 <ErrorBoundary fallback={(error, reset) => <ErrorComponent error={error} reset={reset} mode={mode} />}>
                   <TuiPathsProvider
@@ -415,7 +423,9 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                                     <LocationProvider>
                                                                       <App
                                                                         onSnapshot={input.onSnapshot}
+                                                                        memory={input.memory}
                                                                         pluginHost={input.pluginHost}
+                                                                        onCommandExit={exitFromCommand}
                                                                       />
                                                                     </LocationProvider>
                                                                   </EditorContextProvider>
@@ -450,7 +460,12 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         }, renderer)
       })
       yield* Deferred.await(shutdown)
-      return { epilogue: exit.epilogue, reason: exit.reason, consoleLogs: exit.consoleLogs }
+      return {
+        epilogue: exit.epilogue,
+        epilogueAtExit: exit.epilogueAtExit,
+        reason: exit.reason,
+        consoleLogs: exit.consoleLogs,
+      }
     }),
   )
   yield* Effect.sync(() => {
@@ -460,11 +475,19 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       if (typeof process.exitCode !== "number" || process.exitCode === 0) process.exitCode = 1
     }
     if (result.consoleLogs) process.stderr.write("Renderer console cache:\n" + result.consoleLogs + "\n")
-    if (result.epilogue) process.stdout.write(result.epilogue + "\n")
+    // The CLI can set a signal exit code while scoped plugin disposal is still pending.
+    const clean = result.reason === undefined && (process.exitCode === undefined || process.exitCode === 0)
+    const epilogue = (clean ? result.epilogueAtExit : undefined) ?? result.epilogue
+    if (epilogue) process.stdout.write(epilogue + "\n")
   })
 })
 
-function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPluginHost }) {
+function App(props: {
+  onSnapshot?: () => Promise<string[]>
+  memory?: MemoryLoader
+  pluginHost: TuiPluginHost
+  onCommandExit: () => void
+}) {
   const startup = useTuiStartup()
   const tuiConfig = useTuiConfig()
   const route = useRoute()
@@ -697,6 +720,25 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         slashAliases: ["resume", "continue"],
         run: () => {
           dialog.replace(() => <DialogSessionList />)
+        },
+      },
+      {
+        name: "memory.list",
+        title: "Inspect local memory",
+        category: "Session",
+        slashName: "memory",
+        hidden: !props.memory,
+        run: () => {
+          if (!props.memory) return
+          const current = route.data.type === "session" ? sync.session.get(route.data.sessionID) : undefined
+          const projectID = current?.projectID ?? project.project()
+          const directory = current?.directory ?? project.instance.directory()
+          if (!projectID || !directory) {
+            toast.show({ variant: "warning", message: "Wait for the project to finish loading before opening memory." })
+            return
+          }
+          const load = props.memory
+          dialog.replace(() => <DialogMemory load={load} target={{ project: projectID, directory }} />)
         },
       },
       {
@@ -999,7 +1041,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         title: "Exit the app",
         slashName: "exit",
         slashAliases: ["quit", "q"],
-        run: () => exit(),
+        run: props.onCommandExit,
         category: "System",
       },
       {
@@ -1162,6 +1204,9 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     bindings: tuiConfig.keybinds.gather("app_exit", ["app.exit"]),
   }))
 
+  // "?" is a printable key, so it only opens help when the prompt cannot take
+  // it: unfocused, or focused and still empty. Typing a question mark mid-prompt
+  // keeps going to the textarea.
   event.on("tui.command.execute", (evt, { workspace }) => {
     if (workspace !== project.workspace.current()) return
     keymap.dispatchCommand(evt.properties.command)

@@ -371,3 +371,75 @@ describe("AssistantMessageError rendering and truncation", () => {
     }
   })
 })
+
+describe("run footers (#972)", () => {
+  // Every turn carries a parts entry, empty included: a missing entry means the
+  // transcript has not loaded that turn, and the collapse refuses to guess.
+  function seedTurns(sync: Sync, rows: { message: Message; parts: Part[] }[]) {
+    sync.set("message", SESSION, rows.map((row) => row.message))
+    for (const row of rows) sync.set("part", row.message.id, row.parts)
+  }
+
+  const aborted = () => ({ name: "MessageAbortedError", data: { message: "The operation was aborted." } })
+  const rateLimited = () => ({
+    name: "APIError",
+    data: { message: "429 Too Many Requests: rate limited by provider. Retry in 8s.", isRetryable: true },
+  })
+
+  test("three aborted turns render one interrupted x3 footer, without durations", async () => {
+    const { app, sync } = await mountSession()
+    try {
+      seedTurns(
+        sync,
+        ["a1", "a2", "a3"].map((id) => ({ message: assistant(id, aborted()), parts: [] as Part[] })),
+      )
+      await app.waitForFrame((frame: string) => frame.includes("interrupted x3"))
+      const frame = await frameOf(app)
+      // One footer for the run, not one per turn.
+      expect(frame.match(/interrupted/g)?.length).toBe(1)
+      expect(frame).toContain("Work")
+      expect(frame).not.toContain("interrupted x1")
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  test("errored turns render one error block whose count sits at the block's right edge", async () => {
+    const { app, sync } = await mountSession()
+    try {
+      seedTurns(
+        sync,
+        ["a1", "a2"].map((id) => ({ message: assistant(id, rateLimited()), parts: [] as Part[] })),
+      )
+      await app.waitForFrame((frame: string) => frame.includes("429 Too Many Requests"))
+      const frame = await frameOf(app)
+      // The block renders once for the run, and the ticker carries no count.
+      expect(frame.match(/429 Too Many Requests/g)?.length).toBe(1)
+      expect(frame).toContain("· error")
+      expect(frame).not.toContain("error x2")
+      expect(frame).toContain("· x2")
+      const blockRow = frame.split("\n").find((line) => line.includes("· x2")) ?? ""
+      expect(blockRow.trimEnd().endsWith("· x2")).toBe(true)
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  test("a completed turn with text keeps its own footer", async () => {
+    const { app, sync } = await mountSession()
+    try {
+      const text = (id: string): TextPart => ({ id, sessionID: SESSION, messageID: "a1", type: "text", text: "Checking how the picker builds its list." }) as TextPart
+      seedTurns(sync, [
+        { message: assistant("a1"), parts: [text("t1")] },
+        { message: assistant("a2", aborted()), parts: [] as Part[] },
+        { message: assistant("a3", aborted()), parts: [] as Part[] },
+      ])
+      await app.waitForFrame((frame: string) => frame.includes("interrupted x2"))
+      const frame = await frameOf(app)
+      expect(frame).toContain("Checking how the picker builds its list.")
+      expect(frame).toContain("interrupted x2")
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+})

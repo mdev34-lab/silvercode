@@ -11,7 +11,7 @@ import { useClipboard } from "../context/clipboard"
 
 export function Dialog(
   props: ParentProps<{
-    size?: "medium" | "large" | "xlarge"
+    size?: "medium" | "large" | "xlarge" | "terminal-picker"
     onClose: () => void
   }>,
 ) {
@@ -22,7 +22,7 @@ export function Dialog(
   let dismiss = false
   const width = () => {
     if (props.size === "xlarge") return 116
-    if (props.size === "large") return 88
+    if (props.size === "large" || props.size === "terminal-picker") return 88
     return 60
   }
 
@@ -43,7 +43,11 @@ export function Dialog(
       alignItems="center"
       position="absolute"
       zIndex={3000}
-      paddingTop={dimensions().height / 4}
+      paddingTop={
+        props.size === "terminal-picker"
+          ? Math.max(0, Math.floor((dimensions().height - 18) / 2))
+          : dimensions().height / 4
+      }
       left={0}
       top={0}
       backgroundColor={RGBA.fromInts(0, 0, 0, 150)}
@@ -57,9 +61,9 @@ export function Dialog(
           e.stopPropagation()
         }}
         width={width()}
-        maxWidth={dimensions().width - 2}
+        maxWidth={Math.max(1, dimensions().width - (props.size === "terminal-picker" ? 0 : 2))}
         backgroundColor={theme.backgroundPanel}
-        paddingTop={1}
+        paddingTop={props.size === "terminal-picker" ? 0 : 1}
       >
         {props.children}
       </box>
@@ -73,7 +77,7 @@ function init() {
       element: JSX.Element
       onClose?: () => void
     }[],
-    size: "medium" as "medium" | "large" | "xlarge",
+    size: "medium" as "medium" | "large" | "xlarge" | "terminal-picker",
   })
 
   const renderer = useRenderer()
@@ -85,6 +89,7 @@ function init() {
     onCleanup(popMode)
   })
 
+  let customEscape: (() => boolean) | undefined
   let focus: Renderable | null
   // One pending refocus at a time: rapid open/close used to stack untracked
   // timers that could focus a destroyed renderable or walk a destroyed
@@ -121,6 +126,7 @@ function init() {
         desc: "Close dialog",
         group: "Dialog",
         cmd: () => {
+          if (customEscape?.()) return
           if (renderer.getSelection()) {
             renderer.clearSelection()
           }
@@ -149,6 +155,7 @@ function init() {
 
   return {
     clear() {
+      customEscape = undefined
       for (const item of store.stack) {
         if (item.onClose) item.onClose()
       }
@@ -159,6 +166,7 @@ function init() {
       refocus()
     },
     replace(input: any, onClose?: () => void) {
+      customEscape = undefined
       if (store.stack.length === 0) {
         focus = renderer.currentFocusedRenderable
         focus?.blur()
@@ -174,13 +182,19 @@ function init() {
         },
       ])
     },
+    interceptEscape(handler: () => boolean) {
+      customEscape = handler
+      return () => {
+        if (customEscape === handler) customEscape = undefined
+      }
+    },
     get stack() {
       return store.stack
     },
     get size() {
       return store.size
     },
-    setSize(size: "medium" | "large" | "xlarge") {
+    setSize(size: "medium" | "large" | "xlarge" | "terminal-picker") {
       setStore("size", size)
     },
   }

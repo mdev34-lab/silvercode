@@ -3,12 +3,15 @@ import { Tool } from "@opencode-ai/core/tool/tool"
 import { AgentV2 } from "@opencode-ai/core/agent"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Location } from "@opencode-ai/core/location"
+import { BuiltInTools } from "@opencode-ai/core/tool/builtins"
 import { ApplicationTools } from "@opencode-ai/core/tool/application-tools"
 import { SessionV2 } from "@opencode-ai/core/session"
 import { SessionMessage } from "@opencode-ai/core/session/message"
 import { ToolOutputStore } from "@opencode-ai/core/tool-output-store"
 import { ToolRegistry } from "@opencode-ai/core/tool/registry"
 import { executeTool, settleTool, toolDefinitions } from "./lib/tool"
+import { tempLocationLayer } from "./fixture/location"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Option, Schema, SchemaGetter, SchemaIssue, Scope } from "effect"
 import { testEffect } from "./lib/effect"
 
@@ -36,6 +39,9 @@ const integrated = testEffect(
     [ToolOutputStore.node, outputStore],
   ]),
 )
+const builtins = testEffect(
+  AppNodeBuilder.build(LayerNode.group([ToolRegistry.node, BuiltInTools.node]), [[Location.node, tempLocationLayer]]),
+)
 const identity = {
   agent: AgentV2.ID.make("work"),
   assistantMessageID: SessionMessage.ID.make("msg_registry"),
@@ -59,6 +65,16 @@ const make = (permission?: string) => {
 }
 
 describe("ToolRegistry", () => {
+  builtins.live("V2 built-in tool catalog does not expose V1 memory tools", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const names = (yield* toolDefinitions(registry)).map((tool) => tool.name)
+      expect(names).toContain("read")
+      expect(names).toContain("write")
+      expect(names.filter((name) => name.startsWith("memory_"))).toEqual([])
+    }),
+  )
+
   it.effect("filters disabled tools with edit aliases and ordered wildcard precedence", () =>
     Effect.gen(function* () {
       const service = yield* ToolRegistry.Service

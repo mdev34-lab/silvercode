@@ -482,7 +482,7 @@ function mountReadLoaded(size: keyof typeof SIZES, insideBlock: boolean) {
   })
 }
 
-function mountQuestions(size: keyof typeof SIZES, insideBlock: boolean) {
+function mountQuestions(size: keyof typeof SIZES, withFollowingWork: boolean) {
   const session = sessionInfo(SESSION, { title: "Fix the App class" })
   const user = userMessage("msg_00_user", SESSION)
   const work = assistantMessage("msg_01_work", SESSION, { time: { created: at(1), completed: at(6) } })
@@ -495,9 +495,13 @@ function mountQuestions(size: keyof typeof SIZES, insideBlock: boolean) {
     at(1),
     at(2),
   )
-  const parts: Part[] = insideBlock
-    ? [question, toolPart("prt_read", work.id, "read", { filePath: "src/app.py" }, {}, at(2), at(3))]
-    : [question]
+  const parts: Part[] = [question]
+  if (withFollowingWork) {
+    parts.push(
+      toolPart("prt_read", work.id, "read", { filePath: "src/app.py" }, {}, at(2), at(3)),
+      toolPart("prt_read_2", work.id, "read", { filePath: "src/widget.py" }, {}, at(3), at(4)),
+    )
+  }
   const messages: NonNullable<MountOptions["messages"]> = {
     [SESSION]: [
       { info: user, parts: [textPart("prt_user", user, "Fix the App class")] },
@@ -508,7 +512,6 @@ function mountQuestions(size: keyof typeof SIZES, insideBlock: boolean) {
     ...SIZES[size],
     sessions: [session],
     messages,
-    kv: insideBlock ? { activity_groups_expanded: true } : {},
   })
 }
 
@@ -1124,28 +1127,26 @@ describe("activity block spacing", () => {
     })
   })
 
-  // An answered question panel stacks its groups with a blank row at transcript
-  // level. Inside a block that row would be a blank row inside the block, so
-  // the groups follow each other directly.
+  // The native Questions panel keeps its transcript spacing even when
+  // neighboring work is collapsed. Only ordinary calls count in that block.
   for (const size of ["normal", "narrow"] as const) {
-    test(`${size}: question groups have no decorative blank row inside a block`, async () => {
+    test(`${size}: Questions keep transcript spacing next to collapsed work`, async () => {
       const { app } = await mountQuestions(size, true)
       await settle(app)
-      const frame = await settledFrame(app, QUESTION_LIST[1]!)
+      const work = "+ Explored 2 files"
+      const frame = await settledFrame(app, work)
       await capture(app, `activity-padding-questions-${size}`)
 
-      expectOneBlankRowBetween(frame, "− Worked for", "− Worked for", "# Questions")
-      const rows = rowsOf(frame, "− Worked for")
-      const first = rowOf(rows, QUESTION_LIST[0]!)
-      const answer = rowOf(rows, "src/app.py")
-      const second = rowOf(rows, QUESTION_LIST[1]!)
-      expect(answer).toBeGreaterThan(first)
-      expect(second).toBeGreaterThan(answer)
-      // Question, its answer, then the next question: no row in between.
-      expect({ rows: rows.slice(answer + 1, second) }).toEqual({ rows: [] })
-      // The panel and its first group start on the shared detail column.
-      expect(columnOf(frame, "# Questions")).toBe(columnOf(frame, "− Worked for") + 2)
-      expect(columnOf(frame, QUESTION_LIST[0]!)).toBe(columnOf(frame, "− Worked for") + 2)
+      const anchor = "# Questions"
+      const rows = rowsOf(frame, anchor)
+      expect(rowOf(rows, anchor)).toBeLessThan(rowOf(rows, QUESTION_LIST[0]!))
+      expectNoBlankRowBetween(frame, anchor, QUESTION_LIST[0]!, "src/app.py")
+      expectOneBlankRowBetween(frame, anchor, "src/app.py", QUESTION_LIST[1]!)
+      expectNoBlankRowBetween(frame, anchor, QUESTION_LIST[1]!, "Yes, keep it False")
+      expect(rowOf(rows, "Yes, keep it False")).toBeLessThan(rowOf(rows, work))
+      expect(columnOf(frame, anchor)).toBe(columnOf(frame, QUESTION_LIST[0]!))
+      expect(frame).not.toContain("1 tool call")
+      expect(frame).not.toContain(`Read src${path.sep}widget.py`)
       // Text and colours are untouched: muted question, full-text answer.
       expect(await colorOf(app, QUESTION_LIST[0]!)).toEqual({
         fg: [128, 128, 128, 255],
@@ -1160,8 +1161,7 @@ describe("activity block spacing", () => {
     })
   }
 
-  // The control: outside a block the answered panel keeps its blank row between
-  // groups, so the compaction is activity-only.
+  // The same Questions panel keeps this spacing with no work alongside it.
   test("normal: a standalone question panel keeps its group blank row", async () => {
     const { app } = await mountQuestions("normal", false)
     await settle(app)

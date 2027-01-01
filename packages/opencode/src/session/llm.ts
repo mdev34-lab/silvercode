@@ -6,7 +6,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { Context, Effect, Layer } from "effect"
 import * as Stream from "effect/Stream"
-import { streamText, wrapLanguageModel, type ModelMessage, type Tool } from "ai"
+import { streamText, wrapLanguageModel, NoSuchToolError, type ModelMessage, type Tool } from "ai"
 import type { LLMEvent } from "@opencode-ai/llm"
 import { LLMClient } from "@opencode-ai/llm/route"
 import type { LLMClientService } from "@opencode-ai/llm/route"
@@ -35,6 +35,10 @@ import { ReasoningWatchdog } from "./llm/reasoning-watchdog"
 import { RepetitionGuard } from "./llm/repetition-guard"
 import { SystemPrompt } from "./system"
 import { ToolCatalog } from "@/tool/catalog"
+import { deferredRepair } from "./llm/deferred-repair"
+import { FreeModeRuntime } from "@/provider/free-mode-runtime"
+import { FreeMode } from "@/provider/free-mode"
+import { Database } from "@opencode-ai/core/database/database"
 
 // A truncated `write` call is recoverable in a narrow, honest sense: the file path
 // is usually emitted before the (large) content body, so a prefix of the arguments
@@ -282,8 +286,12 @@ export type StreamInput = {
   messages: ModelMessage[]
   small?: boolean
   tools: Record<string, Tool>
+  // Tool names that exist in `tools` but stay out of the request's advertised list until
+  // the model discovers them (see SessionTools.resolve).
+  deferredTools?: readonly string[]
   retries?: number
   toolChoice?: "auto" | "required" | "none"
+  onRoute?: (model: Provider.Model) => Effect.Effect<void>
 }
 
 export type StreamRequest = StreamInput & {
@@ -310,6 +318,7 @@ const live: Layer.Layer<
   | LLMClientService
   | RuntimeFlags.Service
   | ToolCatalog.Service
+  | Database.Service
 > = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -322,8 +331,22 @@ const live: Layer.Layer<
     const llmClient = yield* LLMClient.Service
     const flags = yield* RuntimeFlags.Service
     const catalog = yield* ToolCatalog.Service
+    const database = yield* Database.Service
 
-    const run = Effect.fn("LLM.run")(function* (input: StreamRequest) {
+    const run = Effect.fn("LLM.run")(function* (request: StreamRequest, cancel: () => void) {
+      const mode = yield* FreeModeRuntime.settings
+      const free = mode.enabled
+        ? yield* FreeModeRuntime.select(mode.pins, request.model).pipe(
+            Effect.provideService(Database.Service, database),
+            Effect.provideService(Provider.Service, provider),
+            Effect.provideService(Auth.Service, auth),
+            Effect.provideService(Config.Service, config),
+          )
+        : undefined
+      if (!mode.enabled && !(yield* FreeModeRuntime.manualLease(cancel)))
+        return yield* Effect.fail(new FreeMode.NoRouteError())
+      const input = free ? { ...request, model: free.model } : request
+      if (input.onRoute) yield* input.onRoute(input.model)
       yield* Effect.logInfo("stream", {
         providerID: input.model.providerID,
         modelID: input.model.id,
@@ -335,9 +358,9 @@ const live: Layer.Layer<
 
       const [language, cfg, item, info] = yield* Effect.all(
         [
-          provider.getLanguage(input.model),
+          free ? Effect.succeed(free.language) : provider.getLanguage(input.model),
           config.get(),
-          provider.getProvider(input.model.providerID),
+          free ? Effect.succeed(free.provider) : provider.getProvider(input.model.providerID),
           auth.get(input.model.providerID),
         ],
         { concurrency: "unbounded" },
@@ -358,6 +381,13 @@ const live: Layer.Layer<
           format: input.user.format?.type,
         }),
       })
+      // Deferred tools are callable but unadvertised: keep them out of the request's tool
+      // list (and its context accounting) while `prepared.tools` can still execute them.
+      const deferred = new Set(input.deferredTools ?? [])
+      const advertised =
+        deferred.size === 0
+          ? prepared.tools
+          : Object.fromEntries(Object.entries(prepared.tools).filter(([name]) => !deferred.has(name)))
       const summarizedReasoning = ReasoningWatchdog.hasSummary(prepared.params.options, input.model)
       // Hard application-level cap for a single generation stream. The
       // provider request already carries maxOutputTokens, but a pathological
@@ -381,6 +411,10 @@ const live: Layer.Layer<
       // from the workflow service are executed via opencode's tool system
       // and results sent back over the WebSocket.
       const bridge = yield* EffectBridge.make()
+      const confirmMode = Effect.gen(function* () {
+        const current = yield* FreeModeRuntime.settings
+        if (current.enabled && !free) return yield* Effect.fail(new FreeMode.NoRouteError())
+      })
       if (language instanceof GitLabWorkflowLanguageModel) {
         const workflowModel = language as GitLabWorkflowLanguageModel & {
           sessionID?: string
@@ -494,14 +528,16 @@ const live: Layer.Layer<
 
       // Runtime seam: native is an opt-in adapter over @opencode-ai/llm. It
       // either returns a ready LLMEvent stream or a concrete fallback reason.
-      if (flags.experimentalNativeLlm) {
+      if (flags.experimentalNativeLlm && !free) {
         const native = LLMNativeRuntime.stream({
           model: input.model,
           provider: item,
           auth: info,
           llmClient,
           messages: prepared.messages,
-          tools: prepared.tools,
+          // The native adapter advertises whatever it is handed, so deferred tools stay out
+          // of its list exactly as they stay out of the AI SDK request.
+          tools: advertised,
           toolChoice: input.toolChoice,
           temperature: prepared.params.temperature,
           topP: prepared.params.topP,
@@ -519,7 +555,7 @@ const live: Layer.Layer<
           })
           return {
             type: "native" as const,
-            stream: native.stream,
+            stream: Stream.unwrap(Effect.as(confirmMode, native.stream)),
             executableTools: new Set(
               Object.entries(prepared.tools)
                 .filter(([, tool]) => tool.execute)
@@ -588,20 +624,54 @@ const live: Layer.Layer<
                 toolName: lower,
               }
             }
-            // A deferred tool called by its exact name: the tool exists but was never loaded,
-            // so the model has no way to know it is available. Discover it for this session
-            // and tell the model to retry — it is in the very next request. Any catalog
-            // failure falls through to the generic repair, so this can never make a call
-            // worse than it was.
+            // A deferred tool called by its exact name: it is built and callable in this
+            // request but was never advertised, so the model had no way to know it exists.
+            // Discover it for this session so later requests list it, and run the call now
+            // rather than bouncing the model back with a retry instruction.
+            if (
+              NoSuchToolError.isInstance(failed.error) &&
+              deferred.has(failed.toolCall.toolName) &&
+              prepared.tools[failed.toolCall.toolName]
+            ) {
+              await bridge.promise(catalog.discover(input.sessionID, [failed.toolCall.toolName])).catch(() => undefined)
+              return failed.toolCall
+            }
+            // A deferred tool the request could not carry (permission-filtered out): discover
+            // it for this session and tell the model to retry — it is in the very next
+            // request. Any catalog failure falls through to the generic repair, so this can
+            // never make a call worse than it was.
             if (!prepared.tools[failed.toolCall.toolName]) {
-              const entry = await bridge.promise(catalog.get(failed.toolCall.toolName)).catch(() => undefined)
-              if (entry?.deferred) {
-                await bridge.promise(catalog.discover(input.sessionID, [entry.id])).catch(() => undefined)
+              const entry = await bridge
+                .promise(catalog.get(failed.toolCall.toolName, input.sessionID))
+                .catch(() => undefined)
+              // A denied tool stays out of the request, so nothing here should unlock it:
+              // discovering it would only put it back in front of a model that cannot use it.
+              const denied = Permission.disabled(
+                [failed.toolCall.toolName],
+                Permission.merge(input.agent.permission ?? [], input.permission ?? []),
+              ).has(failed.toolCall.toolName)
+              const decision = deferredRepair({
+                name: failed.toolCall.toolName,
+                deferred: entry?.deferred === true,
+                denied,
+                disabled: input.user.tools?.[failed.toolCall.toolName] === false,
+              })
+              // A tool the user disabled for this conversation is not discoverable: the
+              // next request drops it again, so asking for a retry would loop the model.
+              if (decision?.kind === "refuse") {
+                return {
+                  ...failed.toolCall,
+                  input: JSON.stringify({ tool: failed.toolCall.toolName, error: decision.message }),
+                  toolName: "invalid",
+                }
+              }
+              if (decision?.kind === "discover") {
+                await bridge.promise(catalog.discover(input.sessionID, [entry!.id])).catch(() => undefined)
                 return {
                   ...failed.toolCall,
                   input: JSON.stringify({
                     tool: failed.toolCall.toolName,
-                    error: `${entry.id} exists and has been loaded — call it again`,
+                    error: `${entry!.id} exists and has been loaded — call it again`,
                   }),
                   toolName: "invalid",
                 }
@@ -631,19 +701,24 @@ const live: Layer.Layer<
             input.small,
             input.sessionID,
           ),
-          activeTools: Object.keys(prepared.tools).filter((x) => x !== "invalid"),
+          activeTools: Object.keys(prepared.tools).filter((x) => x !== "invalid" && !deferred.has(x)),
           tools: prepared.tools,
           toolChoice: input.toolChoice,
           maxOutputTokens: prepared.params.maxOutputTokens,
           abortSignal: input.abort,
           headers: prepared.headers,
-          maxRetries: input.retries ?? 0,
+          maxRetries: free ? 0 : (input.retries ?? 0),
           messages: prepared.messages,
           model: wrapLanguageModel({
             model: language,
             middleware: [
               {
                 specificationVersion: "v3" as const,
+                async wrapStream(args) {
+                  // The SDK may dispatch another call after a retry/tool step.
+                  if (!free) await bridge.promise(confirmMode)
+                  return args.doStream()
+                },
                 async transformParams(args) {
                   if (args.type === "stream") {
                     // @ts-expect-error
@@ -680,7 +755,7 @@ const live: Layer.Layer<
               (ctrl) => Effect.sync(() => ctrl.abort()),
             )
 
-            const result = yield* run({ ...input, abort: ctrl.signal })
+            const result = yield* run({ ...input, abort: ctrl.signal }, () => ctrl.abort())
 
             // Adapter seam: both runtimes expose the same LLMEvent stream. Native
             // already returns one; AI SDK streams are converted here. Both are
@@ -732,6 +807,7 @@ export const node = LayerNode.make({
     llmClient,
     RuntimeFlags.node,
     ToolCatalog.node,
+    Database.node,
   ],
 })
 
