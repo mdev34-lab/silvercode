@@ -316,7 +316,22 @@ export const select = Effect.fn("FreeModeRuntime.select")(function* (pins: strin
   const chosen = options.find(
     (option) => (!preferred || option.route.id === preferred) && (option.route.cooldownUntil ?? 0) <= Date.now(),
   )
-  if (!chosen) return yield* Effect.fail(new FreeMode.NoRouteError())
+  if (!chosen) {
+    // Every route is cooling down after a refusal. Say when the first one returns
+    // instead of claiming no free model exists: the user can wait for that.
+    const now = Date.now()
+    const returns = options
+      .map((option) => option.route.cooldownUntil ?? 0)
+      .filter((until) => until > now)
+      .sort((left, right) => left - right)[0]
+    if (returns === undefined) return yield* Effect.fail(new FreeMode.NoRouteError())
+    const minutes = Math.max(1, Math.ceil((returns - now) / 60_000))
+    return yield* Effect.fail(
+      new FreeMode.NoRouteError(
+        `Every free model is cooling down after a provider refusal. The first one returns in about ${minutes} minute${minutes === 1 ? "" : "s"}. No inference request sent.`,
+      ),
+    )
+  }
   const { id, entry } = chosen.route
   const route = entry.route
   const baseURL =

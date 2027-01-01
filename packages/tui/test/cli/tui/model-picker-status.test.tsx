@@ -190,6 +190,8 @@ function createHarnessFetch(
 ) {
   let enabled = false
   let ready = true
+  let catalogEmpty = false
+  let hidden: string | undefined
   const events = createEventSource()
   const calls = createFetch((url, request) => {
     if (url.pathname === "/provider/free-mode") {
@@ -199,7 +201,7 @@ function createHarnessFetch(
         automatic: enabled && ready ? (chooseFreeAI ? "auto/coding:free" : "kilo-auto/free") : undefined,
         automaticProviderID: enabled && ready ? (chooseFreeAI ? "freeai" : "kilo") : undefined,
         kiloDataCollection: enabled && kiloDeny ? "deny" : undefined,
-        candidates: !enabled
+        candidates: !enabled || catalogEmpty
           ? []
           : [
               {
@@ -220,7 +222,7 @@ function createHarnessFetch(
                 pinned: false,
                 ttft: { latest: 1700, median: 1900, samples: 10 },
               },
-            ],
+            ].filter((candidate) => candidate.id !== hidden),
       })
     }
     if (url.pathname === "/provider/ttft") return json({ latest: 1200, median: 1300, samples: 12 })
@@ -252,6 +254,12 @@ function createHarnessFetch(
     cooldownCatalog: () => {
       ready = false
     },
+    emptyCatalog: () => {
+      catalogEmpty = true
+    },
+    hideCandidate: (id: string) => {
+      hidden = id
+    },
   }
 }
 
@@ -261,6 +269,8 @@ type Harness = {
   local: ReturnType<typeof useLocal>
   dispose: () => Promise<void>
   cooldownCatalog: () => void
+  emptyCatalog: () => void
+  hideCandidate: (id: string) => void
   modeMethods: () => string[]
   modeBodies: () => string[]
   probeCount: () => number
@@ -293,7 +303,7 @@ async function mountModelDialog(
       coupled: {},
     }),
   )
-  const { events, fetch, cooldownCatalog, requests } = createHarnessFetch(
+  const { events, fetch, cooldownCatalog, emptyCatalog, hideCandidate, requests } = createHarnessFetch(
     seed.probes,
     seed.includeFreeAI,
     seed.kiloDeny,
@@ -389,6 +399,8 @@ async function mountModelDialog(
     dialog: captured.dialog,
     local: captured.local,
     cooldownCatalog,
+    emptyCatalog,
+    hideCandidate,
     modeMethods: () =>
       requests.filter((request) => request.pathname === "/provider/free-mode").map((request) => request.method),
     modeBodies: () =>
@@ -862,7 +874,21 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
     await wait("Esc Close")
     expect(await captureFrame(app)).toContain("Kilo may retain or use prompts")
     await save("48x10-auto")
+    // Every route refused and is cooling down: the routes stay on screen with
+    // their Cooldown status instead of the list vanishing as if there were none.
     harness.cooldownCatalog()
+    harness.dialog.clear()
+    harness.dialog.replace(() => <DialogModel />)
+    const cooled = await waitFor(app, () => {
+      const text: string = app.captureCharFrame()
+      return text.includes("Kilo Auto Free") && text.includes("Cooldown") ? text : undefined
+    })
+    expect(cooled).toContain("Inspect Code")
+    expect(cooled).not.toContain("No free model available")
+    await save("48x10-cooldown")
+
+    // An empty catalog is the only case that earns the empty state.
+    harness.emptyCatalog()
     harness.dialog.clear()
     harness.dialog.replace(() => <DialogModel />)
     await wait("No free model available")
@@ -945,3 +971,35 @@ for (const [width, height] of [[88, 18], [64, 14], [48, 10]] as const) {
     }
   })
 }
+
+// A fresh process can land here with no refusal anywhere: the current model is a
+// free route its provider is not listing right now, while another free route is
+// ready. Nothing is cooling down, so a cooldown-only explanation does not cover
+// this screen - and the old picker showed the same "No free model available".
+test("keeps the ready free route visible when the current pin is not in the listing", async () => {
+  const harness = await mountModelDialog(72, 20)
+  try {
+    harness.hideCandidate("kilo-auto/free")
+    harness.local.model.set({ providerID: "kilo", modelID: "kilo-auto/free" }, { recent: true })
+    await harness.app.renderOnce()
+    harness.dialog.replace(() => <DialogModel />)
+    await waitFor(harness.app, () => {
+      const text: string = harness.app.captureCharFrame()
+      return text.includes("Free Mode off") ? text : undefined
+    })
+    harness.app.mockInput.pressKey("TAB")
+    harness.app.mockInput.pressKey("TAB")
+    harness.app.mockInput.pressKey("TAB")
+    harness.app.mockInput.pressKey("RETURN")
+    const frame = await waitFor(harness.app, () => {
+      const text: string = harness.app.captureCharFrame()
+      return text.includes("Free Mode on") && (text.includes("Ready") || text.includes("No free model available"))
+        ? text
+        : undefined
+    })
+    expect(frame).toContain("Ready")
+    expect(frame).not.toContain("No free model available")
+  } finally {
+    await harness.dispose()
+  }
+}, 30_000)

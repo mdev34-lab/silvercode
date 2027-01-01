@@ -60,7 +60,10 @@ export function ModelPicker(props: {
   const [selected, setSelected] = createSignal(props.current)
   const [start, setStart] = createSignal(0)
   const [stats] = createResource(view, (row) => props.stats(row).catch(() => undefined))
-  const unavailable = () => props.freeMode && !props.busy && !props.automatic
+  // "No free model available" is for a catalog with nothing in it. A route that is
+  // merely cooling down after a refusal is still a route the user can see and wait
+  // on, and hiding it makes the list look like it lost models it still has.
+  const unavailable = () => props.freeMode && !props.busy && !props.automatic && props.rows.length === 0
   const visibleRows = createMemo(() => {
     const q = query().trim()
     const rows = props.rows.filter(
