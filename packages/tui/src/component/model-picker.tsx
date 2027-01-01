@@ -364,13 +364,15 @@ export function ModelPicker(props: {
                             ? 11
                             : 9
                     const statusColor = () =>
-                      row.status === "Cooldown" || row.health === "degraded"
-                        ? theme.warning
-                        : row.health === "failing"
-                          ? theme.error
-                          : row.health === "unknown" || row.status === "Pinned"
-                            ? theme.textMuted
-                            : theme.success
+                      row.status === "Gone"
+                        ? theme.error
+                        : row.status === "Unavailable" || row.status === "Cooldown" || row.health === "degraded"
+                          ? theme.warning
+                          : row.health === "failing"
+                            ? theme.error
+                            : row.health === "unknown" || row.status === "Pinned"
+                              ? theme.textMuted
+                              : theme.success
                     return (
                       <box
                         height={1}

@@ -58,6 +58,8 @@ export function DialogModel(props: { providerID?: string }) {
               savedOnly,
               pinned: pinned.has(key),
               recent: recent.has(key),
+              missing: false,
+              discoveryFailed: false,
               releaseDate: typeof model.release_date === "string" ? model.release_date : "",
               providerID: provider.id,
               modelID: model.id,
@@ -71,9 +73,45 @@ export function DialogModel(props: { providerID?: string }) {
           right.releaseDate.localeCompare(left.releaseDate) ||
           left.title.localeCompare(right.title),
       )
+    // A pinned model missing from the latest listing stays pinned: render it
+    // from the display snapshot saved with the pin, marked gone (or
+    // unavailable when that provider's own discovery failed) instead of
+    // dropping the row. Unpinning still works: the pin action only needs the
+    // key, and the pin itself is still in the store.
+    const listed = new Set(options.map((row) => row.key))
+    const failed = new Set(sync.data.provider_discovery_failed ?? [])
+    const missing = local.model
+      .favorite()
+      .flatMap((item) => {
+        if (props.providerID && item.providerID !== props.providerID) return []
+        const key = routeKey(item.providerID, item.modelID)
+        if (listed.has(key)) return []
+        const discoveryFailed = failed.has(item.providerID)
+        return [
+          {
+            key,
+            title: item.name ?? item.modelID,
+            provider: item.providerName ?? item.providerID,
+            status: discoveryFailed ? "Unavailable" : "Gone",
+            health: undefined,
+            disabled: false,
+            free: false,
+            // Not saved-only: the user pinned this model on purpose, so it
+            // stays visible in the main list the way any pin does.
+            savedOnly: false,
+            pinned: true,
+            recent: false,
+            missing: true,
+            discoveryFailed,
+            releaseDate: "",
+            providerID: item.providerID,
+            modelID: item.modelID,
+          },
+        ]
+      })
     return [
       ...sortByStatus(
-        options.filter((row) => row.pinned),
+        [...options.filter((row) => row.pinned), ...missing],
         (row) => row.health ?? "unknown",
       ),
       ...options.filter((row) => !row.pinned),
@@ -160,6 +198,18 @@ export function DialogModel(props: { providerID?: string }) {
   function use(row: PickerRow) {
     const model = rowRef(row)
     if (!model || model.disabled) return
+    // A model the provider no longer lists cannot run new turns: say that
+    // instead of switching to a route that cannot resolve.
+    if (model.missing) {
+      toast.show({
+        message: model.discoveryFailed
+          ? `Could not refresh the model list for ${model.provider}`
+          : `${model.title} is no longer listed by ${model.provider}`,
+        variant: "warning",
+        duration: 3000,
+      })
+      return
+    }
     local.model.set({ providerID: model.providerID, modelID: model.modelID }, { recent: true })
     const list = local.model.variant.list()
     const cur = local.model.variant.selected()
@@ -197,7 +247,7 @@ export function DialogModel(props: { providerID?: string }) {
       stats={async (row) => {
         if (mode()?.enabled) return automatic().find((item) => item.key === row.key)?.ttft
         const model = rowRef(row)
-        if (!model) return
+        if (!model || model.missing) return
         return sdk.client.provider
           .ttft({ ...location(), providerID: model.providerID, modelID: model.modelID })
           .then((response) => response.data ?? undefined)
