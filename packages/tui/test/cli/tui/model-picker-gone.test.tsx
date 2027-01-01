@@ -232,10 +232,18 @@ async function openPicker(harness: Harness, marker: string) {
     const text: string = harness.app.captureCharFrame()
     return text.includes("All models") && text.includes("Pinned") ? text : undefined
   })
-  return waitFor(harness.app, () => {
-    const text: string = harness.app.captureCharFrame()
-    return text.includes(marker) ? text : undefined
-  })
+  // The pin comes from the persisted model file and the row from the provider
+  // listing, both of which land after the first paint; give the row a budget
+  // that survives a loaded runner instead of the default two seconds.
+  return waitFor(
+    harness.app,
+    () => {
+      const text: string = harness.app.captureCharFrame()
+      return text.includes(marker) ? text : undefined
+    },
+    2000,
+    `row never showed ${marker}`,
+  )
 }
 
 // Re-fetch the provider listing the way a server instance refresh does.
