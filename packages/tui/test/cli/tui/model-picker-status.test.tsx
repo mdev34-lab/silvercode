@@ -190,6 +190,8 @@ function createHarnessFetch(
 ) {
   let enabled = false
   let ready = true
+  let catalogEmpty = false
+  let hidden: string | undefined
   const events = createEventSource()
   const calls = createFetch((url, request) => {
     if (url.pathname === "/provider/free-mode") {
@@ -199,7 +201,7 @@ function createHarnessFetch(
         automatic: enabled && ready ? (chooseFreeAI ? "auto/coding:free" : "kilo-auto/free") : undefined,
         automaticProviderID: enabled && ready ? (chooseFreeAI ? "freeai" : "kilo") : undefined,
         kiloDataCollection: enabled && kiloDeny ? "deny" : undefined,
-        candidates: !enabled
+        candidates: !enabled || catalogEmpty
           ? []
           : [
               {
@@ -220,7 +222,7 @@ function createHarnessFetch(
                 pinned: false,
                 ttft: { latest: 1700, median: 1900, samples: 10 },
               },
-            ],
+            ].filter((candidate) => candidate.id !== hidden),
       })
     }
     if (url.pathname === "/provider/ttft") return json({ latest: 1200, median: 1300, samples: 12 })
@@ -252,6 +254,12 @@ function createHarnessFetch(
     cooldownCatalog: () => {
       ready = false
     },
+    emptyCatalog: () => {
+      catalogEmpty = true
+    },
+    hideCandidate: (id: string) => {
+      hidden = id
+    },
   }
 }
 
@@ -261,6 +269,8 @@ type Harness = {
   local: ReturnType<typeof useLocal>
   dispose: () => Promise<void>
   cooldownCatalog: () => void
+  emptyCatalog: () => void
+  hideCandidate: (id: string) => void
   modeMethods: () => string[]
   modeBodies: () => string[]
   probeCount: () => number
@@ -293,7 +303,7 @@ async function mountModelDialog(
       coupled: {},
     }),
   )
-  const { events, fetch, cooldownCatalog, requests } = createHarnessFetch(
+  const { events, fetch, cooldownCatalog, emptyCatalog, hideCandidate, requests } = createHarnessFetch(
     seed.probes,
     seed.includeFreeAI,
     seed.kiloDeny,
@@ -389,6 +399,8 @@ async function mountModelDialog(
     dialog: captured.dialog,
     local: captured.local,
     cooldownCatalog,
+    emptyCatalog,
+    hideCandidate,
     modeMethods: () =>
       requests.filter((request) => request.pathname === "/provider/free-mode").map((request) => request.method),
     modeBodies: () =>
@@ -862,7 +874,22 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
     await wait("Esc Close")
     expect(await captureFrame(app)).toContain("Kilo may retain or use prompts")
     await save("48x10-auto")
+    // Every route refused and is cooling down: the routes stay on screen with
+    // their Cooldown status instead of the list vanishing as if there were none.
     harness.cooldownCatalog()
+    harness.dialog.clear()
+    harness.dialog.replace(() => <DialogModel />)
+    const cooled = await waitFor(app, () => {
+      const text: string = app.captureCharFrame()
+      return text.includes("Kilo Auto Free") && text.includes("Cooldown") ? text : undefined
+    })
+    // At 48x10 one row fits, so the counter proves both routes are still listed.
+    expect(cooled).toContain("1-1 / 2")
+    expect(cooled).not.toContain("No free model available")
+    await save("48x10-cooldown")
+
+    // An empty catalog is the only case that earns the empty state.
+    harness.emptyCatalog()
     harness.dialog.clear()
     harness.dialog.replace(() => <DialogModel />)
     await wait("No free model available")
