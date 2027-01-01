@@ -1,3 +1,5 @@
+import stripAnsi from "strip-ansi"
+
 export function webSearchProviderLabel(provider: unknown) {
   if (provider === "parallel") return "Parallel Web Search"
   if (provider === "exa") return "Exa Web Search"
@@ -10,4 +12,15 @@ export function toolDisplayMetadata(state: unknown): Record<string, unknown> {
   if (!("structured" in state) || !state.structured || typeof state.structured !== "object") return {}
   if (Array.isArray(state.structured)) return {}
   return state.structured as Record<string, unknown>
+}
+
+export function cleanMemoryTopic(topic: string) {
+  return (
+    stripAnsi(topic)
+      // Keep Unicode join controls for emoji and scripts that need them.
+      .replace(/(?![\u200c\u200d])\p{Cf}/gu, "")
+      .replace(/[\p{Cc}\p{Zl}\p{Zp}_]+/gu, " ")
+      .replace(/\s+/gu, " ")
+      .trim()
+  )
 }

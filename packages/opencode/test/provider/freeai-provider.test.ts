@@ -109,6 +109,17 @@ it.instance(
   { config: { ...config, disabled_providers: ["freeai"] } },
 )
 
+it.effect("uses only the official catalog's explicit Free flag for the badge", () =>
+  Effect.sync(() => {
+    const data = [{ ...catalog[0]!, free: true }, { ...catalog[1]!, free: false }, catalog[2]!]
+    const models = parseModelList({ data })
+    expect(models["auto/coding:free"].catalogFree).toBe(true)
+    expect(models["auto/chat:free"].catalogFree).toBeUndefined()
+    expect(models["auto/reasoning:free"].catalogFree).toBeUndefined()
+    expect(parseModelList({ data }, false)["auto/coding:free"].catalogFree).toBeUndefined()
+  }),
+)
+
 it.effect("discovery refreshes without a hardcoded model", () =>
   Effect.gen(function* () {
     const first = yield* Effect.promise(() => discoverModels("test-key", baseURL))

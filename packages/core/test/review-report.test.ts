@@ -460,3 +460,45 @@ test("mismatched tag spam has bounded scan work and cannot revive approval", () 
   ])
   expect(parsed.ok).toBe(false)
 })
+
+describe("review report schema failures", () => {
+  test("a null placeholder in an optional finding field is dropped instead of failing the report", () => {
+    const delivered = ReviewReport.extract([
+      envelope(
+        {},
+        {
+          ...report,
+          findings: [{ severity: "minor", title: "Scope creep", file: "commit d9948a2", line: null, detail: null }],
+        },
+      ),
+    ])
+    expect(delivered.ok).toBe(true)
+    if (delivered.ok)
+      expect(delivered.report.findings[0]).toEqual({ severity: "minor", title: "Scope creep", file: "commit d9948a2" })
+  })
+
+  test("a null in a required field still fails, naming that field", () => {
+    const delivered = ReviewReport.extract([envelope({}, { ...report, assessment: null })])
+    expect(delivered.ok).toBe(false)
+    if (!delivered.ok) expect(delivered.failure.message).toContain("assessment")
+  })
+
+  test("a real mismatch names the offending field instead of only restating the shape", () => {
+    const delivered = ReviewReport.extract([
+      envelope({}, { ...report, findings: [{ severity: "Major", title: "Wrong level" }] }),
+    ])
+    expect(delivered.ok).toBe(false)
+    if (!delivered.ok) {
+      expect(delivered.failure.message).toContain("findings[0].severity")
+      expect(delivered.failure.message).toContain('got "Major"')
+      expect(delivered.failure.message).toContain(ReviewReport.SCHEMA_HINT)
+    }
+  })
+
+  test("a missing required field is named", () => {
+    const { summary: _omitted, ...rest } = report
+    const delivered = ReviewReport.extract([envelope({}, rest)])
+    expect(delivered.ok).toBe(false)
+    if (!delivered.ok) expect(delivered.failure.message).toContain("summary")
+  })
+})

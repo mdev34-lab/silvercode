@@ -3,8 +3,8 @@ import { DialogSelect } from "../ui/dialog-select"
 import { useRoute } from "../context/route"
 import { useSync } from "../context/sync"
 import { createMemo, createResource, createSignal, onCleanup, onMount } from "solid-js"
-import path from "path"
-import { Locale } from "../util/locale"
+import os from "os"
+import { homeFirst, samePath, workspaceLabel } from "../util/session-workspace"
 import { useProject } from "../context/project"
 import { useTheme } from "../context/theme"
 import { useSDK } from "../context/sdk"
@@ -59,19 +59,31 @@ export function DialogSessionList() {
   const quickSwitch1 = useCommandShortcut("session.quick_switch.1")
   const quickSwitch9 = useCommandShortcut("session.quick_switch.9")
 
+  // Started from the user folder, the picker is a workspace picker: it lists
+  // every session across projects instead of filtering to the current one.
+  const fromHome = createMemo(() =>
+    samePath(project.data.instance?.path?.directory ?? project.data.project?.mainDir, os.homedir()),
+  )
+  const listFilter = () => (fromHome() ? {} : sync.session.query())
+  const listSessions = (query: ReturnType<typeof createDialogSessionListQuery>) => {
+    if (!fromHome()) return sdk.client.session.list(query)
+    // The global endpoint lists across projects; it takes no project filter.
+    return sdk.client.experimental.session.list({
+      roots: query.roots,
+      limit: query.limit,
+      ...(query.search ? { search: query.search } : {}),
+    })
+  }
+
   const [browseResults, { refetch: refetchBrowse }] = createResource(
-    () => sync.session.query(),
-    (filter) => loadDialogSessionList({ filter, list: (query) => sdk.client.session.list(query) }),
+    () => ({ home: fromHome(), filter: listFilter() }),
+    (input) => loadDialogSessionList({ filter: input.filter, list: listSessions }),
   )
   const [searchResults, { refetch }] = createResource(
-    () => ({ query: search(), filter: sync.session.query() }),
+    () => ({ query: search(), home: fromHome(), filter: listFilter() }),
     (input) => {
       if (!input.query) return undefined
-      return loadDialogSessionList({
-        search: input.query,
-        filter: input.filter,
-        list: (query) => sdk.client.session.list(query),
-      })
+      return loadDialogSessionList({ search: input.query, filter: input.filter, list: listSessions })
     },
   )
 
@@ -186,10 +198,9 @@ export function DialogSessionList() {
   }
 
   function orderByRecency(sessionsList: NonNullable<ReturnType<typeof sessions>>) {
-    return sessionsList
-      .filter((x) => x.parentID === undefined)
-      .toSorted((a, b) => b.time.updated - a.time.updated)
-      .map((x) => x.id)
+    return homeFirst(
+      sessionsList.filter((x) => x.parentID === undefined).toSorted((a, b) => b.time.updated - a.time.updated),
+    ).map((x) => x.id)
   }
 
   const browseOrder = createMemo(() => orderByRecency(browseResults() ?? sync.data.session))
@@ -230,8 +241,9 @@ export function DialogSessionList() {
           ? x.directory.slice(0, -x.path.length).replace(/\/$/, "")
           : undefined
         : x.directory
-      const footer =
-        directory && directory !== project.data.project.mainDir ? Locale.truncate(path.basename(directory), 20) : ""
+      // Every row names its workspace: "Home", "Home<sep>projects<sep>repo", or an
+      // absolute path outside the user folder. Long paths keep their tail.
+      const footer = workspaceLabel(directory, { max: 24 })
 
       const isDeleting = toDelete() === x.id
       const status = sync.data.session_status?.[x.id]

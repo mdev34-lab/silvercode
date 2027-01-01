@@ -1991,6 +1991,9 @@ export type Config = {
   provider?: {
     [key: string]: ProviderConfig
   }
+  free_mode?: {
+    kilo_data_collection?: "deny"
+  }
   mcp?: {
     [key: string]:
       | McpLocalConfig
@@ -2092,6 +2095,7 @@ export type Model = {
   metadata?: {
     [key: string]: unknown
   }
+  catalogFree?: boolean
   capabilities: {
     temperature: boolean
     reasoning: boolean
@@ -2573,6 +2577,10 @@ export type ProviderAuthMethod = {
         }
       }
   >
+}
+
+export type FreeModeWriteError = {
+  message: string
 }
 
 export type ProviderAuthAuthorization = {
@@ -9496,6 +9504,141 @@ export type ProviderAuthResponses = {
 
 export type ProviderAuthResponse = ProviderAuthResponses[keyof ProviderAuthResponses]
 
+export type ProviderFreeModeData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/provider/free-mode"
+}
+
+export type ProviderFreeModeErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ProviderFreeModeError = ProviderFreeModeErrors[keyof ProviderFreeModeErrors]
+
+export type ProviderFreeModeResponses = {
+  /**
+   * Success
+   */
+  200: {
+    enabled: boolean
+    pins?: Array<string>
+    candidates: Array<{
+      id: string
+      providerID?: string
+      providerName?: string
+      name: string
+      ready: boolean
+      pinned: boolean
+      ttft?: {
+        latest: number
+        median: number
+        samples: number
+      }
+    }>
+    automatic?: string
+    automaticProviderID?: string
+    kiloDataCollection?: "deny"
+  }
+}
+
+export type ProviderFreeModeResponse = ProviderFreeModeResponses[keyof ProviderFreeModeResponses]
+
+export type ProviderSetFreeModeData = {
+  body: {
+    enabled: boolean
+    pins: Array<string>
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/provider/free-mode"
+}
+
+export type ProviderSetFreeModeErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * FreeModeWriteError
+   */
+  409: FreeModeWriteError
+}
+
+export type ProviderSetFreeModeError = ProviderSetFreeModeErrors[keyof ProviderSetFreeModeErrors]
+
+export type ProviderSetFreeModeResponses = {
+  /**
+   * Success
+   */
+  200: {
+    enabled: boolean
+    pins?: Array<string>
+    candidates: Array<{
+      id: string
+      providerID?: string
+      providerName?: string
+      name: string
+      ready: boolean
+      pinned: boolean
+      ttft?: {
+        latest: number
+        median: number
+        samples: number
+      }
+    }>
+    automatic?: string
+    automaticProviderID?: string
+    kiloDataCollection?: "deny"
+  }
+}
+
+export type ProviderSetFreeModeResponse = ProviderSetFreeModeResponses[keyof ProviderSetFreeModeResponses]
+
+export type ProviderTtftData = {
+  body?: never
+  path?: never
+  query: {
+    directory?: string
+    workspace?: string
+    providerID: string
+    modelID: string
+  }
+  url: "/provider/ttft"
+}
+
+export type ProviderTtftErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ProviderTtftError = ProviderTtftErrors[keyof ProviderTtftErrors]
+
+export type ProviderTtftResponses = {
+  /**
+   * Success
+   */
+  200: {
+    latest: number
+    median: number
+    samples: number
+  } | null
+}
+
+export type ProviderTtftResponse = ProviderTtftResponses[keyof ProviderTtftResponses]
+
 export type ProviderProbeData = {
   body?: {
     providerID: string
@@ -9525,6 +9668,7 @@ export type ProviderProbeResponses = {
   200: {
     outcome: "ok" | "transient" | "error"
     latencyMs: number
+    skipped?: true
   }
 }
 

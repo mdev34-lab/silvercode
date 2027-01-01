@@ -19,6 +19,7 @@ export const HELP_SECTIONS: HelpSection[] = [
       { command: "/models", desc: "Switch the active AI model" },
       { command: "/agents", desc: "Switch agent (Work, Think, or subagents)" },
       { command: "/skills", desc: "Browse and load an available skill" },
+      { command: "/memory", desc: "Inspect the notes Silvercode remembered" },
     ],
   },
   {
@@ -51,6 +52,8 @@ export const HELP_SECTIONS: HelpSection[] = [
     title: "System",
     commands: [
       { command: "/variants", desc: "Switch model variants, when supported" },
+      { command: "/workspaces", desc: "List and manage workspaces" },
+      { command: "/warp", desc: "Move the session to another workspace" },
       { command: "/effort", desc: "Agent effort: review rigor (fast, medium, thorough)" },
       { command: "/mcps", desc: "Toggle MCP servers" },
       { command: "/themes", desc: "Switch the terminal theme" },

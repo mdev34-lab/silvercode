@@ -4,7 +4,7 @@ import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { testRender, useRenderer } from "@opentui/solid"
 import { onCleanup, onMount, type JSX } from "solid-js"
 import { tmpdir } from "../../fixture/fixture"
-import { waitFor, waitUntil } from "../../fixture/frame"
+import { captureFrame, captureSpans, waitFor, waitUntil } from "../../fixture/frame"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 import { createEventSource, createFetch, directory, json } from "../../fixture/tui-sdk"
 import { TestTuiContexts } from "../../fixture/tui-environment"
@@ -95,11 +95,12 @@ const providersPayload = {
       options: {},
       models: Object.fromEntries(
         [
+          { ...testModel({ id: "deprecated/model", name: "Deprecated fixture", input: 1, output: 1, context: 4096 }), status: "deprecated" },
           testModel({ id: SHORT_ID, name: SHORT_NAME, input: 0.15, output: 0.9, context: 1_050_000 }),
           testModel({ id: LONG_ID, name: LONG_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({ id: NEBULAR_ID, name: NEBULAR_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({ id: QUANTUM_ID, name: QUANTUM_NAME, input: 0.1, output: 0.1, context: 128_000 }),
-          testModel({ id: FREE_ID, name: FREE_NAME, input: 0, output: 0, context: 128_000 }),
+          { ...testModel({ id: FREE_ID, name: FREE_NAME, input: 0, output: 0, context: 128_000 }), catalogFree: true },
           testModel({ id: WIDE_ID, name: WIDE_NAME, input: 0.1, output: 0.1, context: 128_000 }),
           testModel({
             id: "moonshotai/kimi-k2.7-code",
@@ -118,8 +119,17 @@ const providersPayload = {
       env: [],
       options: {},
       models: {
+        "fixture-nano": {
+          ...testModel({ id: "fixture-nano", name: "Nano fixture", input: 0, output: 0, context: 4096 }),
+          providerID: "opencode",
+        },
         "seaglass-alpha": {
           ...testModel({ id: "seaglass-alpha", name: "Seaglass Alpha 1.4", input: 0, output: 0, context: 128_000 }),
+          providerID: "opencode",
+          catalogFree: true,
+        },
+        "gpt-5.5-pro": {
+          ...testModel({ id: "gpt-5.5-pro", name: "GPT-5.5 Pro", input: 1, output: 2, context: 200_000 }),
           providerID: "opencode",
         },
       },
@@ -165,17 +175,61 @@ const freeaiProvider = {
       ["namespace/long:free", LONG_FREEAI_NAME],
     ].map(([id, name]) => [
       id,
-      { ...testModel({ id, name, input: 0, output: 0, context: 4096 }), providerID: "freeai" },
+      { ...testModel({ id, name, input: 0, output: 0, context: 4096 }), providerID: "freeai", catalogFree: true },
     ]),
   ),
 }
 
-function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error"> = {}, includeFreeAI = false) {
+type ProbeFixture = "ok" | "transient" | "error" | "skipped"
+
+function createHarnessFetch(
+  probes: Record<string, ProbeFixture> = {},
+  includeFreeAI = false,
+  kiloDeny = false,
+  chooseFreeAI = false,
+) {
+  let enabled = false
+  let ready = true
   const events = createEventSource()
   const calls = createFetch((url, request) => {
+    if (url.pathname === "/provider/free-mode") {
+      if (request.method === "PUT" && request.body) enabled = JSON.parse(request.body).enabled === true
+      return json({
+        enabled,
+        automatic: enabled && ready ? (chooseFreeAI ? "auto/coding:free" : "kilo-auto/free") : undefined,
+        automaticProviderID: enabled && ready ? (chooseFreeAI ? "freeai" : "kilo") : undefined,
+        kiloDataCollection: enabled && kiloDeny ? "deny" : undefined,
+        candidates: !enabled
+          ? []
+          : [
+              {
+                id: "kilo-auto/free",
+                providerID: "kilo",
+                providerName: "Kilo Gateway",
+                name: "Kilo Auto Free",
+                ready,
+                pinned: false,
+                ttft: { latest: 2100, median: 2300, samples: 6 },
+              },
+              {
+                id: "auto/coding:free",
+                providerID: "freeai",
+                providerName: "FreeAI",
+                name: chooseFreeAI ? "FreeAI Auto Coding" : "Inspect Code",
+                ready,
+                pinned: false,
+                ttft: { latest: 1700, median: 1900, samples: 10 },
+              },
+            ],
+      })
+    }
+    if (url.pathname === "/provider/ttft") return json({ latest: 1200, median: 1300, samples: 12 })
     if (url.pathname === "/provider/probe" && request.body) {
       const body = JSON.parse(request.body) as { modelID: string }
-      return json({ outcome: probes[body.modelID] ?? "ok" })
+      const outcome = probes[body.modelID] ?? "ok"
+      return json(
+        outcome === "skipped" ? { outcome: "transient", latencyMs: 0, skipped: true } : { outcome, latencyMs: 7 },
+      )
     }
     if (url.pathname === "/config") return json({})
     if (url.pathname === "/config/providers")
@@ -191,7 +245,14 @@ function createHarnessFetch(probes: Record<string, "ok" | "transient" | "error">
     if (url.pathname === "/session") return json([])
     return undefined
   }, events)
-  return { events, fetch: calls.fetch }
+  return {
+    events,
+    fetch: calls.fetch,
+    requests: calls.requests,
+    cooldownCatalog: () => {
+      ready = false
+    },
+  }
 }
 
 type Harness = {
@@ -199,6 +260,10 @@ type Harness = {
   dialog: ReturnType<typeof useDialog>
   local: ReturnType<typeof useLocal>
   dispose: () => Promise<void>
+  cooldownCatalog: () => void
+  modeMethods: () => string[]
+  modeBodies: () => string[]
+  probeCount: () => number
 }
 
 async function mountModelDialog(
@@ -207,8 +272,10 @@ async function mountModelDialog(
   seed: {
     favorite?: { providerID: string; modelID: string }[]
     recent?: { providerID: string; modelID: string }[]
-    probes?: Record<string, "ok" | "transient" | "error">
+    probes?: Record<string, ProbeFixture>
     includeFreeAI?: boolean
+    kiloDeny?: boolean
+    chooseFreeAI?: boolean
   } = {},
 ): Promise<Harness> {
   const tmp = await tmpdir()
@@ -226,7 +293,12 @@ async function mountModelDialog(
       coupled: {},
     }),
   )
-  const { events, fetch } = createHarnessFetch(seed.probes, seed.includeFreeAI)
+  const { events, fetch, cooldownCatalog, requests } = createHarnessFetch(
+    seed.probes,
+    seed.includeFreeAI,
+    seed.kiloDeny,
+    seed.chooseFreeAI,
+  )
   const config = createTuiResolvedConfig({})
   let captured: Pick<Harness, "dialog" | "local"> | undefined
   let done!: () => void
@@ -316,6 +388,14 @@ async function mountModelDialog(
     app,
     dialog: captured.dialog,
     local: captured.local,
+    cooldownCatalog,
+    modeMethods: () =>
+      requests.filter((request) => request.pathname === "/provider/free-mode").map((request) => request.method),
+    modeBodies: () =>
+      requests
+        .filter((request) => request.pathname === "/provider/free-mode" && request.method === "PUT")
+        .flatMap((request) => (request.body ? [request.body] : [])),
+    probeCount: () => requests.filter((request) => request.pathname === "/provider/probe").length,
     async dispose() {
       app.renderer.destroy()
       await tmp[Symbol.asyncDispose]()
@@ -445,6 +525,113 @@ describe("model picker status cell", () => {
     }
   }, 30_000)
 
+  test("does not report skipped probes as degraded but records real transient results", async () => {
+    const realSetInterval = globalThis.setInterval
+    globalThis.setInterval = ((fn: (...args: unknown[]) => unknown, ms?: number, ...args: unknown[]) =>
+      realSetInterval(fn, ms === 15_000 ? 25 : ms, ...args)) as typeof setInterval
+    let harness: Harness | undefined
+    try {
+      const model = { providerID: "pollinations", modelID: LONG_ID }
+      const probes: Record<string, ProbeFixture> = { [LONG_ID]: "skipped" }
+      const mounted = await mountModelDialog(88, 18, { favorite: [model], probes })
+      harness = mounted
+      mounted.dialog.replace(() => <DialogModel />)
+      await waitUntil(() => mounted.probeCount() >= 1)
+      // The fixture returns immediately; wait two accelerated interval ticks.
+      await Bun.sleep(55)
+      await mounted.app.renderOnce()
+      expect(mounted.local.model.health(model)).toEqual({ status: "unknown", checked: undefined })
+      expect(rowOf(await captureFrame(mounted.app), "Starlight")).toContain("● unknown")
+      probes[LONG_ID] = "transient"
+      await waitFor(mounted.app, () => {
+        const frame = mounted.app.captureCharFrame()
+        return frame.includes("● degraded") ? frame : undefined
+      })
+      expect(mounted.local.model.health(model).status).toBe("degraded")
+    } finally {
+      globalThis.setInterval = realSetInterval
+      await harness?.dispose()
+    }
+  })
+
+  test("keeps saved deprecated and disabled models accessible without adding them to the catalog", async () => {
+    const harness = await mountModelDialog(88, 18, {
+      favorite: [
+        { providerID: "pollinations", modelID: "deprecated/model" },
+        { providerID: "opencode", modelID: "fixture-nano" },
+      ],
+      recent: [{ providerID: "pollinations", modelID: SHORT_ID }],
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      await waitFor(harness.app, () => harness.app.captureCharFrame().includes("Free Mode off") ? true : undefined)
+      const before = await captureFrame(harness.app)
+      expect(before).not.toContain("Deprecated fixture")
+      expect(before).not.toContain("Nano fixture")
+      const rows = before.split("\n")
+      const tabs = rows.findIndex((line) => line.includes("Pinned"))
+      await harness.app.mockMouse.click(rows[tabs]!.indexOf("Pinned") + 1, tabs)
+      const saved = await waitFor(harness.app, () => {
+        const text = harness.app.captureCharFrame()
+        return text.includes("Nano fixture") && text.includes("Deprecated fixture") ? text : undefined
+      })
+      expect(rowOf(saved, "Nano fixture")).toContain("Unavailable")
+      const nano = saved.split("\n").findIndex((line) => line.includes("Nano fixture"))
+      await harness.app.mockMouse.click(saved.split("\n")[nano]!.indexOf("Nano fixture"), nano)
+      expect(harness.local.model.current()?.modelID).not.toBe("fixture-nano")
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("shows OpenCode's catalog Free badge beside health without inferring it for other rows", async () => {
+    const harness = await mountModelDialog(88, 18, {
+      favorite: [{ providerID: "opencode", modelID: "seaglass-alpha" }],
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const frame = await waitFor(harness.app, () => {
+        const text = harness.app.captureCharFrame()
+        return text.includes("● unknown Free") ? text : undefined
+      })
+      if (process.env.SILVERCODE_PICKER_FRAME_DIR) {
+        const spans = await captureSpans(harness.app)
+        await Bun.write(`${process.env.SILVERCODE_PICKER_FRAME_DIR}/88x18-zen-badge.json`, JSON.stringify(spans))
+      }
+      expect(rowOf(frame, "Seaglass Alpha")).toContain("● unknown Free")
+      expect(rowOf(frame, "GPT-5.6 Luna")).not.toContain("Free")
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  test("pins only OpenCode models marked free in the provider catalog", async () => {
+    const harness = await mountModelDialog(88, 18, {
+      favorite: [
+        { providerID: "opencode", modelID: "seaglass-alpha" },
+        { providerID: "opencode", modelID: "gpt-5.5-pro" },
+      ],
+    })
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      const rows = (
+        await waitFor(harness.app, () => {
+          const frame = harness.app.captureCharFrame()
+          return frame.includes("Free Mode off") ? frame : undefined
+        })
+      ).split("\n")
+      const toggle = rows.findIndex((line) => line.includes("Free Mode off"))
+      expect(toggle).toBeGreaterThanOrEqual(0)
+      await harness.app.mockMouse.click(rows[toggle]!.indexOf("Free Mode off") + 1, toggle)
+      await waitFor(harness.app, () => (harness.app.captureCharFrame().includes("Free Mode on") ? true : undefined))
+      const payload = JSON.parse(harness.modeBodies()[0]!) as { pins: string[] }
+      expect(payload.pins).toContain("opencode:seaglass-alpha")
+      expect(payload.pins).not.toContain("opencode:gpt-5.5-pro")
+    } finally {
+      await harness.dispose()
+    }
+  })
+
   test("shows Free for each discovered FreeAI route and named model", async () => {
     const harness = await mountModelDialog(100, 40, { favorite: [], includeFreeAI: true })
     try {
@@ -557,10 +744,7 @@ describe("model picker status cell", () => {
     }
   })
 
-  test("clamps the title budget when a long provider name would drive it negative", async () => {
-    // A 46-column provider description at 56 columns leaves a negative
-    // title budget; the clamp must keep the title ellipsized at the
-    // minimum width instead of slice-from-end overflow.
+  test("fits both the model title and an overlong provider in a narrow row", async () => {
     const harness = await mountModelDialog(56, 40, { favorite: [] })
     try {
       harness.dialog.replace(() => <DialogModel />)
@@ -570,19 +754,194 @@ describe("model picker status cell", () => {
       })
       const row = rowOf(frame, "Aurora")
       const content = row.trim().replace(/^● /, "")
-      // The clamp keeps the title ellipsized at the minimum width.
-      expect(content.startsWith("Aurora Bore… ")).toBe(true)
-      expect(content).not.toContain("Aurora Borealis 70B Chat (community)")
-      // The over-long provider description is clipped by the row box without
-      // an ellipsis — pre-existing Option behavior for descriptions, not
-      // changed here. What the clamp guarantees is that the visible tail is
-      // a clean prefix of the description, never a slice-from-end artifact.
-      const tail = content.slice("Aurora Bore… ".length)
-      expect(tail.length).toBeGreaterThan(0)
-      expect(VERBOSE_PROVIDER.startsWith(tail)).toBe(true)
-      expect(tail.length).toBeLessThan(VERBOSE_PROVIDER.length)
+      const [title, provider, ...remainder] = content.split("…")
+      expect(title).toBe("Aurora Borealis 70B Chat ")
+      expect(provider?.trim()).toBe("Pollinations")
+      expect(VERBOSE_PROVIDER.startsWith(provider?.trim() ?? "")).toBe(true)
+      expect(remainder).toEqual([""])
+      expect(row.length).toBeLessThanOrEqual(56)
     } finally {
       await harness.dispose()
     }
   })
 })
+
+test("shows FreeAI in the automatic header and Kilo only in the alternatives", async () => {
+  const harness = await mountModelDialog(88, 18, { chooseFreeAI: true })
+  const app = harness.app
+  try {
+    harness.dialog.replace(() => <DialogModel />)
+    const lines = (await waitFor(app, () => {
+      const frame = app.captureCharFrame()
+      return frame.includes("Free Mode off") ? frame : undefined
+    })).split("\n")
+    const y = lines.findIndex((line) => line.includes("Free Mode off"))
+    await app.mockMouse.click(lines[y]!.indexOf("Free Mode off") + 1, y)
+    const frame = await waitFor(app, () => {
+      const text = app.captureCharFrame()
+      return text.includes("Auto: FreeAI Auto Coding") && text.includes("Kilo Auto Free") ? text : undefined
+    })
+    expect(frame.match(/FreeAI Auto Coding/g)).toHaveLength(1)
+    expect(rowOf(frame, "Kilo Auto Free")).toContain("Ready")
+    if (process.env.SILVERCODE_PICKER_FRAME_DIR) {
+      const spans = await captureSpans(app)
+      await Bun.write(`${process.env.SILVERCODE_PICKER_FRAME_DIR}/88x18-freeai-header.json`, JSON.stringify(spans))
+    }
+  } finally {
+    await harness.dispose()
+  }
+})
+
+test("shows the configured Kilo collection policy in the narrow picker", async () => {
+  const harness = await mountModelDialog(48, 10, { kiloDeny: true })
+  const app = harness.app
+  try {
+    harness.dialog.replace(() => <DialogModel />)
+    const lines = (
+      await waitFor(app, () => {
+        const frame = app.captureCharFrame()
+        return frame.includes("Free Mode off") ? frame : undefined
+      })
+    ).split("\n")
+    const y = lines.findIndex((line) => line.includes("Free Mode off"))
+    expect(y).toBeGreaterThanOrEqual(0)
+    await app.mockMouse.click(lines[y]!.indexOf("Free Mode off") + 1, y)
+    await waitFor(app, () => (app.captureCharFrame().includes("Kilo: deny collection requested") ? true : undefined))
+    expect(await captureFrame(app)).not.toContain("Kilo may retain or use prompts")
+    if (process.env.SILVERCODE_PICKER_FRAME_DIR) {
+      const spans = await captureSpans(app)
+      await Bun.write(`${process.env.SILVERCODE_PICKER_FRAME_DIR}/48x10-kilo-deny.json`, JSON.stringify(spans))
+    }
+  } finally {
+    await harness.dispose()
+  }
+})
+
+test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async () => {
+  const harness = await mountModelDialog(88, 18)
+  const app = harness.app
+  const wait = (value: string) => waitFor(app, () => (app.captureCharFrame().includes(value) ? true : undefined))
+  const click = async (value: string) => {
+    const lines = (await captureFrame(app)).split("\n")
+    const row = lines.findIndex((line) => line.includes(value))
+    expect(row).toBeGreaterThanOrEqual(0)
+    await app.mockMouse.click(lines[row]!.indexOf(value) + 1, row)
+  }
+  const save = async (name: string) => {
+    if (process.env.SILVERCODE_PICKER_FRAME_DIR) {
+      const spans = await captureSpans(app)
+      await Bun.write(`${process.env.SILVERCODE_PICKER_FRAME_DIR}/${name}.json`, JSON.stringify(spans))
+    }
+  }
+  try {
+    harness.dialog.replace(() => <DialogModel providerID="pollinations" />)
+    await wait("Free Mode off")
+    await save("88x18-manual")
+    app.resize(64, 14)
+    await wait("Search model or provider")
+    await app.mockInput.typeText("strlght")
+    await wait("› Starlight")
+    await save("64x14-manual")
+    app.mockInput.pressTab()
+    app.mockInput.pressArrow("right")
+    await wait("Time to first token")
+    await wait("1.3s")
+    await save("64x14-details")
+    app.mockInput.pressEscape()
+    await wait("› Starlight")
+    expect(await captureFrame(app)).not.toContain("Time to first token")
+    await click("Free Mode off")
+    await wait("Free Mode on")
+    await wait("Auto: Kilo Auto Free")
+    await wait("Kilo may retain or use prompts")
+    expect(await captureFrame(app)).toContain("Select model")
+    await save("64x14-auto")
+    // Switch clears view state but must not silently rewrite the manual model.
+    expect(harness.local.model.current()?.providerID).not.toBe("openrouter")
+    app.resize(48, 10)
+    await wait("Esc Close")
+    expect(await captureFrame(app)).toContain("Kilo may retain or use prompts")
+    await save("48x10-auto")
+    harness.cooldownCatalog()
+    harness.dialog.clear()
+    harness.dialog.replace(() => <DialogModel />)
+    await wait("No free model available")
+    await wait("No inference request sent")
+    await save("48x10-empty")
+    const lines = (await captureFrame(app)).split("\n")
+    expect(lines.join("\n")).not.toContain("Inspect Code")
+    expect(lines.join("\n")).not.toContain("Kilo Auto Free")
+    const footer = lines.findIndex((line) => line.includes("Esc Close"))
+    expect(footer).toBe(8)
+    expect(lines[9]?.trim()).toBe("")
+    const beforeRefresh = harness.modeMethods()
+    await click("Check again")
+    await waitUntil(() => harness.modeMethods().length > beforeRefresh.length)
+    expect(harness.modeMethods().slice(beforeRefresh.length)).toEqual(["GET"])
+  } finally {
+    await harness.dispose()
+  }
+})
+
+for (const [width, height] of [[88, 18], [64, 14], [48, 10]] as const) {
+  test(`wheel and hover leave the model selection alone at ${width}×${height}`, async () => {
+    const harness = await mountModelDialog(width, height, { favorite: [], includeFreeAI: true })
+    const app = harness.app
+    const highlight = (frame: string) => frame.split("\n").find((line) => line.trimStart().startsWith("› "))
+    const frameAfter = async () => {
+      await app.renderOnce()
+      return captureFrame(app)
+    }
+    const save = async (state: string) => {
+      const directory = process.env.SILVERCODE_PICKER_FRAME_DIR
+      if (directory) await Bun.write(`${directory}/scroll-${width}x${height}-${state}.json`, JSON.stringify(await captureSpans(app)))
+    }
+    try {
+      harness.dialog.replace(() => <DialogModel />)
+      await waitFor(app, () => (app.captureCharFrame().includes("Free Mode off") ? true : undefined))
+      // Start with the cursor on the first row, regardless of the current manual model.
+      for (let i = 0; i < 20; i++) app.mockInput.pressArrow("up")
+      const initial = await frameAfter()
+      expect(initial).toMatch(/\b1-\d+ \/ \d+/)
+      const selected = highlight(initial)
+      expect(selected).toBeDefined()
+      const y = initial.split("\n").findIndex((line) => line === selected)
+      expect(y).toBeGreaterThanOrEqual(0)
+      await save("before")
+
+      await app.mockMouse.scroll(4, y, "down")
+      const afterWheel = await frameAfter()
+      expect(afterWheel).toMatch(/\b2-\d+ \/ \d+/)
+      expect(highlight(afterWheel)).toBeUndefined()
+      expect(afterWheel.split("\n")[y]?.trim()).not.toBe(initial.split("\n")[y]?.trim())
+
+      await app.mockMouse.moveTo(9, y)
+      const afterHover = await frameAfter()
+      expect(afterHover).toBe(afterWheel)
+      expect(highlight(afterHover)).toBeUndefined()
+      await save("scrolled")
+
+      await app.mockMouse.scroll(4, y, "up")
+      const restored = await frameAfter()
+      expect(restored).toMatch(/\b1-\d+ \/ \d+/)
+      expect(highlight(restored)).toBe(selected)
+      app.mockInput.pressArrow("down")
+      const keyboardHighlight = highlight(await frameAfter())
+      expect(keyboardHighlight).toBeDefined()
+      expect(keyboardHighlight).not.toBe(selected)
+      app.mockInput.pressArrow("up")
+      expect(highlight(await frameAfter())).toBe(selected)
+
+      // The same row does become selected on an explicit click (right-click opens details).
+      await app.mockMouse.scroll(4, y, "down")
+      const newRow = (await frameAfter()).split("\n")[y]?.trim()
+      await app.mockMouse.click(9, y, 2)
+      await waitFor(app, () => (app.captureCharFrame().includes("Time to first token") ? true : undefined))
+      app.mockInput.pressEscape()
+      const afterClick = await frameAfter()
+      expect(highlight(afterClick)?.trim().slice(2)).toBe(newRow)
+    } finally {
+      await harness.dispose()
+    }
+  })
+}

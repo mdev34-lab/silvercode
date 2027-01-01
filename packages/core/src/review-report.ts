@@ -63,7 +63,7 @@ export type Failure =
 export type Delivery = { ok: true; report: Info; analysis: string } | { ok: false; failure: Failure; analysis: string }
 
 const decodeJson = Schema.decodeUnknownOption(Schema.UnknownFromJsonString, { onExcessProperty: "ignore" })
-const decodeReport = Schema.decodeUnknownOption(Info, {
+const decodeReport = Schema.decodeUnknownResult(Info, {
   errors: "all",
   onExcessProperty: "ignore",
   propertyOrder: "original",
@@ -73,8 +73,63 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
+/**
+ * Optional finding fields a reviewer commonly fills with an explicit `null`
+ * placeholder (`"line": null` on a finding that names a commit instead of a
+ * line). The schema means "absent" by leaving the key out, so a null is dropped
+ * before decoding rather than failing the whole report: the report is otherwise
+ * valid and the model meant no line at all.
+ */
+const OPTIONAL_FINDING_FIELDS = ["file", "line", "detail"] as const
+
+function normalizeReport(parsed: Record<string, unknown>): Record<string, unknown> {
+  const findings = parsed.findings
+  if (!Array.isArray(findings)) return parsed
+  return {
+    ...parsed,
+    findings: findings.map((finding) => {
+      if (!isRecord(finding)) return finding
+      const normalized: Record<string, unknown> = { ...finding }
+      for (const field of OPTIONAL_FINDING_FIELDS) if (normalized[field] === null) delete normalized[field]
+      return normalized
+    }),
+  }
+}
+
+/**
+ * Render a schema failure as field-level lines the model can act on, so a
+ * rejection names the offending field instead of restating the whole shape:
+ * `findings[0].line: Expected number | undefined, got null`.
+ */
+function describeSchemaFailure(message: string): string {
+  return message
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .reduce<string[]>((lines, line) => {
+      const at = /^at (.+)$/.exec(line)
+      if (!at) {
+        lines.push(line)
+        return lines
+      }
+      const path = at[1]!
+        .replace(/\["([^"]+)"\]/g, (_match, key: string) => (/^\d+$/.test(key) ? `[${key}]` : `.${key}`))
+        .replace(/^\./, "")
+      if (lines.length === 0) {
+        lines.push(`${path}: ${line}`)
+        return lines
+      }
+      lines[lines.length - 1] = `${path}: ${lines[lines.length - 1]}`
+      return lines
+    }, [])
+    .join("; ")
+}
+
 const SCHEMA_HINT =
   'expected {"version": 1, "revision": string, "assessment": "approved" | "needs-fixes", "summary": string, "findings": [{"severity": "critical" | "important" | "minor", "title": string, "file"?: string, "line"?: number, "detail"?: string}]}'
+
+/** The shape advertised to the reviewer, exported so every rejection quotes the same one. */
+export { SCHEMA_HINT }
 
 /**
  * Extract the canonical review report from the complete child output.
@@ -215,17 +270,17 @@ export function extract(chunks: readonly (string | undefined)[]): Delivery {
         message: `unknown report schema version ${JSON.stringify(parsed.version)}; this runtime supports version ${VERSION} only`,
       },
     }
-  const report = Option.getOrUndefined(decodeReport(parsed))
-  if (!report)
+  const decoded = decodeReport(normalizeReport(parsed))
+  if (decoded._tag === "Failure")
     return {
       ok: false,
       analysis,
       failure: {
         reason: "malformed",
-        message: `the report does not match the version ${VERSION} review report schema: ${SCHEMA_HINT}`,
+        message: `the report does not match the version ${VERSION} review report schema: ${describeSchemaFailure(String(decoded.failure.message))}. ${SCHEMA_HINT}`,
       },
     }
-  return { ok: true, report, analysis }
+  return { ok: true, report: decoded.success, analysis }
 }
 
 /** The canonical envelope text for a report, as the reviewer is told to emit it. */

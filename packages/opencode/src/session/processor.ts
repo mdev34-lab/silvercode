@@ -230,7 +230,7 @@ const layer = Layer.effect(
 
       const parse = (e: unknown) =>
         MessageV2.fromError(e, {
-          providerID: input.model.providerID,
+          providerID: ctx.model.providerID,
           aborted,
         })
 
@@ -929,7 +929,15 @@ const layer = Layer.effect(
             ctx.reasoningMap = {}
             ctx.reasoningLast = {}
             yield* status.set(ctx.sessionID, { type: "busy" })
-            const stream = llm.stream(streamInput)
+            const stream = llm.stream({
+              ...streamInput,
+              onRoute: (model) =>
+                Effect.sync(() => {
+                  ctx.model = model
+                  ctx.assistantMessage.providerID = model.providerID
+                  ctx.assistantMessage.modelID = model.id
+                }),
+            })
             clock.startRequest(Date.now())
 
             yield* stream.pipe(

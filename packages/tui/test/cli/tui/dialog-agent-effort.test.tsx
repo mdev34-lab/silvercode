@@ -343,6 +343,31 @@ async function mountEffort(input: {
   }
 }
 
+// A loaded runner can paint the dialog before its search input takes focus, so the
+// keystrokes are dropped and the list never filters. Clear whatever landed and type
+// again until the filter applies, within the same pump budget per attempt.
+async function typeFilter(app: Setup, text: string, predicate: (frame: string) => boolean, label: string) {
+  let last: unknown
+  for (let attempt = 0; attempt < 4; attempt++) {
+    for (let index = 0; index < text.length + 1; index++) app.mockInput.pressBackspace()
+    await app.mockInput.typeText(text)
+    try {
+      return await waitFor(
+        app,
+        () => {
+          const frame = app.captureCharFrame()
+          return predicate(frame) ? frame : undefined
+        },
+        150,
+        `timed out waiting for frame: ${label}`,
+      )
+    } catch (error) {
+      last = error
+    }
+  }
+  throw last
+}
+
 async function frameWhere(app: Setup, predicate: (frame: string) => boolean, label: string) {
   return waitFor(
     app,
@@ -1236,8 +1261,7 @@ describe("agent effort selector", () => {
     try {
       harness.dialog.replace(() => <DialogAgentEffort />)
       await frameWhere(harness.app, (f) => f.includes("Agent effort"), "dialog title")
-      await harness.app.mockInput.typeText("tho")
-      await frameWhere(harness.app, (f) => f.includes("Thorough") && !f.includes("Medium"), "filtered")
+      await typeFilter(harness.app, "tho", (f) => f.includes("Thorough") && !f.includes("Medium"), "filtered")
       const panel = await settledPanel(harness.app, "Agent effort")
       const frame = await captureFrame(harness.app)
       const lines = frame.split("\n")
@@ -1536,9 +1560,9 @@ describe("agent effort selector", () => {
     })
     try {
       await frameWhere(harness.app, (f) => f.includes("Agent effort"), "dialog title")
-      await harness.app.mockInput.typeText("tho")
-      const filtered = await frameWhere(
+      const filtered = await typeFilter(
         harness.app,
+        "tho",
         (f) => f.includes("Thorough") && !f.includes("Medium") && !f.includes("Reliable workhorse"),
         "filtered rows",
       )
