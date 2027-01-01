@@ -4571,3 +4571,116 @@ it.instance("Code after a truncated Think output runs (guidance only)",()=>Effec
  const blocked=yield* def.execute({description:"implement",prompt:"implement",subagent_type:"code",background:false},ctx).pipe(Effect.exit)
  expect(Exit.isSuccess(blocked)).toBe(true)
 }),{config:{tool_output:{max_bytes:300,max_lines:20}}})
+
+for (const scenario of [
+  "second task",
+  "resume after API failure",
+  "ambiguous dot",
+  "missing provenance",
+  "not a reviewer",
+] as const) {
+  it.instance(
+    `review request evidence: ${scenario}`,
+    () =>
+      Effect.gen(function* () {
+        const { chat, assistant } = yield* seed()
+        const sessions = yield* Session.Service
+        const addUser = Effect.fnUntraced(function* (text: string, synthetic = false) {
+          const message = yield* sessions.updateMessage({
+            id: MessageID.ascending(),
+            role: "user",
+            sessionID: chat.id,
+            agent: "work",
+            model: ref,
+            time: { created: Date.now() },
+          })
+          yield* sessions.updatePart({
+            id: PartID.ascending(),
+            sessionID: chat.id,
+            messageID: message.id,
+            type: "text",
+            text,
+            synthetic,
+          })
+          return message.id
+        })
+        const requestText = "The second task has its own acceptance criteria; preserve @literal."
+        const requestID = yield* addUser(requestText)
+        const shouldResume = scenario === "resume after API failure"
+        let active = requestID
+        if (shouldResume || scenario === "ambiguous dot") {
+          yield* sessions.updateMessage({
+            ...assistant,
+            id: MessageID.ascending(),
+            parentID: requestID,
+            finish: shouldResume ? "error" : "stop",
+            time: { created: Date.now(), completed: Date.now() },
+            ...(shouldResume
+              ? { error: new SessionV1.APIError({ message: "provider unavailable", isRetryable: false }).toObject() }
+              : {}),
+          })
+          yield* addUser("synthetic notification", true)
+          active = yield* addUser(".")
+        }
+        const dispatch = yield* sessions.updateMessage({
+          ...assistant,
+          id: MessageID.ascending(),
+          parentID: scenario === "missing provenance" ? MessageID.ascending() : active,
+          time: { created: Date.now() },
+        })
+        yield* addUser("An unrelated newer task must not be shared.")
+        const def = yield* (yield* TaskTool).init()
+        const isReview = scenario !== "not a reviewer"
+        const ops = isReview ? reviewRunOps([reviewEnvelope(REVIEW_REPORT_APPROVED)], "done", "success") : stubOps()
+        const resolved: string[] = []
+        let received: SessionPrompt.PromptInput["parts"] = []
+        yield* def.execute(
+          {
+            description: "Inspect",
+            prompt: "Parent-authored briefing",
+            subagent_type: isReview ? "review" : "general",
+            background: false,
+          },
+          {
+            sessionID: chat.id,
+            messageID: dispatch.id,
+            agent: "work",
+            abort: new AbortController().signal,
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+            extra: {
+              promptOps: {
+                ...ops,
+                resolvePromptParts: (text: string) => {
+                  resolved.push(text)
+                  return ops.resolvePromptParts(text)
+                },
+                prompt: (input: SessionPrompt.PromptInput) => {
+                  received = input.parts
+                  return ops.prompt(input)
+                },
+              },
+            },
+          },
+        )
+        const text = received.flatMap((part) => (part.type === "text" ? [part.text] : []))
+        expect(resolved).toEqual(["Parent-authored briefing"])
+        expect(text[0]).toBe("Parent-authored briefing")
+        expect(text.join("\n")).not.toContain("An unrelated newer task")
+        expect(text.join("\n")).not.toContain("Research the requested information")
+        expect(text.join("\n")).not.toContain("synthetic notification")
+        if (!isReview) {
+          expect(text.join("\n")).not.toContain("Original user request evidence")
+        } else if (scenario === "ambiguous dot" || scenario === "missing provenance") {
+          expect(text[1]).toContain("evidence: unavailable")
+          expect(text.join("\n")).not.toContain(requestText)
+        } else {
+          expect(text[1]).toContain(requestID)
+          expect(text[1]).toContain(requestText)
+          expect(text[1]).toContain(shouldResume ? "resumed after a recorded API error" : "dispatch request")
+        }
+      }),
+    { config: FOREGROUND },
+  )
+}
