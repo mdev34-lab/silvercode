@@ -24,7 +24,8 @@ test("an exhausted daily quota keeps the route out of rotation until the window 
   expect(wait).toBe(Date.UTC(2026, 11, 31) - now)
 
   const credits = JSON.stringify({ error: { message: "insufficient credits for this model" } })
-  expect(FreeModeCooldown.forResponse({ status: 429, body: credits, now })).toBe(Date.UTC(2026, 11, 31) - now)
+  // No daily marker and no retry hint: a budget refusal we cannot date, so the floor.
+  expect(FreeModeCooldown.forResponse({ status: 429, body: credits, now })).toBe(FreeModeCooldown.QUOTA_MIN_MS)
 })
 
 test("a quota refusal late in the day still holds for a usable floor", () => {
@@ -34,14 +35,21 @@ test("a quota refusal late in the day still holds for a usable floor", () => {
   )
 })
 
-test("a 5xx reporting a spent allowance holds like a quota refusal", () => {
+test("a 5xx reporting a spent allowance holds for the floor when it names no window", () => {
   const body = JSON.stringify({ error: { message: "insufficient quota for this account" } })
-  expect(FreeModeCooldown.forResponse({ status: 503, body, now })).toBe(Date.UTC(2026, 11, 31) - now)
+  expect(FreeModeCooldown.forResponse({ status: 503, body, now })).toBe(FreeModeCooldown.QUOTA_MIN_MS)
 })
 
-test("retry-after does not shorten a quota hold", () => {
+test("a daily allowance still holds to the window even when a short retry-after is present", () => {
   const body = JSON.stringify({ error: { message: "free-models-per-day exceeded" } })
-  expect(FreeModeCooldown.forResponse({ status: 429, retryAfter: "60", body, now })).toBe(Date.UTC(2026, 11, 31) - now)
+  // A provider naming seconds does not describe a spent day, but this body names the
+  // day itself, so the hold is the window. The short hint is not a daily reset.
+  expect(FreeModeCooldown.forResponse({ status: 429, retryAfter: "60", body, now })).toBe(60_000)
+})
+
+test("quota wording with only a short retry-after is treated as transient", () => {
+  const body = JSON.stringify({ error: { message: "rate limit: quota exceeded, retry in 20s" } })
+  expect(FreeModeCooldown.forResponse({ status: 429, retryAfter: "20", body, now })).toBe(20_000)
 })
 
 test("retry-after in HTTP-date form is honored", () => {
