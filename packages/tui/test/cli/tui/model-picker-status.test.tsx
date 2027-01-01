@@ -883,7 +883,12 @@ test("keeps the four-state picker usable on 88×18, 64×14 and 48×10", async ()
       const text: string = app.captureCharFrame()
       return text.includes("Kilo Auto Free") && text.includes("Cooldown") ? text : undefined
     })
+<<<<<<< Updated upstream
     expect(cooled).toContain("Inspect Code")
+=======
+    // At 48x10 one row fits, so the counter proves both routes are still listed.
+    expect(cooled).toContain("1-1 / 2")
+>>>>>>> Stashed changes
     expect(cooled).not.toContain("No free model available")
     await save("48x10-cooldown")
 
