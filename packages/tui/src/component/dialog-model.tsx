@@ -59,6 +59,7 @@ export function DialogModel(props: { providerID?: string }) {
               pinned: pinned.has(key),
               recent: recent.has(key),
               missing: false,
+              discoveryFailed: false,
               releaseDate: typeof model.release_date === "string" ? model.release_date : "",
               providerID: provider.id,
               modelID: model.id,
