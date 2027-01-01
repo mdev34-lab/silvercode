@@ -364,7 +364,7 @@ describe("model picker pinned models missing from the provider listing", () => {
     payload.current = providersPayload({ withLong: false })
     const second = await mountModelDialog({ width: 72, tmp, payload })
     try {
-      const frame = await openPicker(second, "gone")
+      const frame = await openPicker(second, "Gone")
       const gone = rowOf(frame, "Starlight")
       expect(gone).toContain("Starlight Cascade 70B Chat")
       expect(gone).toContain("Pollinations")
@@ -388,7 +388,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       ],
     })
     try {
-      const frame = await openPicker(harness, "gone")
+      const frame = await openPicker(harness, "Gone")
       // The name starts at the same column as an available pinned model's
       // name; the right-aligned description column would shift it right.
       const normal = rowOf(frame, SHORT_NAME)
@@ -415,7 +415,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       ],
     })
     try {
-      await openPicker(harness, "gone")
+      await openPicker(harness, "Gone")
       // First row is the listed pinned model; it holds the selection. Read
       // its ink, move down, and only press the real model_favorite_toggle
       // binding (ctrl+f) once the gone row carries that same selected ink —
@@ -483,7 +483,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       ],
     })
     try {
-      const frame = await openPicker(harness, "gone")
+      const frame = await openPicker(harness, "Gone")
       // The disappeared pinned model renders from its snapshot: real name,
       // provider identity and a clear gone status instead of vanishing.
       // (The full name is ellipsized at this width; the row keeps its start.)
@@ -514,7 +514,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       seedFavorite: [{ providerID: "pollinations", modelID: LONG_ID }],
     })
     try {
-      const frame = await openPicker(harness, "gone")
+      const frame = await openPicker(harness, "Gone")
       const gone = rowOf(frame, LONG_ID.slice(0, 20))
       expect(gone).toContain("Pollinations")
       expect(gone.trimEnd()).toMatch(/Gone$/)
@@ -534,7 +534,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       seedFavorite: [{ providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" }],
     })
     try {
-      const gone = await openPicker(harness, "gone")
+      const gone = await openPicker(harness, "Gone")
       expect(rowOf(gone, "Starlight").trimEnd()).toMatch(/Gone$/)
       // The provider lists the model again: the status recovers on its own.
       payload.current = providersPayload({ withLong: true })
@@ -566,7 +566,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       ],
     })
     try {
-      await openPicker(harness, "gone")
+      await openPicker(harness, "Gone")
       // The same toggle path the Pin action calls.
       harness.local.model.toggleFavorite({ providerID: "pollinations", modelID: LONG_ID })
       await waitFor(harness.app, () => {
@@ -593,7 +593,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       seedFavorite: [{ providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" }],
     })
     try {
-      const frame = await openPicker(first, "gone")
+      const frame = await openPicker(first, "Gone")
       expect(rowOf(frame, "Starlight").trimEnd()).toMatch(/Gone$/)
     } finally {
       first.destroyRenderer()
@@ -602,7 +602,7 @@ describe("model picker pinned models missing from the provider listing", () => {
     // only the persisted pin can bring the row back.
     const second = await mountModelDialog({ width: 72, tmp, payload })
     try {
-      const frame = await openPicker(second, "gone")
+      const frame = await openPicker(second, "Gone")
       expect(rowOf(frame, "Starlight").trimEnd()).toMatch(/Gone$/)
       // A refresh while the model is still unlisted changes nothing.
       refreshListing(second)
@@ -628,7 +628,7 @@ describe("model picker pinned models missing from the provider listing", () => {
       seedFavorite: [{ providerID: "pollinations", modelID: LONG_ID, name: LONG_NAME, providerName: "Pollinations" }],
     })
     try {
-      await openPicker(harness, "unknown")
+      await openPicker(harness, "● unknown")
       for (const withLong of [false, true, false]) {
         payload.current = providersPayload({ withLong })
         refreshListing(harness)
