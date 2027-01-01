@@ -93,6 +93,8 @@ function providersPayload(input: { withLong: boolean; discoveryFailed?: string[]
 function createHarnessFetch(payload: { current: ReturnType<typeof providersPayload> }) {
   const events = createEventSource()
   const calls = createFetch((url, request) => {
+    if (url.pathname === "/provider/free-mode")
+      return json({ enabled: false, automatic: undefined, candidates: [] })
     if (url.pathname === "/provider/probe" && request.body) return json({ outcome: "ok" })
     if (url.pathname === "/config") return json({})
     if (url.pathname === "/config/providers") return json(payload.current)
@@ -516,7 +518,10 @@ describe("model picker pinned models missing from the provider listing", () => {
     try {
       const frame = await openPicker(harness, "Gone")
       const gone = rowOf(frame, LONG_ID.slice(0, 20))
-      expect(gone).toContain("Pollinations")
+      // No snapshot was ever stored, so both the name and the provider fall
+      // back to the raw IDs instead of a display name.
+      expect(gone).toContain(LONG_ID.slice(0, 20))
+      expect(gone).toContain("pollinations")
       expect(gone.trimEnd()).toMatch(/Gone$/)
     } finally {
       harness.destroyRenderer()
