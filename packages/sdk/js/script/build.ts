@@ -92,7 +92,16 @@ const historySdkPatched = generatedSdk.replace(
 if (historySdkPatched === generatedSdk) {
   throw new Error("Session history numeric SDK patch did not apply")
 }
-await Bun.write("./src/v2/gen/sdk.gen.ts", historySdkPatched)
+// The flattened client generator still emits optional method arguments for
+// this required request body. Keep the method aligned with ProviderSetFreeModeData.
+const freeModeSdkPatched = historySdkPatched.replace(
+  /(public setFreeMode<ThrowOnError extends boolean = false>\(\s*)parameters\?: (\{\s*directory\?: string[;,]\s*workspace\?: string[;,]\s*)enabled\?: boolean([;,]\s*)pins\?: Array<string>/,
+  "$1parameters: $2enabled: boolean$3pins: Array<string>",
+)
+if (freeModeSdkPatched === historySdkPatched) {
+  throw new Error("Free Mode required body SDK patch did not apply")
+}
+await Bun.write("./src/v2/gen/sdk.gen.ts", freeModeSdkPatched)
 
 // Patch a @hey-api/openapi-ts codegen bug: SseFn incorrectly passes the
 // endpoint's TError into the second generic of ServerSentEventsResult, which

@@ -1430,6 +1430,7 @@ export const Model = Schema.Struct({
   name: Schema.String,
   family: optional(Schema.String),
   metadata: optional(Schema.Record(Schema.String, Schema.Any)),
+  catalogFree: optional(Schema.Boolean),
   capabilities: ProviderCapabilities,
   cost: ProviderCost,
   limit: ProviderLimit,
@@ -1617,11 +1618,23 @@ function cloudflareGatewayNpm(providerID: string, modelID: string) {
 }
 
 function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model): Model {
+  const normalizedCost = cost(model.cost)
+  // Show the catalog's price badge only for a provider and route with a
+  // supported free convention. Missing cost fields normalize to zero below,
+  // so the raw catalog must explicitly declare both headline prices as zero.
+  const catalogFree =
+    model.cost?.input === 0 &&
+    model.cost.output === 0 &&
+    OpenCodeZen.zeroCost(normalizedCost) &&
+    (provider.id === "opencode" ||
+      (provider.id === "openrouter" && model.id.endsWith(":free")) ||
+      (provider.id === "kilo" && model.id === "kilo-auto/free"))
   const base: Model = {
     id: ModelV2.ID.make(model.id),
     providerID: ProviderV2.ID.make(provider.id),
     name: model.name,
     family: model.family,
+    ...(catalogFree ? { catalogFree: true } : {}),
     api: {
       id: model.id,
       url: model.provider?.api ?? provider.api ?? "",
@@ -1634,7 +1647,7 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
     status: model.status ?? "active",
     headers: {},
     options: {},
-    cost: cost(model.cost),
+    cost: normalizedCost,
     limit: {
       context: model.limit.context,
       input: model.limit.input,
@@ -1856,6 +1869,8 @@ const layer = Layer.effect(
           for (const [modelID, model] of Object.entries(provider.models ?? {})) {
             const existingModel = parsed.models[model.id ?? modelID]
             const apiID = model.id ?? existingModel?.api.id ?? modelID
+            const apiURL =
+              model.provider?.api ?? provider?.api ?? existingModel?.api.url ?? modelsDev[providerID]?.api ?? ""
             const apiNpm =
               model.provider?.npm ??
               provider.npm ??
@@ -1876,7 +1891,7 @@ const layer = Layer.effect(
               api: {
                 id: apiID,
                 npm: apiNpm,
-                url: model.provider?.api ?? provider?.api ?? existingModel?.api.url ?? modelsDev[providerID]?.api ?? "",
+                url: apiURL,
               },
               status: model.status ?? existingModel?.status ?? "active",
               name,
@@ -1910,6 +1925,12 @@ const layer = Layer.effect(
                     ? { field: "reasoning_content" }
                     : false),
               },
+              ...(existingModel?.catalogFree === true &&
+              !model.cost &&
+              apiID === existingModel.api.id &&
+              apiURL === existingModel.api.url
+                ? { catalogFree: true }
+                : {}),
               cost: parseConfigCost(model?.cost, existingModel?.cost),
               options: mergeDeep(existingModel?.options ?? {}, model.options ?? {}),
               limit: {

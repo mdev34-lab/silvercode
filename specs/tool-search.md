@@ -33,7 +33,7 @@ ToolCatalog (Effect service, instance-scoped state)
 SessionTools.resolve
   1. build Entry[] from ToolRegistry.tools() + MCP.tools()
   2. mark each entry deferred/not per config
-  3. catalog.sync(entries)
+  3. catalog.sync(entries, policy, sessionID)
   4. skip deferred entries that the session has not discovered
 
 tool_search / tool_search_regex
@@ -53,7 +53,7 @@ the catalog trivially testable.
 
 | Kind                                                                                                                                                                         | Default       |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| Core builtins (`shell`, `read`, `edit`, `write`, `apply_patch`, `glob`, `grep`, `todowrite`, `task`, `skill`, `question`, `invalid`, `plan_exit`, `execute`, `tool_search*`) | always loaded |
+| Core builtins (`shell`, `read`, `edit`, `write`, `apply_patch`, `glob`, `grep`, `todowrite`, `task`, `skill`, `question`, `invalid`, `plan_exit`, `execute`, `memory_search`, `tool_search*`) | always loaded |
 | Other builtins (`webfetch`, `websearch`, `lsp`)                                                                                                                              | deferred      |
 | Custom `.opencode/tool/*` and plugin tools                                                                                                                                   | deferred      |
 | MCP tools                                                                                                                                                                    | deferred      |
@@ -132,9 +132,11 @@ the tool is real. Two additions close that gap:
   (deferred and not yet discovered) as an `<available_tools>` block, injected into the system
   prompt on every step alongside the skills/MCP blocks. Families of three or more collapse to
   their longest common underscore-segment prefix plus a member count (`playwright_* (12)`),
-  smaller groups are listed by name on one line, and the block is names only — descriptions stay
-  the job of `tool_search`. It is `undefined` when nothing is hidden, which is exactly when
-  `tool_search.enabled` is `false` (nothing is deferred then), so no new config is needed.
+  smaller groups are listed by name on one line, and descriptions stay the job of `tool_search`. The block explicitly distinguishes indexed entries from callable schemas and
+  points to the discovery tool that is actually callable. If neither discovery tool is callable, all
+  other permitted tools are sent up front rather than advertised without a way to discover them.
+  The catalog is scoped to the active generation's session and cleared at the end of the generation;
+  discovered IDs are kept for later steps in that session.
 - **Direct-call repair** in `experimental_repairToolCall` (`session/llm.ts`): when the model calls
   a tool by its exact name and it is not loaded but exists in the catalog as deferred, the call is
   repaired by discovering it for the session and routing to `invalid` with

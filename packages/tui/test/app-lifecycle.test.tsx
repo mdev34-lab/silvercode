@@ -1,11 +1,22 @@
-import { expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Global } from "@opencode-ai/core/global"
+import { waitFor } from "./fixture/frame"
 import { createTuiResolvedConfig } from "./fixture/tui-runtime"
 import { createEventSource, createFetch, directory, json } from "./fixture/tui-sdk"
+
+let previousExitCode: typeof process.exitCode
+beforeEach(() => {
+  previousExitCode = process.exitCode
+  process.exitCode = 0
+})
+afterEach(() => {
+  // Bun ignores assigning undefined, which would let a test's signal code leak.
+  process.exitCode = previousExitCode ?? 0
+})
 
 test("SIGHUP clears title and disposes scoped resources once", async () => {
   const setup = await createTestRenderer({ width: 80, height: 24 })
@@ -20,14 +31,12 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
   const listeners = new Set(process.listeners("SIGHUP"))
   const events = createEventSource()
   const calls = createFetch()
-  const prevExitCode = process.exitCode
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
   let disposes = 0
 
-  process.exitCode = undefined
   try {
     const { run } = await import("../src/app")
     const task = Effect.runPromise(
@@ -58,7 +67,6 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
     expect(process.exitCode as unknown).toBe(129)
     expect(process.listeners("SIGHUP").every((listener) => listeners.has(listener))).toBe(true)
   } finally {
-    process.exitCode = prevExitCode
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
   }
@@ -78,14 +86,12 @@ test("SIGTERM tears down the renderer for attach-style signal handling", async (
   const events = createEventSource()
   const calls = createFetch()
   const originalWrite = process.stderr.write.bind(process.stderr)
-  const prevExitCode = process.exitCode
   let stderr = ""
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
 
-  process.exitCode = undefined
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -125,7 +131,6 @@ test("SIGTERM tears down the renderer for attach-style signal handling", async (
     expect(stderr).not.toContain("renderer destroyed unexpectedly")
     expect(stderr).not.toContain("Renderer console cache:")
   } finally {
-    process.exitCode = prevExitCode
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -139,14 +144,12 @@ test("intentional SIGHUP exit does not dump renderer console cache", async () =>
   const events = createEventSource()
   const calls = createFetch()
   const originalWrite = process.stderr.write.bind(process.stderr)
-  const prevExitCode = process.exitCode
   let stderr = ""
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
 
-  process.exitCode = undefined
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -180,7 +183,6 @@ test("intentional SIGHUP exit does not dump renderer console cache", async () =>
     expect(stderr).not.toContain("noise that should not be printed on clean exit")
     expect(process.exitCode as unknown).toBe(129)
   } finally {
-    process.exitCode = prevExitCode
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -247,14 +249,12 @@ test("unexpected renderer destroy reports cached console logs instead of exiting
   const events = createEventSource()
   const calls = createFetch()
   const originalWrite = process.stderr.write.bind(process.stderr)
-  const prevExitCode = process.exitCode
   let stderr = ""
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
 
-  process.exitCode = undefined
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -292,7 +292,6 @@ test("unexpected renderer destroy reports cached console logs instead of exiting
     expect(stderr).toContain("native session closed unexpectedly")
     expect(process.exitCode as unknown).toBe(1)
   } finally {
-    process.exitCode = prevExitCode
     process.stderr.write = originalWrite
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
     mock.restore()
@@ -306,7 +305,6 @@ test("unexpected renderer destroy waits for renderer.closed before resolving", a
   const events = createEventSource()
   const calls = createFetch()
   const originalWrite = process.stderr.write.bind(process.stderr)
-  const prevExitCode = process.exitCode
   let stderr = ""
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
@@ -317,7 +315,6 @@ test("unexpected renderer destroy waits for renderer.closed before resolving", a
     settleClosed = resolve
   })
 
-  process.exitCode = undefined
   process.stderr.write = ((chunk: string | Uint8Array) => {
     stderr += String(chunk)
     return true
@@ -368,7 +365,6 @@ test("unexpected renderer destroy waits for renderer.closed before resolving", a
     expect(stderr).toContain("Renderer console cache:")
     expect(process.exitCode as unknown).toBe(1)
   } finally {
-    process.exitCode = prevExitCode
     process.stderr.write = originalWrite
     settleClosed?.()
     if (!setup.renderer.isDestroyed) setup.renderer.destroy()
@@ -429,7 +425,16 @@ test("empty-string cliErrorMessage falls back to formatted error", async () => {
   }
 })
 
-test("app.exit prints the session epilogue after scoped cleanup", async () => {
+type SessionExit =
+  | "command"
+  | "home"
+  | "error"
+  | "destroy"
+  | "signal"
+  | "signal-during-command"
+  | "signal-during-plugin-dispose"
+
+async function runSessionExit(mode: SessionExit) {
   const setup = await createTestRenderer({ width: 80, height: 24 })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
@@ -461,21 +466,50 @@ test("app.exit prints the session epilogue after scoped cleanup", async () => {
       })
   })
   const originalWrite = process.stdout.write.bind(process.stdout)
+  const originalErrorWrite = process.stderr.write.bind(process.stderr)
+  const previousExitCode = process.exitCode
   let stdout = ""
+  let stderr = ""
+  let task: Promise<unknown> | undefined
+  const order: string[] = []
+  const closedGate = Promise.withResolvers<void>()
+  const disposeGate = Promise.withResolvers<void>()
+  const disposeStarted = Promise.withResolvers<void>()
+  const gateTeardown = mode === "command" || mode === "signal-during-command" || mode === "signal-during-plugin-dispose"
+  let externalFallback = false
+  const externalSignal = () => {
+    // Model the CLI forwarder without calling process.exit in the test process.
+    if (typeof process.exitCode !== "number" || process.exitCode === 0) process.exitCode = 143
+    if (process.listeners("SIGHUP").some((listener) => "__ocTuiSignal" in listener)) process.emit("SIGHUP", "SIGHUP")
+    else externalFallback = true
+  }
+  const nativeClosed = setup.renderer.closed
+  const closed = Promise.all([nativeClosed, closedGate.promise]).then(() => {
+    order.push("renderer.closed")
+  })
   let api: TuiPluginApi | undefined
   let started!: () => void
   const ready = new Promise<void>((resolve) => {
     started = resolve
   })
 
+  process.exitCode = 0
   process.stdout.write = ((chunk: string | Uint8Array) => {
+    if (String(chunk).includes("silvercode -s dummy")) order.push("epilogue")
     stdout += String(chunk)
     return true
   }) as typeof process.stdout.write
 
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += String(chunk)
+    return true
+  }) as typeof process.stderr.write
+
   try {
+    if (mode === "signal-during-plugin-dispose") process.once("SIGTERM", externalSignal)
+    if (gateTeardown) Object.defineProperty(setup.renderer, "closed", { get: () => closed, configurable: true })
     const { run } = await import("../src/app")
-    const task = Effect.runPromise(
+    task = Effect.runPromise(
       run({
         url: "http://test",
         directory,
@@ -488,24 +522,90 @@ test("app.exit prints the session epilogue after scoped cleanup", async () => {
             api = input.api
             started()
           },
-          async dispose() {},
+          async dispose() {
+            disposeStarted.resolve()
+            if (gateTeardown) await disposeGate.promise
+            order.push("plugin disposed")
+          },
         },
       }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))),
     )
 
     await ready
-    await setup.renderOnce()
-    await setup.renderOnce()
-    api?.keymap.dispatchCommand("app.exit")
+    await waitFor(setup, () => setup.captureCharFrame().includes("Demo session") || undefined)
+    expect(api?.route.current).toMatchObject({ name: "session", params: { sessionID: "dummy" } })
+    switch (mode) {
+      case "home":
+        api?.route.navigate("home")
+        await waitFor(setup, () => api?.route.current.name === "home" || undefined)
+        api?.keymap.dispatchCommand("app.exit")
+        break
+      case "error":
+        setup.renderer.emit("handler:error", { error: new Error("handler failed in session"), event: undefined })
+        break
+      case "destroy":
+        setup.renderer.destroy()
+        break
+      case "signal":
+        process.emit("SIGTERM")
+        break
+      case "signal-during-plugin-dispose":
+      case "signal-during-command":
+      case "command":
+        api?.keymap.dispatchCommand("app.exit")
+        await nativeClosed
+        expect(order).toEqual([])
+        if (mode === "signal-during-command") process.emit("SIGTERM")
+        closedGate.resolve()
+        await disposeStarted.promise
+        expect(order).toEqual(["renderer.closed"])
+        if (mode === "signal-during-plugin-dispose") {
+          process.emit("SIGTERM")
+          expect(externalFallback).toBe(true)
+          expect(process.exitCode as unknown).toBe(143)
+        }
+        disposeGate.resolve()
+        break
+    }
     await task
-
-    expect(stdout).toContain("Demo session")
-    expect(stdout).toContain("silvercode -s dummy")
+    return { stdout, stderr, order, exitCode: process.exitCode as unknown }
   } finally {
-    process.stdout.write = originalWrite
-    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-    mock.restore()
+    process.off("SIGTERM", externalSignal)
+    closedGate.resolve()
+    disposeGate.resolve()
+    try {
+      if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+      await nativeClosed
+      await task?.catch(() => {})
+    } finally {
+      process.exitCode = previousExitCode ?? 0
+      process.stdout.write = originalWrite
+      process.stderr.write = originalErrorWrite
+      mock.restore()
+    }
   }
+}
+
+test("app.exit prints the session epilogue after scoped cleanup", async () => {
+  const { stdout, order } = await runSessionExit("command")
+  expect(stdout).toContain("Demo session")
+  expect(stdout).toContain("silvercode -s dummy")
+  expect(order).toEqual(["renderer.closed", "plugin disposed", "epilogue"])
+})
+
+test.each([
+  { mode: "home", exitCode: 0, error: undefined },
+  { mode: "error", exitCode: 1, error: "handler failed in session" },
+  { mode: "destroy", exitCode: 1, error: "renderer destroyed unexpectedly" },
+  { mode: "signal", exitCode: 143, error: undefined },
+  { mode: "signal-during-command", exitCode: 143, error: undefined },
+  { mode: "signal-during-plugin-dispose", exitCode: 143, error: undefined },
+] as const)("session exit via $mode does not print the epilogue", async ({ mode, exitCode, error }) => {
+  const result = await runSessionExit(mode)
+  expect(result.stdout).not.toContain("Demo session")
+  expect(result.stdout).not.toContain("silvercode -s dummy")
+  expect(result.exitCode).toBe(exitCode)
+  if (error) expect(result.stderr).toContain(error)
 })
 
 test("app lifts the key emitter listener cap for keyboard and paste hooks", async () => {
