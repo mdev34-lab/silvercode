@@ -29,6 +29,7 @@ import { ConfigAgent } from "./agent"
 import { ConfigCommand } from "./command"
 import { ConfigManaged } from "./managed"
 import { ConfigParse } from "./parse"
+import { liftNestedMcp } from "@opencode-ai/core/config/normalize"
 import { ConfigPaths } from "./paths"
 import { ConfigPlugin } from "./plugin"
 import { ConfigVariable } from "./variable"
@@ -127,7 +128,10 @@ function markToolsProvenance<T>(info: T, raw: unknown): T {
 }
 
 function decodeConfig(data: unknown, source: string): Info {
-  const input = normalizeLoadedConfig(data)
+  // A file written with MCP servers nested under `mcp.servers` still loads: the
+  // configuration gates every command, so rejecting it would make the file
+  // unfixable from the CLI, including by `mcp add`.
+  const input = liftNestedMcp(normalizeLoadedConfig(data))
   return markToolsProvenance(ConfigParse.schema(ConfigV1.Info, input, source), input)
 }
 

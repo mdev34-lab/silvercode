@@ -6,6 +6,8 @@ import { MCP } from "@/mcp"
 import { McpCatalog } from "@/mcp/catalog"
 import { Permission } from "@/permission"
 import { Tool } from "@/tool/tool"
+import { FinishTool, STRICT_FINISH_DESCRIPTION, CONVERSATIONAL_FINISH_DESCRIPTION } from "@/tool/finish"
+import { conversationalFinish } from "./finish-policy"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
 import { ToolCatalog } from "@/tool/catalog"
@@ -45,6 +47,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   model: Provider.Model
   session: Session.Info
   processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall" | "waitForOtherTools">
+  userTools?: Record<string, boolean>
   bypassAgentCheck: boolean
   messages: SessionV1.WithParts[]
   promptOps: TaskPromptOps
@@ -61,11 +64,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const config = yield* Config.Service
   const catalog = yield* ToolCatalog.Service
 
-  // Deferred tool loading: tools flagged as deferred stay out of the request until the
-  // model finds them with tool_search. See specs/tool-search.md.
-  const toolSearch = ToolCatalog.options((yield* config.get()).tool_search)
+  // Deferred tool loading: tools flagged as deferred stay out of the request's advertised
+  // list until the model finds them with tool_search. They are still built and returned so a
+  // call by exact name can execute instead of bouncing back as an unknown tool. See
+  // specs/tool-search.md.
+  const configuredSearch = ToolCatalog.options((yield* config.get()).tool_search)
   const discovered = yield* catalog.discovered(input.session.id)
   const entries: ToolCatalog.Entry[] = []
+  const deferred = new Set<string>()
   const hidden = (entry: ToolCatalog.Entry) => entry.deferred && !discovered.has(entry.id)
 
   const context = (args: Record<string, unknown>, options: ToolExecutionOptions): Tool.Context => ({
@@ -102,26 +108,42 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         .pipe(Effect.orDie, Effect.interruptible),
   })
 
-  for (const item of yield* registry.tools({
+  const builtins = (yield* registry.tools({
     modelID: ModelV2.ID.make(input.model.api.id),
     providerID: input.model.providerID,
     agent: input.agent,
     permission: input.session.permission,
     sessionID: input.session.id,
-  })) {
+  })).filter((item) => input.userTools?.[item.id] !== false)
+  // A request with neither discovery tool callable must not advertise a hidden tier.
+  const toolSearch = {
+    ...configuredSearch,
+    enabled:
+      configuredSearch.enabled &&
+      builtins.some(
+        (item) =>
+          (item.id === "tool_search" || item.id === "tool_search_regex") &&
+          !ToolCatalog.deferred({ id: item.id, source: "builtin", options: configuredSearch }),
+      ),
+  }
+  for (const item of builtins) {
     const definition = ToolJsonSchema.fromTool(item)
+    const description =
+      item.id === FinishTool.id && conversationalFinish(input.agent, input.session)
+        ? item.description.replace(STRICT_FINISH_DESCRIPTION, CONVERSATIONAL_FINISH_DESCRIPTION)
+        : item.description
     const entry: ToolCatalog.Entry = {
       id: item.id,
-      description: item.description,
+      description,
       parameters: Object.keys(definition.properties ?? {}),
       source: "builtin",
       deferred: ToolCatalog.deferred({ id: item.id, source: "builtin", options: toolSearch }),
     }
     entries.push(entry)
-    if (hidden(entry)) continue
+    if (hidden(entry)) deferred.add(item.id)
     const schema = ProviderTransform.schema(input.model, definition)
     tools[item.id] = tool({
-      description: item.description,
+      description,
       inputSchema: jsonSchema(schema),
       execute(args, options) {
         return run.promise(
@@ -133,6 +155,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               { args },
             )
             const result = yield* item.execute(args, ctx)
+            // A deferred tool reached by its exact name ran here, so the session has it:
+            // the next request advertises it like any other loaded tool. Discovery comes
+            // after execution so a tool that was denied or failed is not unlocked.
+            if (entry.deferred) yield* catalog.discover(input.session.id, [item.id])
             const output = {
               ...result,
               attachments: result.attachments?.map((attachment) => ({
@@ -419,13 +445,19 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   }
 
   if (flags.experimentalCodeMode) {
-    yield* catalog.sync(entries, toolSearch)
-    return tools
+    yield* catalog.sync(entries, toolSearch, input.session.id)
+    return { tools, deferred }
   }
 
   const servers = Object.keys(yield* mcp.clients()).map((name) => ({ name, prefix: McpCatalog.sanitize(name) + "_" }))
 
-  for (const [key, entry] of Object.entries(yield* mcp.tools())) {
+  const mcpTools = yield* mcp.tools()
+  const disabled = Permission.disabled(
+    Object.keys(mcpTools),
+    Permission.merge(input.agent.permission, input.session.permission ?? []),
+  )
+  for (const [key, entry] of Object.entries(mcpTools)) {
+    if (disabled.has(key) || input.userTools?.[key] === false) continue
     const catalogEntry: ToolCatalog.Entry = {
       id: key,
       description: entry.def.description ?? "",
@@ -441,7 +473,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     // belt and braces, kept local rather than relying on a guarantee two modules away.
     if (!execute) continue
     entries.push(catalogEntry)
-    if (hidden(catalogEntry)) continue
+    if (hidden(catalogEntry)) deferred.add(key)
 
     const schema = yield* Effect.promise(() => Promise.resolve(asSchema(item.inputSchema).jsonSchema))
     const transformed = ProviderTransform.schema(input.model, { ...schema, properties: schema.properties ?? {} })
@@ -468,6 +500,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               },
             }),
           )
+          if (catalogEntry.deferred) yield* catalog.discover(input.session.id, [key])
           yield* plugin.trigger(
             "tool.execute.after",
             { tool: key, sessionID: ctx.sessionID, callID: opts.toolCallId, args },
@@ -541,9 +574,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     tools[key] = item
   }
 
-  yield* catalog.sync(entries, toolSearch)
+  yield* catalog.sync(entries, toolSearch, input.session.id)
 
-  return tools
+  return { tools, deferred }
 })
 
 function toRecord(value: unknown) {

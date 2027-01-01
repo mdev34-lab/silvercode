@@ -110,7 +110,8 @@ function matchLegacyOpenApi(input: Record<string, unknown>) {
       if (operation.requestBody) {
         // The legacy OpenAPI surface never marked request bodies as required.
         // Keep that SDK surface stable while the HttpApi spec is tightened.
-        if (!isV2Api) delete operation.requestBody.required
+        if (path === "/provider/free-mode" && method === "put") operation.requestBody.required = true
+        else if (!isV2Api) delete operation.requestBody.required
         const body = operation.requestBody.content?.["application/json"]
         if (body?.schema) body.schema = stripOptionalNull(structuredClone(body.schema))
         if (path === "/experimental/workspace" && method === "post") {
@@ -138,9 +139,12 @@ function matchLegacyOpenApi(input: Record<string, unknown>) {
           if (properties?.id) properties.id = { anyOf: [properties.id, { type: "null" }] }
         }
       }
-      for (const response of Object.values(operation.responses ?? {})) {
+      for (const [status, response] of Object.entries(operation.responses ?? {})) {
         for (const content of Object.values(response.content ?? {})) {
-          if (content.schema) content.schema = stripOptionalNull(structuredClone(content.schema))
+          if (!content.schema) continue
+          // A successful TTFT response explicitly returns JSON null when no data is available.
+          const nullable = path === "/provider/ttft" && method === "get" && status === "200"
+          content.schema = stripOptionalNull(structuredClone(content.schema), nullable)
         }
       }
       if (!isV2Api) {
@@ -458,22 +462,22 @@ function fixSelfReferencingComponents(spec: OpenApiSpec) {
 }
 
 /** Strip `{type:"null"}` arms that Effect's `Schema.optional` adds to OpenAPI unions. */
-function stripOptionalNull(schema: OpenApiSchema): OpenApiSchema {
+function stripOptionalNull(schema: OpenApiSchema, nullable = false): OpenApiSchema {
   if (schema.allOf?.length === 1) {
     const [constraint] = schema.allOf
     delete schema.allOf
-    return stripOptionalNull({ ...schema, ...constraint })
+    return stripOptionalNull({ ...schema, ...constraint }, nullable)
   }
   if (isEmptyObjectUnion(schema)) return { type: "object", properties: {} }
   const options = flattenOptions(schema.anyOf ?? schema.oneOf)
   if (options) {
-    const withoutNull = options.filter((item) => item.type !== "null")
+    const withoutNull = nullable ? options : options.filter((item) => item.type !== "null")
     if (withoutNull.length === 1) return stripOptionalNull(withoutNull[0])
-    if (schema.anyOf) schema.anyOf = withoutNull.map(stripOptionalNull)
-    if (schema.oneOf) schema.oneOf = withoutNull.map(stripOptionalNull)
+    if (schema.anyOf) schema.anyOf = withoutNull.map((item) => stripOptionalNull(item))
+    if (schema.oneOf) schema.oneOf = withoutNull.map((item) => stripOptionalNull(item))
   }
   if (schema.allOf) {
-    const allOf = schema.allOf.map(stripOptionalNull)
+    const allOf = schema.allOf.map((item) => stripOptionalNull(item))
     if (schema.type) {
       delete schema.allOf
       for (const item of allOf) Object.assign(schema, item)
