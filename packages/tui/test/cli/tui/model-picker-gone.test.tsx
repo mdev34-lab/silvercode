@@ -232,13 +232,6 @@ async function openPicker(harness: Harness, marker: string) {
     const text: string = harness.app.captureCharFrame()
     return text.includes("All models") && text.includes("Pinned") ? text : undefined
   })
-  // A pin whose model left the listing is a saved-only row: it stays in the
-  // Pinned tab next to the pins the provider still lists.
-  if (marker === "Gone" || marker === "Unavailable") {
-    harness.app.mockInput.pressKey("TAB")
-    harness.app.mockInput.pressKey("TAB")
-    harness.app.mockInput.pressKey("ARROW_RIGHT")
-  }
   return waitFor(harness.app, () => {
     const text: string = harness.app.captureCharFrame()
     return text.includes(marker) ? text : undefined
@@ -344,7 +337,7 @@ describe("model picker pinned models missing from the provider listing", () => {
         // The search box echoes the query; the single result row is what
         // proves the filter narrowed to exactly this model.
         const rows = text.split("\n").filter((line) => line.includes("Starlight Cascade"))
-        return rows.length === 1 && !text.includes(SHORT_NAME) && !text.includes("All models") ? text : undefined
+        return rows.length === 1 && !text.includes(SHORT_NAME) ? text : undefined
       })
       harness.app.mockInput.pressKey("f", { ctrl: true })
       await waitUntil(() => harness.local.model.favorite().some((item) => item.modelID === LONG_ID))

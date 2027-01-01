@@ -96,7 +96,9 @@ export function DialogModel(props: { providerID?: string }) {
             health: undefined,
             disabled: false,
             free: false,
-            savedOnly: true,
+            // Not saved-only: the user pinned this model on purpose, so it
+            // stays visible in the main list the way any pin does.
+            savedOnly: false,
             pinned: true,
             recent: false,
             missing: true,

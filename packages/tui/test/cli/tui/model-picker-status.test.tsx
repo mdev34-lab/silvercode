@@ -673,7 +673,10 @@ describe("model picker status cell", () => {
       // Open on the pinned model, so selecting a row lower in All models
       // cannot scroll the pinned section out of view during initialization.
       await waitUntil(() => harness.local.model.current()?.modelID === "namespace/long:free")
-      expect(harness.local.model.favorite()).toContainEqual({ providerID: "freeai", modelID: "namespace/long:free" })
+      // The pin also carries the display snapshot saved with it.
+      expect(harness.local.model.favorite()).toContainEqual(
+        expect.objectContaining({ providerID: "freeai", modelID: "namespace/long:free" }),
+      )
       harness.dialog.replace(() => <DialogModel />)
       const frame = await waitFor(harness.app, () => {
         const text = harness.app.captureCharFrame()
