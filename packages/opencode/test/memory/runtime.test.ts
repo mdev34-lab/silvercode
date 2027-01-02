@@ -201,12 +201,16 @@ test("new runtime and model receive correction only in the same project", async 
     await run(a, "model-a", "Run the healthy fixture")
     await run(a, "model-a", "Run the unhealthy fixture")
     const db = new Store(store)
+    // The runtime stores the project key from the session's canonical directory, which on
+    // windows expands an 8.3 short temp path (RUNNER~1) to its long form. Resolve the same
+    // way here, or the lookup misses rows that exist under the canonical key.
+    const project = `dir:${await fs.realpath(a)}`
     try {
-      const records = db.search(`dir:${a}`, "pass-fixture fail-fixture")
+      const records = db.search(project, "pass-fixture fail-fixture")
       expect(records.some((item) => item.content.includes("pass-fixture.test.ts passed"))).toBe(true)
       expect(records.some((item) => item.content.includes("fail-fixture.test.ts failed"))).toBe(true)
       expect(
-        records.every((item) => db.read(`dir:${a}`, item.id)?.revisions.some((entry) => entry.signal === "tool")),
+        records.every((item) => db.read(project, item.id)?.revisions.some((entry) => entry.signal === "tool")),
       ).toBe(true)
     } finally {
       db.close()
