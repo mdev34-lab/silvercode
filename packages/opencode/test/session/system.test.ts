@@ -272,6 +272,14 @@ describe("session.system", () => {
     expect(prompt.length).toBeLessThan(10_750)
   })
 
+  test("selects the default prompt for model IDs without a dedicated one", () => {
+    // nemotron-3.5-lightning-free has no dedicated prompt: it must receive the default one,
+    // which now states where the shell runs and when to act instead of describing steps.
+    const prompt = SystemPrompt.provider({ api: { id: "nemotron-3.5-lightning-free" } } as Provider.Model)[0]
+    expect(prompt).toContain("a real machine, not in a sandbox")
+    expect(prompt).toContain("If the user asks you to do it, do it instead of describing the steps")
+  })
+
   test("selects the Kimi prompt for official provider model IDs", () => {
     for (const providerID of ["kimi-for-coding", "moonshotai", "moonshotai-cn"]) {
       const prompt = SystemPrompt.provider({ providerID, api: { id: "k3" } } as Provider.Model)[0]
