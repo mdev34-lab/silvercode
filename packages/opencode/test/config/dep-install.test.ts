@@ -150,7 +150,7 @@ it.instance(
   () =>
     withEnv(
       TIMEOUT_KEY,
-      "8000",
+      "3000",
       withLogCapture(
         Effect.gen(function* () {
           resetInstall("stall")
@@ -163,14 +163,22 @@ it.instance(
           const startedAt = Date.now()
           yield* disposeAllInstancesEffect
           const elapsed = Date.now() - startedAt
-          // Disposal returned while the install was still stalled (its 8s bound
+          // Disposal returned while the install was still stalled (its 3s bound
           // had not expired), so disposal does not wait on the install fiber.
-          // The generous bound keeps slow Windows CI runners deterministic.
-          expect(elapsed).toBeLessThan(8000)
+          // Disposal itself takes milliseconds; the bound only has to outlast it.
+          expect(elapsed).toBeLessThan(3000)
           expect(install.interrupted).toBe(false)
           // The detached install fiber does not outlive its bound even though
-          // nobody joined it: it self-terminates, leaving no orphan work.
-          yield* Effect.sleep(Duration.millis(9000))
+          // nobody joined it: it self-terminates, leaving no orphan work. Wait for
+          // the interrupt instead of sleeping a fixed span past the bound, so the
+          // test costs one bound of wall clock rather than two on a starved runner.
+          yield* awaitWithTimeout(
+            Effect.promise(async () => {
+              while (!install.interrupted) await Bun.sleep(25)
+            }),
+            "stalled install did not self-terminate at its bound",
+            "10 seconds",
+          )
           expect(install.interrupted).toBe(true)
           expect(warned("background dependency install timed out")).toBe(true)
         }),
