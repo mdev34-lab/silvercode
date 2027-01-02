@@ -7152,13 +7152,12 @@ withMcpTools.instance("an explicit permission deny still removes the MCP tool wh
     })
     const execute = tools.notes_search_notes?.execute
     yield* user(chat.id, "Implement API endpoint")
-    // The tool is offered; the deny is enforced at execution, whatever the classification.
-    expect(execute).toBeDefined()
-    const exit = yield* Effect.tryPromise(() =>
-      execute!({ query: "private" }, { toolCallId: "deny", messages: [], abortSignal: new AbortController().signal }),
-    ).pipe(Effect.exit)
-    expect(Exit.isFailure(exit)).toBe(true)
-    if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause).toLowerCase()).toMatch(/denied|deny|permission/)
+    // An explicit deny removes the MCP tool from the request outright, whatever the classification:
+    // there is no executor left to reach, so nothing can run at execution time either.
+    expect(execute).toBeUndefined()
+    // The rest of the MCP catalog is still offered under the same allow-all baseline, so the
+    // absence above is the deny rule at work rather than the server failing to load.
+    expect(tools.attachments_list).toBeDefined()
   }),
 )
 
