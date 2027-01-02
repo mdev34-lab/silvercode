@@ -3,6 +3,7 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { Database } from "bun:sqlite"
 import { Store } from "../../src/memory/store"
 import * as MemoryRuntime from "../../src/memory/runtime"
 
@@ -198,11 +199,38 @@ test("new runtime and model receive correction only in the same project", async 
     await run(a, "model-a", "LGTM!", "on", origin)
     await run(a, "model-b", "What did we learn about that CSS color palette?")
     expect(turns.at(-1)?.memory).toContain("User approved work on: Create a CSS color palette")
-    await run(a, "model-a", "Run the healthy fixture")
-    await run(a, "model-a", "Run the unhealthy fixture")
+    const healthyOut = await run(a, "model-a", "Run the healthy fixture")
+    const unhealthyOut = await run(a, "model-a", "Run the unhealthy fixture")
     const db = new Store(store)
     try {
       const records = db.search(`dir:${a}`, "pass-fixture fail-fixture")
+      if (!records.some((item) => item.content.includes("pass-fixture.test.ts passed"))) {
+        // TEMPORARY DIAGNOSTIC: which key holds the fixture notes, and did the runs emit a shell tool event.
+        const raw = new Database(store, { readonly: true })
+        try {
+          const keys = raw.query("SELECT project, count(*) AS n FROM memory GROUP BY project").all() as {
+            project: string
+            n: number
+          }[]
+          const fixtureRows = raw
+            .query("SELECT project, substr(content, 1, 160) AS content FROM memory WHERE content LIKE '%fixture%' LIMIT 5")
+            .all() as { project: string; content: string }[]
+          console.error("[memory-diagnostic] expected key:", JSON.stringify(`dir:${a}`))
+          console.error("[memory-diagnostic] memory keys:", JSON.stringify(keys))
+          console.error("[memory-diagnostic] fixture rows:", JSON.stringify(fixtureRows))
+        } finally {
+          raw.close()
+        }
+        for (const [label, out] of [
+          ["healthy", healthyOut],
+          ["unhealthy", unhealthyOut],
+        ] as const) {
+          const lines = out.trim().split("\n").filter(Boolean)
+          const toolish = lines.filter((line) => line.includes('"tool"') || line.includes("shell"))
+          console.error(`[memory-diagnostic] ${label} lines=${lines.length} toolish=${toolish.length}`)
+          for (const line of toolish.slice(0, 3)) console.error(`[memory-diagnostic] ${label}:`, line.slice(0, 500))
+        }
+      }
       expect(records.some((item) => item.content.includes("pass-fixture.test.ts passed"))).toBe(true)
       expect(records.some((item) => item.content.includes("fail-fixture.test.ts failed"))).toBe(true)
       expect(
